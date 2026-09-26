@@ -1,0 +1,703 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 06 Event-driven architecture | Layer 00 - bus.
+  Customer-managed KMS key, SNS alarm topic, custom Amazon EventBridge event bus with a resource
+  policy, event archive (for replay), EventBridge Schemas registry with a discoverer and a
+  hand-written OrderPlaced schema, a shared dead-letter queue for rule targets, and a demo producer
+  (Python 3.12 / arm64 Lambda) that publishes OrderPlaced / PaymentFailed / OrderCancelled events
+  every minute through an EventBridge Scheduler schedule.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Event bus }
+        Parameters: [ArchiveRetentionDays, AllowedPublisherOrgId]
+      - Label: { default: Demo producer }
+        Parameters: [ProducerEnabled, ProducerScheduleExpression, EventsPerRun]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ArchiveRetentionDays:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 3650
+    Description: >-
+      Days the event archive keeps every event published to the bus (0 = keep forever, the default
+      in prod through the parameter file; dev overrides to 7). Replays read from this archive.
+  AllowedPublisherOrgId:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional AWS Organizations id (o-xxxxxxxxxx). When set, every account in the organization may
+      PutEvents on the bus (cross-account producers); when empty only this account can publish.
+    AllowedPattern: '^$|^o-[a-z0-9]{10,32}$'
+  ProducerEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Run the demo producer on a schedule. Set to false to stop generating traffic without deleting anything.
+  ProducerScheduleExpression:
+    Type: String
+    Default: rate(1 minute)
+    Description: EventBridge Scheduler expression for the demo producer (rate(...) or cron(...)).
+  EventsPerRun:
+    Type: Number
+    Default: 8
+    MinValue: 1
+    MaxValue: 100
+    Description: Events published per producer invocation (PutEvents batches of 10).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  HasOrgPublisher: !Not [!Equals [!Ref AllowedPublisherOrgId, '']]
+  ProducerOn: !Equals [!Ref ProducerEnabled, 'true']
+  ArchiveForever: !Equals [!Ref ArchiveRetentionDays, 0]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for every queue, topic, table, secret and log group of the
+  # pattern. Messages sit at rest in SQS/SNS for minutes to days, so at-rest encryption matters
+  # more here than in a request/response system. The key policy must let the *services that
+  # deliver on our behalf* (EventBridge -> SNS/SQS, SNS -> SQS, Scheduler -> SQS) use the key:
+  # they call KMS as a service principal, not with the caller's IAM role.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} event-driven architecture data key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # Lets IAM policies in this account (Lambda roles, Pipes role, deployers) grant KMS permissions.
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (Lambda functions, Pipes execution logs).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # EventBridge publishes to the encrypted SNS fan-out topic and writes to encrypted SQS
+          # dead-letter queues; SNS delivers to encrypted SQS queues; CloudWatch Alarms publish to
+          # the alarm topic; Scheduler writes to its encrypted DLQ. All of them need a data key.
+          - Sid: AllowDeliveringServices
+            Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - scheduler.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            # No aws:SourceAccount condition on purpose: not every one of these services sends the
+            # key in its KMS calls, and a non-matching condition silently drops deliveries.
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm of the pattern publishes here (layer 20).
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # The event bus. A *custom* bus (not "default") so that application events are isolated from
+  # AWS service events, have their own resource policy, their own archive and their own quotas.
+  # One bus per bounded context / domain is the usual granularity; rules (layer 10) do the routing.
+  #
+  # Encryption at rest uses the AWS-owned key. A customer-managed key (KmsKeyIdentifier) is
+  # supported but not compatible with every feature (schema discovery among them); see the README.
+  # ---------------------------------------------------------------------------
+  EventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-domain-events'
+      Description: !Sub 'Domain events of ${ProjectName} (${Environment}) - orders, payments, fraud'
+      # Events that EventBridge cannot deliver to a *rule target* go to the target's own DLQ (layer
+      # 10). This bus-level DLQ catches a different failure: events EventBridge itself could not
+      # deliver *into* the bus (for example forwarded from another bus or account).
+      DeadLetterConfig:
+        Arn: !GetAtt RuleDeadLetterQueue.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Resource policy: who may PutEvents on the bus. Without a policy only IAM identities in this
+  # account can publish (through their own IAM policies). Adding the organization id turns the bus
+  # into a shared bus that any producer account in the organization can publish to, while the
+  # events:source condition stops a producer from impersonating another domain's source.
+  EventBusPolicy:
+    Type: AWS::Events::EventBusPolicy
+    Properties:
+      EventBusName: !Ref EventBus
+      StatementId: AllowPublishers
+      Statement:
+        Effect: Allow
+        Principal: !If
+          - HasOrgPublisher
+          - '*'
+          - { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+        Action: events:PutEvents
+        Resource: !GetAtt EventBus.Arn
+        Condition: !If
+          - HasOrgPublisher
+          - StringEquals: { 'aws:PrincipalOrgID': !Ref AllowedPublisherOrgId }
+            StringLike: { 'events:source': 'com.example.*' }
+          - StringLike: { 'events:source': 'com.example.*' }
+
+  # ---------------------------------------------------------------------------
+  # Archive: an immutable copy of every event published to the bus, for as long as the retention
+  # says. It enables *replay* (aws events start-replay): rebuild a projection after a bug, feed a
+  # consumer that was added after the events happened, or reproduce a production incident in
+  # staging. Replay is an API/console operation (no CloudFormation resource); the README shows it.
+  # ---------------------------------------------------------------------------
+  EventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      ArchiveName: !Sub '${ProjectName}-${Environment}-domain-events'
+      SourceArn: !GetAtt EventBus.Arn
+      Description: !Sub 'Every event published to ${ProjectName}-${Environment}-domain-events, for replay'
+      # 0 = indefinite retention. Archives are billed per GB-month; a few million events is a few GB.
+      RetentionDays: !If [ArchiveForever, !Ref AWS::NoValue, !Ref ArchiveRetentionDays]
+      # Archive only application events (com.example.*), not the replayed copies of themselves.
+      EventPattern:
+        source:
+          - prefix: com.example.
+        replay-name:
+          - exists: false
+
+  # ---------------------------------------------------------------------------
+  # EventBridge Schemas: the contract between producers and consumers.
+  #  * The discoverer watches the bus and infers a schema for every (source, detail-type) pair it
+  #    sees, versioning it when the shape changes. Discovered schemas land in the AWS-managed
+  #    "discovered-schemas" registry. Great for finding out what is *actually* on the bus.
+  #  * The custom registry holds the schemas you *promise*: the OrderPlaced contract below is
+  #    OpenAPI 3 with the EventBridge extensions, and can be used to generate typed bindings
+  #    (Java, Python, TypeScript) from the console or the CLI.
+  # ---------------------------------------------------------------------------
+  SchemaRegistry:
+    Type: AWS::EventSchemas::Registry
+    Properties:
+      RegistryName: !Sub '${ProjectName}-${Environment}-domain-events'
+      Description: !Sub 'Published event contracts for ${ProjectName} ${Environment}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  SchemaDiscoverer:
+    Type: AWS::EventSchemas::Discoverer
+    Properties:
+      SourceArn: !GetAtt EventBus.Arn
+      Description: !Sub 'Infers schemas from events on ${ProjectName}-${Environment}-domain-events'
+      CrossAccount: false   # do not discover events forwarded from other accounts' buses
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # The published contract for OrderPlaced v1. The envelope (metadata + data) is the convention
+  # every producer of this bus follows; see "Event design" in the README.
+  OrderPlacedSchema:
+    Type: AWS::EventSchemas::Schema
+    Properties:
+      RegistryName: !Ref SchemaRegistry
+      SchemaName: com.example.orders@OrderPlaced
+      Type: OpenApi3
+      Description: OrderPlaced v1 - a customer completed checkout; payment not yet captured
+      Content: |
+        {
+          "openapi": "3.0.0",
+          "info": { "version": "1.0.0", "title": "OrderPlaced" },
+          "paths": {},
+          "components": {
+            "schemas": {
+              "AWSEvent": {
+                "type": "object",
+                "required": ["detail-type", "resources", "detail", "id", "source", "time", "region", "version", "account"],
+                "x-amazon-events-detail-type": "OrderPlaced",
+                "x-amazon-events-source": "com.example.orders",
+                "properties": {
+                  "detail": { "$ref": "#/components/schemas/OrderPlaced" },
+                  "detail-type": { "type": "string" },
+                  "resources": { "type": "array", "items": { "type": "string" } },
+                  "id": { "type": "string" },
+                  "source": { "type": "string" },
+                  "time": { "type": "string", "format": "date-time" },
+                  "region": { "type": "string" },
+                  "version": { "type": "string" },
+                  "account": { "type": "string" }
+                }
+              },
+              "OrderPlaced": {
+                "type": "object",
+                "required": ["metadata", "data"],
+                "properties": {
+                  "metadata": { "$ref": "#/components/schemas/Metadata" },
+                  "data": { "$ref": "#/components/schemas/OrderPlacedData" }
+                }
+              },
+              "Metadata": {
+                "type": "object",
+                "required": ["eventId", "eventVersion", "correlationId", "producer", "occurredAt"],
+                "properties": {
+                  "eventId": { "type": "string", "description": "UUID; consumers deduplicate on it" },
+                  "eventVersion": { "type": "string", "description": "Major version of the data shape, e.g. 1" },
+                  "correlationId": { "type": "string", "description": "Ties every event of one business transaction together" },
+                  "causationId": { "type": "string", "description": "eventId of the event that caused this one (optional)" },
+                  "producer": { "type": "string" },
+                  "occurredAt": { "type": "string", "format": "date-time" }
+                }
+              },
+              "OrderPlacedData": {
+                "type": "object",
+                "required": ["orderId", "customerId", "total", "currency", "channel", "items"],
+                "properties": {
+                  "orderId": { "type": "string" },
+                  "customerId": { "type": "string" },
+                  "total": { "type": "number", "minimum": 0 },
+                  "currency": { "type": "string", "enum": ["USD", "EUR", "GBP"] },
+                  "channel": { "type": "string", "enum": ["web", "mobile", "store"] },
+                  "country": { "type": "string" },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["sku", "qty", "price"],
+                      "properties": {
+                        "sku": { "type": "string" },
+                        "qty": { "type": "integer", "minimum": 1 },
+                        "price": { "type": "number", "minimum": 0 }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Shared dead-letter queue for rule targets. When EventBridge exhausts a target's RetryPolicy
+  # (target throttled, permission missing, API destination down) the event is written here with
+  # attributes describing why (ERROR_CODE, ERROR_MESSAGE, RULE_ARN, TARGET_ARN). 14 days of
+  # retention is the maximum: time to notice, fix and re-publish.
+  # ---------------------------------------------------------------------------
+  RuleDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-bus-rule-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+  RuleDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref RuleDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Only rules of *this* bus (rule ARNs are rule/<bus-name>/<rule-name>) and the bus itself
+          # (bus-level DeadLetterConfig above) may write here.
+          - Sid: AllowRulesOfThisBus
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt RuleDeadLetterQueue.Arn
+            Condition:
+              ArnLike:
+                'aws:SourceArn':
+                  - !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${EventBus}/*'
+                  - !GetAtt EventBus.Arn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt RuleDeadLetterQueue.Arn
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Demo producer: stands in for the "orders" and "payments" services. It builds events with the
+  # envelope convention and publishes them with PutEvents (max 10 entries / 256 KB per call).
+  # PutEvents can *partially* fail (FailedEntryCount > 0): the code retries only the failed
+  # entries, which is the behaviour every real producer needs.
+  # ---------------------------------------------------------------------------
+  ProducerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/event-driven/producer'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  ProducerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-order-producer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: producer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ProducerLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              # A producer may only publish *its own* sources: the condition key stops a compromised
+              # orders service from emitting payments events.
+              - Sid: PublishOwnSources
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt EventBus.Arn
+                Condition:
+                  StringEquals:
+                    'events:source': [com.example.orders, com.example.payments]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  ProducerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-order-producer'
+      Description: Demo producer publishing OrderPlaced / PaymentFailed / OrderCancelled events - app-patterns-on-aws 06
+      Runtime: python3.12
+      Architectures: [arm64]           # Graviton: ~20% cheaper per GB-second
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt ProducerRole.Arn
+      TracingConfig: { Mode: Active }  # X-Ray: the PutEvents call shows up as a subsegment
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ProducerLogGroup
+      Environment:
+        Variables:
+          EVENT_BUS_NAME: !Ref EventBus
+          EVENTS_PER_RUN: !Ref EventsPerRun
+      Code:
+        # Inline for a self-contained pattern (4 KB limit). Real producers publish from the
+        # transaction that changed state (or from a transactional outbox, see pattern 11).
+        ZipFile: |
+          import json, logging, os, random, time, uuid
+          import boto3
+
+          EB = boto3.client("events")
+          BUS = os.environ["EVENT_BUS_NAME"]
+          N = int(os.environ.get("EVENTS_PER_RUN", "8"))
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          SKUS = ["book-101", "lamp-220", "chair-301", "phone-450", "tv-980"]
+          COUNTRIES = ["US", "DE", "GB", "FR", "BR"]
+          REASONS = ["card_declined", "insufficient_funds", "fraud_suspected", "user_cancelled"]
+
+
+          def envelope(source, detail_type, data, correlation=None, causation=None):
+              """The bus-wide envelope: every event carries metadata + data (see README, Event design)."""
+              eid = str(uuid.uuid4())
+              meta = {"eventId": eid, "eventVersion": "1", "correlationId": correlation or eid,
+                      "producer": source.split(".")[-1] + "-service",
+                      "occurredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+              if causation:
+                  meta["causationId"] = causation
+              return {"Source": source, "DetailType": detail_type, "EventBusName": BUS,
+                      "Detail": json.dumps({"metadata": meta, "data": data})}
+
+
+          def make_event():
+              order_id, customer = f"ord-{uuid.uuid4().hex[:10]}", f"cust-{random.randint(1, 400):04d}"
+              items = [{"sku": random.choice(SKUS), "qty": random.randint(1, 3), "price": round(random.uniform(9, 800), 2)}
+                       for _ in range(random.randint(1, 3))]
+              total = round(sum(i["qty"] * i["price"] for i in items), 2)
+              roll = random.random()
+              if roll < 0.80:
+                  return envelope("com.example.orders", "OrderPlaced",
+                                  {"orderId": order_id, "customerId": customer, "total": total, "currency": "USD",
+                                   "channel": random.choice(["web", "mobile", "store"]),
+                                   "country": random.choice(COUNTRIES), "items": items})
+              if roll < 0.95:
+                  return envelope("com.example.payments", "PaymentFailed",
+                                  {"orderId": order_id, "customerId": customer, "amount": total, "currency": "USD",
+                                   "reason": random.choice(REASONS), "attempt": random.randint(1, 3)})
+              return envelope("com.example.orders", "OrderCancelled",
+                              {"orderId": order_id, "customerId": customer, "reason": "customer_request"})
+
+
+          def put_events(entries):
+              """PutEvents is not atomic: retry only the entries that failed (throttling, internal error)."""
+              pending, sent = list(entries), 0
+              for attempt in range(4):
+                  resp = EB.put_events(Entries=pending)
+                  failed = [e for e, r in zip(pending, resp["Entries"]) if "ErrorCode" in r]
+                  sent += len(pending) - len(failed)
+                  if not failed:
+                      return sent, 0
+                  log.warning(json.dumps({"event": "put_events_partial_failure", "attempt": attempt, "failed": len(failed),
+                                          "codes": sorted({r["ErrorCode"] for r in resp["Entries"] if "ErrorCode" in r})}))
+                  pending = failed
+                  time.sleep(0.2 * (2 ** attempt))
+              return sent, len(pending)
+
+
+          def handler(event, context):
+              count = int((event or {}).get("count", N))
+              events = [make_event() for _ in range(count)]
+              sent = failed = 0
+              for i in range(0, len(events), 10):          # PutEvents accepts at most 10 entries
+                  s, f = put_events(events[i:i + 10])
+                  sent, failed = sent + s, failed + f
+              by_type = {}
+              for e in events:
+                  by_type[e["DetailType"]] = by_type.get(e["DetailType"], 0) + 1
+              log.info(json.dumps({"event": "published", "sent": sent, "failed": failed, "byType": by_type, "bus": BUS}))
+              if failed:
+                  raise RuntimeError(f"{failed} events could not be published")   # Scheduler retries, then DLQ
+              return {"sent": sent, "byType": by_type}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # EventBridge Scheduler: the serverless cron that invokes the producer. Scheduler (not a
+  # scheduled *rule*) because it has time zones, one-off schedules, flexible windows, its own retry
+  # policy and DLQ, and a quota of 1M schedules instead of 300 rules per bus.
+  # Unlike rules, Scheduler uses its *execution role* to invoke targets and to write to the DLQ.
+  # ---------------------------------------------------------------------------
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+
+  ScheduleDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-producer-schedule-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-producer-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            # Confused-deputy protection: only schedules of this account may assume the role.
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: invoke-producer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeProducer
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ProducerFunction.Arn
+              - Sid: WriteDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt ScheduleDeadLetterQueue.Arn
+              - Sid: UseKeyViaSqs
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  ProducerSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-order-producer'
+      GroupName: !Ref ScheduleGroup
+      Description: Invokes the demo producer so the bus always has traffic to look at
+      ScheduleExpression: !Ref ProducerScheduleExpression
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: 'OFF'   # exact minute; use FLEXIBLE with a window to spread thousands of schedules
+      State: !If [ProducerOn, ENABLED, DISABLED]
+      Target:
+        Arn: !GetAtt ProducerFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"count": ${EventsPerRun}}'
+        # Retry a failed invocation twice within the minute; after that the invocation record
+        # goes to the DLQ (the next tick will run anyway, so do not retry for longer than the rate).
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 60
+        DeadLetterConfig:
+          Arn: !GetAtt ScheduleDeadLetterQueue.Arn
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  EventBusName:
+    Value: !Ref EventBus
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventBusName'
+  EventBusArn:
+    Value: !GetAtt EventBus.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventBusArn'
+  EventArchiveName:
+    Description: Archive to replay from (aws events start-replay --event-source-arn <bus arn> ...)
+    Value: !Ref EventArchive
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventArchiveName'
+  EventArchiveArn:
+    Value: !GetAtt EventArchive.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventArchiveArn'
+  SchemaRegistryName:
+    Value: !Ref SchemaRegistry
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SchemaRegistryName'
+  RuleDeadLetterQueueArn:
+    Description: Shared DLQ for rule targets of the bus
+    Value: !GetAtt RuleDeadLetterQueue.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RuleDlqArn'
+  RuleDeadLetterQueueName:
+    Value: !GetAtt RuleDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RuleDlqName'
+  RuleDeadLetterQueueUrl:
+    Value: !Ref RuleDeadLetterQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RuleDlqUrl'
+  ScheduleDeadLetterQueueName:
+    Value: !GetAtt ScheduleDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ScheduleDlqName'
+  ProducerFunctionName:
+    Value: !Ref ProducerFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProducerFunctionName'
+  ProducerScheduleName:
+    Description: Disable with aws scheduler update-schedule --state DISABLED to stop demo traffic
+    Value: !Ref ProducerSchedule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProducerScheduleName'

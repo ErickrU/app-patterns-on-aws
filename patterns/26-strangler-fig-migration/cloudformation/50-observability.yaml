@@ -1,0 +1,746 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 26 Strangler fig migration | Layer 50 - observability.
+  Side-by-side alarms for the two halves of the weighted route (legacy target group vs new
+  orders service), a metric-math "divergence" alarm that fires when the new service errors more
+  than the monolith it replaces, alarms on the pieces around them (ALB, Lambda, DynamoDB, EC2,
+  RDS, DMS replication lag), one composite CUTOVER-UNHEALTHY alarm to page on and roll back
+  from, and a dashboard that shows the cutover from traffic split to replication lag.
+
+# ---------------------------------------------------------------------------------------------
+# HOW TO READ THIS LAYER (README author)
+#
+# * Every alarm has an explicit AlarmName because the composite alarm rule refers to alarms BY
+#   NAME and because operators grep for them: ${ProjectName}-${Environment}-<slug>.
+# * The new-service alarms are tighter than the legacy ones on purpose (2 of 3 datapoints, lower
+#   5xx threshold): a canary receiving 10% of the traffic must fail fast, before stickiness
+#   pins more users to it.
+# * MonitorDms creates the AWS/DMS alarms, which import the replication instance/task exports of
+#   layer 40. Those exports only exist when layer 40 was deployed with DeployDms=true, so set
+#   MonitorDms=false whenever DeployDms=false (parameters/dev does). The dashboard always shows
+#   the DMS widgets; they are simply empty when no task exists.
+# * Rolling back is a routing change, not a redeploy of either service:
+#     scripts/deploy-pattern.sh patterns/26-strangler-fig-migration <env> NewWeight=0 LegacyWeight=100
+#   (or ONLY=30-routing-cutover to touch just the routing layer).
+# ---------------------------------------------------------------------------------------------
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Request-path thresholds }
+        Parameters: [LegacyTargetGroup5xxThreshold, NewService5xxThreshold, NewServiceErrorRateDivergencePercent, LatencyP99ThresholdSeconds]
+      - Label: { default: Data-path thresholds }
+        Parameters: [DbFreeStorageThresholdBytes, MonitorDms, DmsCdcLatencyThresholdSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LegacyTargetGroup5xxThreshold:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: 5xx responses per minute from the monolith target group that trigger its error alarm (3 of 5 minutes).
+  NewService5xxThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: 5xx responses per minute from the new orders service that trigger its error alarm (2 of 3 minutes - a canary must fail fast).
+  NewServiceErrorRateDivergencePercent:
+    Type: Number
+    Default: 2
+    MinValue: 0.1
+    MaxValue: 100
+    Description: >-
+      Percentage points by which the new service's 5xx rate may exceed the monolith's on the same
+      route before the divergence alarm asks for a rollback.
+  LatencyP99ThresholdSeconds:
+    Type: Number
+    Default: 1.5
+    Description: p99 target response time (seconds) above which the latency alarms fire, for both target groups.
+  DbFreeStorageThresholdBytes:
+    Type: Number
+    Default: 2147483648
+    Description: Free storage (bytes) on the monolith database below which the storage alarm fires. Default 2 GiB.
+  MonitorDms:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create the AWS/DMS alarms. Requires layer 40 deployed with DeployDms=true (its exports are imported here).
+  DmsCdcLatencyThresholdSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    Description: CDC latency (seconds, source or target side) above which the replication lag alarms fire (3 of 3 minutes).
+
+Conditions:
+  MonitorDmsCondition: !Equals [!Ref MonitorDms, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Load balancer: the two sides of the weighted route, measured with the same metrics so the
+  # dashboard shows them on the same axes.
+  # ---------------------------------------------------------------------------
+  LegacyTargetGroup5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-legacy-tg-5xx'
+      AlarmDescription: The monolith target group returns 5xx (application error, database down). Not a cutover signal by itself - compare with the new service alarm.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LegacyTargetGroup5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NewServiceTargetGroup5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-new-service-tg-5xx'
+      AlarmDescription: The new orders service returns 5xx. Part of CUTOVER-UNHEALTHY - roll back with NewWeight=0 and read the function log group.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref NewService5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  LegacyTargetGroupLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-legacy-tg-latency-p99'
+      AlarmDescription: p99 response time of the monolith is above the SLO. Look at RDS CPU/connections and the fleet CPU first.
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupFullName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NewServiceLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-new-service-latency-p99'
+      AlarmDescription: p99 response time of the new orders service is above the SLO (cold starts, DynamoDB throttling, undersized memory).
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # A Lambda target group has exactly one target; "unhealthy" means the health-check invocation
+  # of the function itself fails or times out.
+  NewServiceUnhealthyHostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-new-service-unhealthy-hosts'
+      AlarmDescription: The orders function fails its ALB health check (GET /health). The weighted rule stops sending it traffic; investigate before raising NewWeight again.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  Alb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-5xx'
+      AlarmDescription: The load balancer itself generates 5xx (no healthy target in a target group of the weighted rule, target timeouts, 502 from a bad Lambda response).
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # New service internals (Lambda + DynamoDB). Errors here usually surface as target 5xx above,
+  # but throttles do not (the ALB sees a slow or 5xx answer only once retries are exhausted).
+  # ---------------------------------------------------------------------------
+  OrdersFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-function-errors'
+      AlarmDescription: The orders function raised unhandled exceptions. Query its log group for "Traceback" and check the AppConfig flags it read.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  OrdersFunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-function-throttles'
+      AlarmDescription: Lambda throttled the orders function (reserved concurrency too low for the current weight, or the account pool is exhausted).
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Read and write throttles summed with metric math; FILL turns "no datapoint" into 0 so the
+  # expression has a value every minute even when one side of the table is idle.
+  OrdersTableThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-table-throttles'
+      AlarmDescription: DynamoDB throttled the orders table (on-demand still enforces per-partition limits - look for a hot customer key, or for the DMS full load competing with the service).
+      Metrics:
+        - Id: m1
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+            Period: 60
+            Stat: Sum
+        - Id: m2
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+            Period: 60
+            Stat: Sum
+        - Id: throttles
+          Label: Throttled read + write events
+          Expression: FILL(m1, 0) + FILL(m2, 0)
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Legacy internals (EC2 fleet + RDS). During the cutover the monolith keeps serving the
+  # remaining weight AND the other routes; it must stay healthy until the last wave.
+  # ---------------------------------------------------------------------------
+  MonolithCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-monolith-cpu'
+      AlarmDescription: Monolith fleet CPU above 80% for 3 minutes. Scale out (DesiredCapacity) or move the next route to the new service sooner.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AutoScalingGroupName'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbFreeStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-free-storage'
+      AlarmDescription: The monolith database is running out of storage. Binary logs kept for CDC (binlog retention hours) count against it - check them first, then grow the volume.
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DbFreeStorageThresholdBytes
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-cpu'
+      AlarmDescription: Monolith database CPU above 80%. A DMS full load reads every row of the source table - schedule it off-peak or lower MaxFullLoadSubTasks.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Replication lag (MonitorDms). AWS/DMS task metrics carry two dimensions: the replication
+  # INSTANCE identifier (the name) and the task's external RESOURCE ID (the last element of the
+  # task ARN, not the task name) - layer 40 exports both. CDCLatencySource = seconds between the
+  # last change committed on MySQL and its capture; CDCLatencyTarget = between capture and the
+  # DynamoDB write. Missing data is not breaching: a stopped task emits nothing and is reported
+  # through the DMS events topic of layer 40 instead.
+  # ---------------------------------------------------------------------------
+  DmsCdcLatencySourceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorDmsCondition
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dms-cdc-latency-source'
+      AlarmDescription: DMS is falling behind reading the MySQL binlog (source busy, network, binlog purged). Reads of migrated orders through the new service return stale data.
+      Namespace: AWS/DMS
+      MetricName: CDCLatencySource
+      Dimensions:
+        - Name: ReplicationInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationInstanceIdentifier'
+        - Name: ReplicationTaskIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationTaskResourceId'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DmsCdcLatencyThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DmsCdcLatencyTargetAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorDmsCondition
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dms-cdc-latency-target'
+      AlarmDescription: DMS captured changes but cannot apply them to DynamoDB fast enough (table throttling, replication instance CPU/memory, apply exceptions).
+      Namespace: AWS/DMS
+      MetricName: CDCLatencyTarget
+      Dimensions:
+        - Name: ReplicationInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationInstanceIdentifier'
+        - Name: ReplicationTaskIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationTaskResourceId'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref DmsCdcLatencyThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DmsCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorDmsCondition
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dms-cpu'
+      AlarmDescription: Replication instance CPU above 85% for 3 minutes. Expected during the full load; if it persists in CDC, choose a larger ReplicationInstanceClass.
+      Namespace: AWS/DMS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ReplicationInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationInstanceIdentifier'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # The cutover signal. Absolute 5xx counts mislead while the weights are uneven (10% of the
+  # traffic can only produce 10% of the errors), so both sides are turned into a 5xx PERCENTAGE
+  # of their own requests and the alarm watches the difference. A shared failure (database down
+  # -> both sides at 100%) does not fire it, because rolling back would not help; a failure of
+  # the new service alone does. FILL(...,0) keeps the expression defined at NewWeight=0.
+  # ---------------------------------------------------------------------------
+  MigrationDivergenceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-new-service-error-divergence'
+      AlarmDescription: !Sub >-
+        The new orders service errors more than ${NewServiceErrorRateDivergencePercent} percentage points above the
+        monolith on /api/orders*: roll back with NewWeight=0 LegacyWeight=100, then compare the two log groups for the
+        same order ids.
+      Metrics:
+        - Id: new5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+                - Name: TargetGroup
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+            Period: 60
+            Stat: Sum
+        - Id: newReq
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+                - Name: TargetGroup
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+            Period: 60
+            Stat: Sum
+        - Id: legacy5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+                - Name: TargetGroup
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupFullName'
+            Period: 60
+            Stat: Sum
+        - Id: legacyReq
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+                - Name: TargetGroup
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupFullName'
+            Period: 60
+            Stat: Sum
+        - Id: newRate
+          Label: New service 5xx %
+          Expression: IF(FILL(newReq, 0) > 0, 100 * FILL(new5xx, 0) / FILL(newReq, 0), 0)
+          ReturnData: false
+        - Id: legacyRate
+          Label: Legacy 5xx %
+          Expression: IF(FILL(legacyReq, 0) > 0, 100 * FILL(legacy5xx, 0) / FILL(legacyReq, 0), 0)
+          ReturnData: false
+        - Id: divergence
+          Label: New service minus legacy 5xx % (percentage points)
+          Expression: newRate - legacyRate
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref NewServiceErrorRateDivergencePercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on during a cutover. The members explain *why*; this one says *whether*
+  # the new service hurts users. Legacy-side and DMS alarms are deliberately not members: they
+  # call for different actions (scale the monolith, restart the task), not for a rollback.
+  # ---------------------------------------------------------------------------
+  CutoverUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-CUTOVER-UNHEALTHY'
+      AlarmDescription: !Sub >-
+        The new orders service is failing or the load balancer cannot serve the weighted route. Roll back with:
+        scripts/deploy-pattern.sh patterns/26-strangler-fig-migration ${Environment} NewWeight=0 LegacyWeight=100
+        (ONLY=30-routing-cutover to redeploy just the routing layer). Traffic moves on the next request; no
+        service redeploy is involved.
+      AlarmRule: !Sub >-
+        ALARM("${NewServiceTargetGroup5xxAlarm}") OR ALARM("${NewServiceUnhealthyHostAlarm}") OR
+        ALARM("${OrdersFunctionErrorsAlarm}") OR ALARM("${MigrationDivergenceAlarm}") OR
+        ALARM("${Alb5xxAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it top to bottom - the split, the new service, the monolith, the replication.
+  # Imported names enter the JSON through the variable map of Fn::Sub. The DMS variables fall
+  # back to a placeholder when MonitorDms=false (empty widgets instead of a failed import); the
+  # DMS alarm ARNs are spliced into the alarm widget only when they exist.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-strangler-fig'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - strangler fig cutover of /api/orders*\nWeights in force: SSM parameters `/${ProjectName}/${Environment}/migration/orders/legacy-weight` and `new-weight` (changed only by redeploying layer 30). Force the new path with the canary header from layer 30's outputs. Roll back: `scripts/deploy-pattern.sh patterns/26-strangler-fig-migration ${Environment} NewWeight=0 LegacyWeight=100`." } },
+
+              { "type": "metric", "x": 0, "y": 2, "width": 8, "height": 6,
+                "properties": { "title": "Requests per target group (the split)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${LegacyTg}", { "label": "legacy" } ],
+                               [ ".", ".", ".", ".", ".", "${OrdersTg}", { "label": "new service" } ] ] } },
+              { "type": "metric", "x": 8, "y": 2, "width": 8, "height": 6,
+                "properties": { "title": "5xx per target group / ALB-generated", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${LegacyTg}", { "label": "legacy 5xx" } ],
+                               [ ".", ".", ".", ".", ".", "${OrdersTg}", { "label": "new service 5xx" } ],
+                               [ ".", "HTTPCode_ELB_5XX_Count", ".", ".", { "label": "ALB 5xx" } ] ] } },
+              { "type": "metric", "x": 16, "y": 2, "width": 8, "height": 6,
+                "properties": { "title": "Target response time p50 / p99 (s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${LegacyTg}", { "stat": "p50", "label": "legacy p50" } ],
+                               [ "...", { "stat": "p99", "label": "legacy p99" } ],
+                               [ ".", ".", ".", ".", ".", "${OrdersTg}", { "stat": "p50", "label": "new p50" } ],
+                               [ "...", { "stat": "p99", "label": "new p99" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 8, "width": 8, "height": 6,
+                "properties": { "title": "Orders function: invocations / errors / throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${FunctionName}" ],
+                               [ ".", "Errors", ".", "." ],
+                               [ ".", "Throttles", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 8, "width": 8, "height": 6,
+                "properties": { "title": "Orders function duration p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${FunctionName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 8, "width": 8, "height": 6,
+                "properties": { "title": "Orders table: consumed capacity / throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${TableName}" ],
+                               [ ".", "ConsumedWriteCapacityUnits", ".", "." ],
+                               [ ".", "ReadThrottleEvents", ".", ".", { "yAxis": "right" } ],
+                               [ ".", "WriteThrottleEvents", ".", ".", { "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 14, "width": 8, "height": 6,
+                "properties": { "title": "Monolith fleet CPU %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}" ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 8, "y": 14, "width": 8, "height": 6,
+                "properties": { "title": "Monolith DB: CPU % / connections", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbId}", { "stat": "Average" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 14, "width": 8, "height": 6,
+                "properties": { "title": "Monolith DB: free storage (bytes)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 300,
+                  "metrics": [ [ "AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", "${DbId}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 20, "width": 8, "height": 6,
+                "properties": { "title": "DMS CDC latency source / target (s)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/DMS", "CDCLatencySource", "ReplicationInstanceIdentifier", "${DmsInstanceId}", "ReplicationTaskIdentifier", "${DmsTaskId}" ],
+                               [ ".", "CDCLatencyTarget", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 20, "width": 8, "height": 6,
+                "properties": { "title": "DMS rows/s written: full load / CDC", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/DMS", "FullLoadThroughputRowsTarget", "ReplicationInstanceIdentifier", "${DmsInstanceId}", "ReplicationTaskIdentifier", "${DmsTaskId}" ],
+                               [ ".", "CDCThroughputRowsTarget", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 20, "width": 8, "height": 6,
+                "properties": { "title": "DMS instance: CPU % / freeable memory", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/DMS", "CPUUtilization", "ReplicationInstanceIdentifier", "${DmsInstanceId}" ],
+                               [ ".", "FreeableMemory", ".", ".", { "yAxis": "right" } ] ] } },
+
+              { "type": "alarm", "x": 0, "y": 26, "width": 24, "height": 3,
+                "properties": { "title": "Alarm status (CUTOVER-UNHEALTHY first)",
+                  "alarms": [ "${CutoverUnhealthyAlarm.Arn}", ${DmsAlarmArns} "${NewServiceTargetGroup5xxAlarm.Arn}", "${MigrationDivergenceAlarm.Arn}",
+                              "${NewServiceUnhealthyHostAlarm.Arn}", "${NewServiceLatencyAlarm.Arn}", "${OrdersFunctionErrorsAlarm.Arn}",
+                              "${OrdersFunctionThrottlesAlarm.Arn}", "${OrdersTableThrottlesAlarm.Arn}", "${Alb5xxAlarm.Arn}",
+                              "${LegacyTargetGroup5xxAlarm.Arn}", "${LegacyTargetGroupLatencyAlarm.Arn}", "${MonolithCpuAlarm.Arn}",
+                              "${DbCpuAlarm.Arn}", "${DbFreeStorageAlarm.Arn}" ] } }
+            ]
+          }
+        - AlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          LegacyTg:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupFullName'
+          OrdersTg:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+          FunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersFunctionName'
+          TableName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+          AsgName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AutoScalingGroupName'
+          DbId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+          DmsInstanceId: !If
+            - MonitorDmsCondition
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationInstanceIdentifier'
+            - not-deployed
+          DmsTaskId: !If
+            - MonitorDmsCondition
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReplicationTaskResourceId'
+            - not-deployed
+          DmsAlarmArns: !If
+            - MonitorDmsCondition
+            - !Sub '"${DmsCdcLatencySourceAlarm.Arn}", "${DmsCdcLatencyTargetAlarm.Arn}", "${DmsCpuAlarm.Arn}",'
+            - ''
+
+Outputs:
+  DashboardName:
+    Value: !Ref Dashboard
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CutoverUnhealthyAlarmName:
+    Description: The one alarm to route to on-call during a cutover
+    Value: !Ref CutoverUnhealthyAlarm
+  CutoverUnhealthyAlarmArn:
+    Description: ARN of the composite alarm (for EventBridge rules or automated rollback)
+    Value: !GetAtt CutoverUnhealthyAlarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CutoverUnhealthyAlarmArn'

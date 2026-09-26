@@ -1,0 +1,608 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 01 Three-tier web app | Layer 50 - observability.
+  CloudWatch alarms for every tier (ALB, EC2, RDS, ElastiCache, WAF), a composite "application
+  unhealthy" alarm, a CloudWatch Synthetics canary probing the public endpoint from outside,
+  and a dashboard that tells the story of a request from edge to database.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [LatencyP99ThresholdSeconds, Target5xxThreshold]
+      - Label: { default: Canary }
+        Parameters: [CanaryRuntimeVersion, CanarySchedule]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LatencyP99ThresholdSeconds:
+    Type: Number
+    Default: 1.5
+    Description: p99 target response time (seconds) above which the latency alarm fires.
+  Target5xxThreshold:
+    Type: Number
+    Default: 10
+    Description: 5xx responses per minute from targets that trigger the error alarm.
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-10.0
+    Description: >-
+      CloudWatch Synthetics runtime. Runtimes are deprecated periodically; check the current list at
+      https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Library.html
+  CanarySchedule:
+    Type: String
+    Default: rate(5 minutes)
+    Description: How often the canary runs (rate(1 minute) in prod is common; each run is billed).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Edge / load balancer alarms
+  # ---------------------------------------------------------------------------
+  AlbTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-target-5xx'
+      AlarmDescription: Application instances are returning 5xx errors (application bug, DB down, dependency failure)
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Target5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  AlbElb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-elb-5xx'
+      AlarmDescription: The ALB itself is generating 5xx (no healthy targets, target timeouts, connection resets)
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Target5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  AlbLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-latency-p99'
+      AlarmDescription: p99 response time from targets is above the SLO. Look at DB latency and CPU first.
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  AlbUnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-unhealthy-hosts'
+      AlarmDescription: At least one target is failing health checks for 3 minutes (Auto Scaling should be replacing it)
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Application tier alarms
+  # ---------------------------------------------------------------------------
+  AsgCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-app-cpu-high'
+      AlarmDescription: Fleet CPU above 85% for 10 minutes despite target tracking - check MaxSize and quotas
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  AppMemoryHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-app-memory-high'
+      AlarmDescription: Memory (CloudWatch agent metric) above 85% - memory leak or undersized instance type
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: mem_used_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Data tier alarms
+  # ---------------------------------------------------------------------------
+  DbCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-cpu-high'
+      AlarmDescription: Database CPU above 80% for 15 minutes - slow queries, missing indexes, or time to scale up / add a read replica
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbFreeStorageLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-storage-low'
+      AlarmDescription: Less than 5 GiB free - storage autoscaling should kick in; if it does not, the database will stop accepting writes
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5368709120
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbConnectionsHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-connections-high'
+      AlarmDescription: Connections at 80% of max_connections - connection leak or pool misconfiguration ("Error establishing connection" is next)
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !If [IsProd, 1600, 160]
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbFreeableMemoryLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-memory-low'
+      AlarmDescription: Freeable memory under 256 MiB - the buffer pool is starving and swap usage will follow
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 268435456
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbReplicaLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-replica-lag'
+      AlarmDescription: Read replica more than 30s behind the primary - reports will show stale data
+      Namespace: AWS/RDS
+      MetricName: ReplicaLag
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Sub '${ProjectName}-${Environment}-mysql-replica'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 30
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ElastiCache publishes per node; nodes of a replication group are named <group>-001, -002...
+  CacheEvictionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cache-evictions'
+      AlarmDescription: Keys are being evicted - the cache is too small for the working set (hit ratio will drop and DB load will rise)
+      Namespace: AWS/ElastiCache
+      MetricName: Evictions
+      Dimensions:
+        - Name: CacheClusterId
+          Value: !Sub
+            - '${GroupId}-001'
+            - GroupId:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheReplicationGroupId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  CacheCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cache-cpu-high'
+      AlarmDescription: Engine CPU (single-threaded) above 80% - expensive commands (KEYS, big SCANs) or time to scale
+      Namespace: AWS/ElastiCache
+      MetricName: EngineCPUUtilization
+      Dimensions:
+        - Name: CacheClusterId
+          Value: !Sub
+            - '${GroupId}-001'
+            - GroupId:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheReplicationGroupId'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  CacheMemoryHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cache-memory-high'
+      AlarmDescription: Dataset above 80% of available memory - evictions are imminent
+      Namespace: AWS/ElastiCache
+      MetricName: DatabaseMemoryUsagePercentage
+      Dimensions:
+        - Name: CacheClusterId
+          Value: !Sub
+            - '${GroupId}-001'
+            - GroupId:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheReplicationGroupId'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Security signal: a spike in WAF blocks usually means an attack or a scraper.
+  # ---------------------------------------------------------------------------
+  WafBlockedSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-waf-blocked-spike'
+      AlarmDescription: More than 1000 requests blocked by WAF in 5 minutes - review sampled requests and consider tightening the rate limit
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - Name: WebACL
+          Value: !Sub '${ProjectName}-${Environment}-web-acl'
+        - Name: Region
+          Value: !Ref AWS::Region
+        - Name: Rule
+          Value: ALL
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Synthetic monitoring: a canary calls the public endpoint from outside the VPC, so it
+  # sees what a user sees (DNS, CloudFront, WAF, ALB, instances).
+  # ---------------------------------------------------------------------------
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-canary-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 31
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  CanaryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: canary-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets   # required by the Synthetics runtime; the API has no resource-level scope
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': CloudWatchSynthetics }
+
+  HealthCanary:
+    Type: AWS::Synthetics::Canary
+    Properties:
+      # Canary names are limited to 21 characters, so no suffix: "app-patterns-staging" is 20.
+      Name: !Sub '${ProjectName}-${Environment}'
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/health'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref CanarySchedule
+      RunConfig:
+        TimeoutInSeconds: 60
+        EnvironmentVariables:
+          TARGET_URL: !Sub
+            - 'https://${Domain}/health'
+            - Domain:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionDomainName'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          // Calls /health through CloudFront. executeHttpStep fails the step on any non-2xx status.
+          exports.handler = async () => {
+            const url = process.env.TARGET_URL;
+            log.info(`Probing ${url}`);
+            await synthetics.executeHttpStep('health', url);
+            log.info('Health endpoint returned 2xx');
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  CanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-canary-failed'
+      AlarmDescription: The public health endpoint is failing from outside AWS - users are affected
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref HealthCanary
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching   # a canary that stops reporting is itself a problem
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on. Individual alarms explain *why*; this one says *whether* users hurt.
+  # ---------------------------------------------------------------------------
+  ApplicationUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-APPLICATION-UNHEALTHY'
+      AlarmDescription: Customer-facing impact detected (errors, latency, unhealthy targets or failing canary)
+      AlarmRule: !Sub >-
+        ALARM("${AlbTarget5xxAlarm}") OR ALARM("${AlbElb5xxAlarm}") OR
+        ALARM("${AlbLatencyP99Alarm}") OR ALARM("${AlbUnhealthyHostsAlarm}") OR
+        ALARM("${CanaryFailedAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it top to bottom like a request - edge, load balancer, app, data.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-three-tier'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - three-tier web app. Read top to bottom: edge, load balancer, application, data." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Canary success %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "CloudWatchSynthetics", "SuccessPercent", "CanaryName", "${HealthCanary}" ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "WAF allowed vs blocked", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/WAFV2", "AllowedRequests", "WebACL", "${ProjectName}-${Environment}-web-acl", "Region", "${AWS::Region}", "Rule", "ALL" ],
+                               [ ".", "BlockedRequests", ".", ".", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "ALB requests", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "ALB 5xx (target vs ALB-generated)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${AlbFullName}" ],
+                               [ ".", "HTTPCode_ELB_5XX_Count", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Target response time p50 / p99", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbFullName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Healthy / unhealthy targets", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${TargetGroupFullName}" ],
+                               [ ".", "UnHealthyHostCount", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Fleet CPU %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}" ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Fleet memory %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "mem_used_percent", "AutoScalingGroupName", "${AsgName}" ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Instances in service", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${AsgName}" ],
+                               [ ".", "GroupDesiredCapacity", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "RDS CPU % and connections", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbId}", { "stat": "Average" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "RDS read / write latency (s)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "ReadLatency", "DBInstanceIdentifier", "${DbId}" ],
+                               [ ".", "WriteLatency", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Cache hits / misses / evictions", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ElastiCache", "CacheHits", "CacheClusterId", "${CacheId}-001" ],
+                               [ ".", "CacheMisses", ".", "." ],
+                               [ ".", "Evictions", ".", "." ] ] } }
+            ]
+          }
+        - AlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          TargetGroupFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+          AsgName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          DbId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+          CacheId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheReplicationGroupId'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref ApplicationUnhealthyAlarm
+  CanaryName:
+    Value: !Ref HealthCanary

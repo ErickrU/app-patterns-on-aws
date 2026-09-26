@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "OnPremDomainName", "ParameterValue": "corp.example.com" },
+  { "ParameterKey": "OnPremDnsServerIp1", "ParameterValue": "10.200.0.10" },
+  { "ParameterKey": "OnPremDnsServerIp2", "ParameterValue": "10.200.0.11" },
+  { "ParameterKey": "PrivateHostedZoneName", "ParameterValue": "cloud.example.com" },
+  { "ParameterKey": "ExampleRecordName", "ParameterValue": "app" },
+  { "ParameterKey": "ExampleRecordIp", "ParameterValue": "10.20.1.10" }
+]

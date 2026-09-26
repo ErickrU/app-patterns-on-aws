@@ -1,0 +1,11 @@
+[
+  { "ParameterKey": "MonthlyBudgetUsd", "ParameterValue": "5000" },
+  { "ParameterKey": "EnvironmentBudgetUsd", "ParameterValue": "3500" },
+  { "ParameterKey": "Ec2RunningHoursBudget", "ParameterValue": "8000" },
+  { "ParameterKey": "FinOpsEmail", "ParameterValue": "finops@example.com" },
+  { "ParameterKey": "EnableBudgetAction", "ParameterValue": "false" },
+  { "ParameterKey": "AnomalyAbsoluteThresholdUsd", "ParameterValue": "100" },
+  { "ParameterKey": "AnomalyPercentThreshold", "ParameterValue": "10" },
+  { "ParameterKey": "ConfigSetup", "ParameterValue": "rules" },
+  { "ParameterKey": "CreateCostExport", "ParameterValue": "true" }
+]

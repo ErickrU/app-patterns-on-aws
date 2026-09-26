@@ -1,0 +1,404 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 26 Strangler fig migration | Layer 20 - new service.
+  The first capability carved out of the monolith: an "orders" microservice made of a DynamoDB
+  table (single-table design, on-demand, CMK encrypted, streams on) and a Python Lambda function
+  registered in a Lambda target group of the shared ALB. Nothing routes to it yet: layer 30
+  attaches the weighted listener rules, layer 40 back-fills the table from MySQL with DMS and
+  layer 50 adds the alarms.
+
+# ---------------------------------------------------------------------------------------------
+# DESIGN NOTES (README author)
+#
+# * The function runs OUTSIDE the VPC on purpose. It only talks to DynamoDB and CloudWatch, both
+#   reachable through the public service endpoints over the AWS network, so there is nothing to
+#   gain from ENIs in the private subnets and something to lose (cold-start ENI attach, NAT or
+#   endpoint costs). Should a later wave need the monolith database (for example a read-through
+#   during dual-write), add VpcConfig with the PrivateAppSubnetIds export and a security group
+#   allowed by DbSecurityGroupId.
+# * Every response carries the header X-Served-By: new-service and "source": "new-service" in
+#   the JSON body, so a tester can tell which side of the weighted rule answered a request.
+# * Health checks on a Lambda target group are Lambda invocations (one per 35 seconds per ALB
+#   node, roughly 5,000 invocations a day for a 2-AZ ALB): negligible cost, but they show up in
+#   the Invocations metric and in the log group as GET /health lines.
+# ---------------------------------------------------------------------------------------------
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Orders function }
+        Parameters: [LambdaMemoryMb, ReservedConcurrency, LogRetentionDays]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LambdaMemoryMb:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 10240
+    Description: >-
+      Memory of the orders function. CPU scales with memory; 512 MB keeps the boto3 cold start
+      under a second on arm64 and is the sweet spot for a request/response handler.
+  ReservedConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 1000
+    Description: >-
+      Reserved concurrent executions for the orders function. 0 (default) means no reservation:
+      the function shares the account's unreserved concurrency pool. Set a value to cap the new
+      service's blast radius while it only serves a slice of the traffic.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: Retention of the function log group in days. Use 365 or more in prod (parameters/prod).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasReservedConcurrency: !Not [!Equals [!Ref ReservedConcurrency, '0']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Orders table: single-table design, one item per order.
+  #
+  # KEY CONVENTIONS - layer 40 (DMS object mapping from the legacy MySQL `orders` table) and the
+  # README follow these exactly, so the function reads back-filled rows and its own writes alike:
+  #   PK     = ORDER#<order_id>            SK     = META
+  #   GSI1PK = CUSTOMER#<customer_id>      GSI1SK = <created_at>   (ISO-8601 UTC, sortable)
+  #   plain attributes: orderId (S), customerId (S), total (N), createdAt (S), status (S),
+  #                     origin (S) = new-service | legacy-cdc  (who wrote the item)
+  # Access patterns: GetItem by order id (PK/SK), Query byCustomer for "orders of a customer,
+  # newest first" (GSI1PK, GSI1SK descending). SK = META leaves room for child items per order
+  # (ORDER#<id> / LINE#<n>, ORDER#<id> / EVENT#<ts>) without a second table.
+  # The stream (NEW_AND_OLD_IMAGES) is exported for later consumers (reconciliation against the
+  # monolith database, event publishing to the migration bus) and is free until read.
+  # ---------------------------------------------------------------------------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-orders'
+      BillingMode: PAY_PER_REQUEST     # traffic ramps from 0% to 100% during the cutover; no forecast to provision against
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: byCustomer
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }   # ALL avoids a second read per order; costs storage, not RCUs
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: !If [IsProd, 35, 7]
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Log group, created explicitly so retention and encryption are under our control. The name
+  # lives under /${ProjectName}/${Environment}/ because the pattern's KMS key (layer 10) only
+  # lets CloudWatch Logs use it for log groups with that prefix; a /aws/lambda/... name could
+  # not be encrypted with the key. The function is bound to it with LoggingConfig.LogGroup.
+  # ---------------------------------------------------------------------------
+  OrdersFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/strangler-fig/orders'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Execution role: least privilege, scoped to this table, this index and this log group.
+  # ---------------------------------------------------------------------------
+  OrdersFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-orders-function'
+      Description: Execution role of the strangler fig orders function
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: orders-function
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt OrdersFunctionLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              # Item-level actions plus Scan on the TABLE. Scan is only used by the unfiltered
+              # GET /api/orders (bounded to 20 items) so the lab has a listing endpoint.
+              - Sid: OrdersTableItems
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource: !GetAtt OrdersTable.Arn
+              # Query on the byCustomer index (indexes are separate resources in IAM).
+              - Sid: OrdersIndexQuery
+                Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub '${OrdersTable.Arn}/index/*'
+              # The table is encrypted with the pattern's CMK; DynamoDB calls KMS on the caller's
+              # behalf, hence the ViaService condition (the role cannot use the key directly).
+              - Sid: TableEncryptionKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.${AWS::URLSuffix}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # The orders function. It is an ALB target, so it receives the ALB event shape (httpMethod,
+  # path, queryStringParameters, headers, body, requestContext.elb) and must answer with
+  # statusCode + statusDescription + isBase64Encoded + headers + body. Inline code keeps the
+  # pattern self-contained (no artifact bucket); a real service would ship a container image or
+  # a zip built by the pipeline. Routes:
+  #   GET  /health                       liveness for the target group health check
+  #   GET  /api/orders?customerId=<id>   Query byCustomer, newest first (max 20)
+  #   GET  /api/orders                   Scan, max 20 (lab listing endpoint)
+  #   GET  /api/orders/<id>              GetItem
+  #   POST /api/orders {customerId,total} PutItem (uuid id, createdAt now, status CREATED)
+  # One JSON log line per request (method, path, status, latency ms) feeds the Logs Insights
+  # queries and the metric filters of layer 50.
+  # ---------------------------------------------------------------------------
+  OrdersFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: OrdersFunctionLogGroup
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-orders'
+      Description: Orders microservice behind the shared ALB (strangler fig) - app-patterns-on-aws 26
+      Runtime: python3.12
+      Architectures: [arm64]       # Graviton: ~20% cheaper per GB-second, same boto3 code
+      Handler: index.handler
+      MemorySize: !Ref LambdaMemoryMb
+      Timeout: 10                  # well under the ALB idle timeout (60s) so the ALB never sees a hung target
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrency, !Ref AWS::NoValue]
+      Role: !GetAtt OrdersFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: Text            # our own JSON lines; Logs Insights discovers the fields automatically
+        LogGroup: !Ref OrdersFunctionLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrdersTable
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+      Code:
+        ZipFile: |
+          import base64, json, os, time, uuid, boto3
+
+          TABLE = os.environ['TABLE_NAME']
+          ddb = boto3.client('dynamodb')
+          H = {'Content-Type': 'application/json', 'X-Served-By': 'new-service'}
+          ST = {200: '200 OK', 201: '201 Created', 400: '400 Bad Request', 404: '404 Not Found',
+                405: '405 Method Not Allowed', 500: '500 Internal Server Error'}
+
+
+          def _item(i):
+              # Same shape for rows written here and rows back-filled by DMS (layer 40).
+              return {'orderId': i['PK']['S'][6:], 'customerId': i.get('GSI1PK', {}).get('S', 'CUSTOMER#')[9:],
+                      'total': float(i['total']['N']) if 'total' in i else None,
+                      'createdAt': i.get('createdAt', {}).get('S'), 'status': i.get('status', {}).get('S'),
+                      'origin': i.get('origin', {}).get('S')}
+
+
+          def _route(m, path, qs, body):
+              if path == '/health':
+                  return 200, {'status': 'ok'}
+              parts = path.strip('/').split('/')
+              if parts[:2] != ['api', 'orders'] or len(parts) > 3:
+                  return 404, {'message': 'not found'}
+              oid = parts[2] if len(parts) == 3 else None
+              if m == 'GET' and not oid:
+                  cid = (qs or {}).get('customerId')
+                  if cid:
+                      r = ddb.query(TableName=TABLE, IndexName='byCustomer', KeyConditionExpression='GSI1PK = :c',
+                                    ExpressionAttributeValues={':c': {'S': 'CUSTOMER#' + cid}},
+                                    ScanIndexForward=False, Limit=20)
+                  else:
+                      r = ddb.scan(TableName=TABLE, Limit=20)
+                  return 200, {'orders': [_item(i) for i in r['Items'] if i.get('SK', {}).get('S') == 'META']}
+              if m == 'POST' and not oid:
+                  b = json.loads(body or '{}')
+                  cid, total = str(b.get('customerId', '')), b.get('total')
+                  if not cid or isinstance(total, bool) or not isinstance(total, (int, float)):
+                      return 400, {'message': 'customerId (string) and total (number) are required'}
+                  oid, ts = str(uuid.uuid4()), time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                  ddb.put_item(TableName=TABLE, ConditionExpression='attribute_not_exists(PK)', Item={
+                      'PK': {'S': 'ORDER#' + oid}, 'SK': {'S': 'META'}, 'GSI1PK': {'S': 'CUSTOMER#' + cid},
+                      'GSI1SK': {'S': ts}, 'orderId': {'S': oid}, 'customerId': {'S': cid},
+                      'total': {'N': str(total)}, 'createdAt': {'S': ts}, 'status': {'S': 'CREATED'},
+                      'origin': {'S': 'new-service'}})
+                  return 201, {'orderId': oid, 'customerId': cid, 'total': total, 'createdAt': ts, 'status': 'CREATED'}
+              if m == 'GET':
+                  r = ddb.get_item(TableName=TABLE, Key={'PK': {'S': 'ORDER#' + oid}, 'SK': {'S': 'META'}})
+                  return (200, _item(r['Item'])) if 'Item' in r else (404, {'message': 'order not found'})
+              return 405, {'message': 'method not allowed'}
+
+
+          def handler(event, context):
+              t0, m, path = time.time(), event.get('httpMethod', ''), event.get('path', '/')
+              body = event.get('body') or ''
+              if event.get('isBase64Encoded'):
+                  body = base64.b64decode(body).decode('utf-8')
+              try:
+                  code, out = _route(m, path, event.get('queryStringParameters'), body)
+              except (ValueError, KeyError) as e:
+                  code, out = 400, {'message': 'invalid request body'}
+              except Exception as e:
+                  code, out = 500, {'message': 'internal error'}
+                  print(json.dumps({'event': 'error', 'path': path, 'error': str(e)[:300]}))
+              out['source'] = 'new-service'
+              ms = int((time.time() - t0) * 1000)
+              print(json.dumps({'event': 'request', 'method': m, 'path': path, 'status': code, 'ms': ms}))
+              return {'statusCode': code, 'statusDescription': ST.get(code, str(code)), 'isBase64Encoded': False,
+                      'headers': H, 'body': json.dumps(out)}
+
+  # ---------------------------------------------------------------------------
+  # ALB -> Lambda wiring. Elastic Load Balancing must be allowed to invoke the function BEFORE
+  # the target is registered (registration fails otherwise). Restricting the permission to the
+  # target group ARN would create a cycle (permission -> target group -> function -> permission),
+  # so the permission is scoped to the service principal acting for THIS account and the target
+  # group depends on it explicitly.
+  # ---------------------------------------------------------------------------
+  OrdersFunctionAlbPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrdersFunction
+      Action: lambda:InvokeFunction
+      Principal: elasticloadbalancing.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # Lambda target group: no VPC, protocol or port (the ALB invokes the function directly).
+  # Health checks are real invocations of GET /health; 35s is the default and keeps the cost
+  # negligible while still pulling a broken deployment out within ~70s (2 failures).
+  OrdersTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    DependsOn: OrdersFunctionAlbPermission
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-orders'
+      TargetType: lambda
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 35
+      HealthCheckTimeoutSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        # Single-value headers: the function receives `headers` / `queryStringParameters` as
+        # plain maps (the multi-value variant changes the event shape to lists).
+        - { Key: lambda.multi_value_headers.enabled, Value: 'false' }
+      Targets:
+        - Id: !GetAtt OrdersFunction.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  OrdersTableName:
+    Description: DynamoDB table of the orders service (DMS target in layer 40)
+    Value: !Ref OrdersTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+  OrdersTableArn:
+    Value: !GetAtt OrdersTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+  OrdersTableStreamArn:
+    Description: DynamoDB stream (NEW_AND_OLD_IMAGES) for reconciliation and event consumers
+    Value: !GetAtt OrdersTable.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableStreamArn'
+  OrdersFunctionArn:
+    Value: !GetAtt OrdersFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersFunctionArn'
+  OrdersFunctionName:
+    Description: Dimension value (FunctionName) for AWS/Lambda metrics
+    Value: !Ref OrdersFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersFunctionName'
+  OrdersFunctionRoleArn:
+    Value: !GetAtt OrdersFunctionRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersFunctionRoleArn'
+  OrdersTargetGroupArn:
+    Description: Lambda target group of the new service (other side of the weighted forward in layer 30)
+    Value: !Ref OrdersTargetGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupArn'
+  OrdersTargetGroupFullName:
+    Description: Dimension value (TargetGroup) for AWS/ApplicationELB metrics
+    Value: !GetAtt OrdersTargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+  OrdersFunctionLogGroupName:
+    Description: CloudWatch Logs group with one JSON line per request (method, path, status, ms)
+    Value: !Ref OrdersFunctionLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersFunctionLogGroupName'

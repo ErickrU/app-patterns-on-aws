@@ -1,0 +1,302 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 23 CI/CD pipeline | Layer 40 - observability.
+  CodePipeline and CodeDeploy publish events, not metrics: EventBridge rules write pipeline and
+  deployment state changes to a log group, metric filters turn them into metrics (executions and
+  deployments by state), alarms fire on failed executions, failed deployments and failed release
+  builds, and a dashboard shows delivery health (executions, failures, build duration, lead time)
+  next to the runtime health of the blue/green service and the canary function.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Delivery events log group. EventBridge needs a resource policy on the log group to write to
+  # it (an account has at most 10 CloudWatch Logs resource policies; reuse one per account in
+  # real life). The input transformers below reshape each event into a small JSON object so the
+  # metric filters and Logs Insights queries have stable field names.
+  # ---------------------------------------------------------------------------
+  EventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/events'
+      RetentionInDays: !If [IsProd, 731, 90]   # delivery history is the raw material of DORA metrics: keep it
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+  EventsLogGroupPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-eventbridge-to-logs'
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowEventBridgeDelivery",
+              "Effect": "Allow",
+              "Principal": { "Service": ["events.amazonaws.com", "delivery.logs.amazonaws.com"] },
+              "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+              "Resource": "${EventsLogGroup.Arn}",
+              "Condition": { "StringEquals": { "aws:SourceAccount": "${AWS::AccountId}" } }
+            }
+          ]
+        }
+
+  PipelineEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-pipeline-events-to-logs'
+      Description: Record CodePipeline execution state changes of this project
+      State: ENABLED
+      EventPattern:
+        source: [aws.codepipeline]
+        detail-type: [CodePipeline Pipeline Execution State Change]
+        detail:
+          pipeline:
+            - prefix: !Sub '${ProjectName}-${Environment}-'
+      Targets:
+        - Id: events-log-group
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${EventsLogGroup}'
+          InputTransformer:
+            InputPathsMap:
+              name: $.detail.pipeline
+              state: $.detail.state
+              executionId: $.detail.execution-id
+              time: $.time
+            InputTemplate: '{"source": "pipeline", "name": "<name>", "state": "<state>", "executionId": "<executionId>", "time": "<time>"}'
+  DeploymentEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-deployment-events-to-logs'
+      Description: Record CodeDeploy deployment state changes of this project
+      State: ENABLED
+      EventPattern:
+        source: [aws.codedeploy]
+        detail-type: [CodeDeploy Deployment State-change Notification]
+        detail:
+          application:
+            - prefix: !Sub '${ProjectName}-${Environment}-'
+      Targets:
+        - Id: events-log-group
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${EventsLogGroup}'
+          InputTransformer:
+            InputPathsMap:
+              application: $.detail.application
+              deploymentGroup: $.detail.deploymentGroup
+              state: $.detail.state
+              deploymentId: $.detail.deploymentId
+              time: $.time
+            InputTemplate: '{"source": "deployment", "application": "<application>", "deploymentGroup": "<deploymentGroup>", "state": "<state>", "deploymentId": "<deploymentId>", "time": "<time>"}'
+
+  # ---------------------------------------------------------------------------
+  # Events -> metrics. One filter per alarm (no dimensions, simple to alarm on) and one filter per
+  # dashboard breakdown (dimensions on pipeline / application and state).
+  # ---------------------------------------------------------------------------
+  PipelineFailedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EventsLogGroup
+      FilterName: pipeline-executions-failed
+      FilterPattern: '{ $.source = "pipeline" && $.state = "FAILED" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/cicd'
+          MetricName: PipelineExecutionsFailed
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+  PipelineExecutionsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EventsLogGroup
+      FilterName: pipeline-executions-by-state
+      FilterPattern: '{ $.source = "pipeline" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/cicd'
+          MetricName: PipelineExecutions
+          MetricValue: '1'
+          Unit: Count
+          Dimensions:
+            - { Key: Pipeline, Value: $.name }
+            - { Key: State, Value: $.state }
+  DeploymentsFailedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EventsLogGroup
+      FilterName: deployments-failed
+      FilterPattern: '{ $.source = "deployment" && $.state = "FAILURE" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/cicd'
+          MetricName: DeploymentsFailed
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+  DeploymentsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EventsLogGroup
+      FilterName: deployments-by-state
+      FilterPattern: '{ $.source = "deployment" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/cicd'
+          MetricName: Deployments
+          MetricValue: '1'
+          Unit: Count
+          Dimensions:
+            - { Key: Application, Value: $.application }
+            - { Key: State, Value: $.state }
+
+  # ---------------------------------------------------------------------------
+  # Alarms: a failed pipeline execution, a failed (rolled back) deployment, a failed release build.
+  # All go to the notification topic; a broken pipeline is a ticket, not a page, unless it blocks a
+  # fix for a live incident.
+  # ---------------------------------------------------------------------------
+  PipelineFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-pipeline-execution-failed'
+      AlarmDescription: A pipeline execution of this project failed in the last 5 minutes. Open the execution in the CodePipeline console (link in the notification).
+      Namespace: !Sub '${ProjectName}/${Environment}/cicd'
+      MetricName: PipelineExecutionsFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  DeploymentFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-deployment-failed'
+      AlarmDescription: A CodeDeploy deployment failed or was rolled back (hook reported Failed, alarm fired, or tasks never became healthy). Check the deployment events in the CodeDeploy console.
+      Namespace: !Sub '${ProjectName}/${Environment}/cicd'
+      MetricName: DeploymentsFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  ReleaseBuildFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-release-failed'
+      AlarmDescription: The Lambda release job failed (its CodeDeploy deployment rolled back, or publishing the version failed)
+      Namespace: AWS/CodeBuild
+      MetricName: FailedBuilds
+      Dimensions:
+        - Name: ProjectName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LambdaReleaseProjectName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: delivery on top (are we shipping, how often, how fast, how often does it fail),
+  # runtime below (what the deployments did to the service).
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-ci-cd'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - CI/CD. Row 1: pipeline executions, deployments and builds. Row 2: duration and lead time. Rows 3-4: what deployments did to the blue/green service and the canary function." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Pipeline executions by pipeline and state (per hour)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 3600,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Pipeline,State} MetricName=\"PipelineExecutions\"', 'Sum', 3600)", "label": "", "id": "p" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "CodeDeploy deployments by application and state (per hour)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 3600,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Application,State} MetricName=\"Deployments\"', 'Sum', 3600)", "label": "", "id": "d" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "CodeBuild: builds and failed builds by project (per hour)", "region": "${AWS::Region}", "view": "timeSeries", "period": 3600,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/CodeBuild,ProjectName} ${ProjectName}-${Environment} MetricName=\"Builds\"', 'Sum', 3600)", "label": "", "id": "b" } ],
+                               [ { "expression": "SEARCH('{AWS/CodeBuild,ProjectName} ${ProjectName}-${Environment} MetricName=\"FailedBuilds\"', 'Sum', 3600)", "label": "", "id": "f" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "CodeBuild duration by project (s, average)", "region": "${AWS::Region}", "view": "timeSeries", "period": 3600,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/CodeBuild,ProjectName} ${ProjectName}-${Environment} MetricName=\"Duration\"', 'Average', 3600)", "label": "", "id": "dur" } ] ] } },
+              { "type": "log", "x": 8, "y": 7, "width": 16, "height": 6,
+                "properties": { "title": "Lead time proxy: pipeline execution duration, latest executions (minutes)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${EventsLogGroup}' | filter source = \"pipeline\" | stats min(toMillis(@timestamp)) as started, max(toMillis(@timestamp)) as finished, latest(state) as last_state by executionId, name | fields name, executionId, last_state, (finished - started) / 60000 as minutes | sort started desc | limit 20" } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Blue/green ALB: requests and target 5xx", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}", { "stat": "Sum" } ],
+                               [ ".", "HTTPCode_Target_5XX_Count", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Blue/green ALB: healthy targets per target group (the swap is visible here)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/ApplicationELB,LoadBalancer,TargetGroup} LoadBalancer=\"${AlbFullName}\" MetricName=\"HealthyHostCount\"', 'Maximum', 60)", "label": "", "id": "h" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Blue/green ALB: target response time p99 (s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbFullName}", { "stat": "p99" } ] ],
+                  "annotations": { "horizontal": [ { "value": 1, "label": "rollback alarm" } ] } } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Canary function: invocations by executed version (the 10% / 100% shift)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/Lambda,ExecutedVersion,FunctionName,Resource} FunctionName=\"${CanaryFunction}\" MetricName=\"Invocations\"', 'Sum', 60)", "label": "", "id": "inv" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Canary function: errors on the live alias", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Errors", "FunctionName", "${CanaryFunction}", "Resource", "${CanaryFunction}:live", { "stat": "Sum" } ],
+                               [ ".", "Invocations", ".", ".", ".", ".", { "stat": "Sum" } ] ] } },
+              { "type": "alarm", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Delivery and rollback alarms", "alarms": [
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${PipelineFailedAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${DeploymentFailedAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ReleaseBuildFailedAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-bg-target-5xx",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-bg-latency-p99",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-canary-app-errors" ] } }
+            ]
+          }
+        - Namespace: !Sub '${ProjectName}/${Environment}/cicd'
+          AlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          CanaryFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CanaryFunctionName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  EventsLogGroupName:
+    Description: Pipeline and deployment state changes as JSON lines (query with Logs Insights)
+    Value: !Ref EventsLogGroup
+  DeliveryMetricNamespace:
+    Value: !Sub '${ProjectName}/${Environment}/cicd'

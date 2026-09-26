@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "DesiredCountDev", "ParameterValue": "2" },
+  { "ParameterKey": "TaskCpu", "ParameterValue": "512" },
+  { "ParameterKey": "TaskMemory", "ParameterValue": "1024" }
+]

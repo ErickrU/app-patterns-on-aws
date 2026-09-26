@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "5" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "10" },
+  { "ParameterKey": "MaxOutputTokens", "ParameterValue": "384" }
+]

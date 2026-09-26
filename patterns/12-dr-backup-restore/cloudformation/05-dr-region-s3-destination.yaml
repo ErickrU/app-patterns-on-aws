@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain the replica in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 12 DR backup and restore | Layer 05 - DR Region S3 destination.
+  Deployed in the DR REGION. Versioned, KMS-encrypted destination bucket for S3 Cross-Region
+  Replication of the application data bucket created in the primary Region by layer 20.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Retention }
+        Parameters: [NoncurrentVersionRetentionDays]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  NoncurrentVersionRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: >-
+      Days to keep overwritten or deleted object versions in the replica. This is the window in
+      which an accidental overwrite or a ransomware encryption run in the primary Region can be
+      undone from the DR copy.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Replica bucket. Same-account replication needs no bucket policy grant for the replication
+  # role: the role's IAM policy (layer 20) is enough. Replicated objects are re-encrypted with
+  # the DR Region key from layer 00, which the role may use through the account's IAM policies.
+  #
+  # Delete markers are NOT replicated by the rule in layer 20, and noncurrent versions are kept
+  # for NoncurrentVersionRetentionDays, so a "delete everything" event in the primary Region
+  # leaves this bucket intact.
+  # ---------------------------------------------------------------------------
+  ReplicaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-data-replica-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true   # one data key per bucket instead of per object: ~99% fewer KMS calls
+      # Versioning is mandatory on both ends of a replication rule.
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentVersionRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # Replicas are rarely read; Intelligent-Tiering moves cold objects to cheaper tiers
+          # automatically and has no retrieval fee, so a restore is never slowed down.
+          - Id: tier-replica
+            Status: Enabled
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: dr-region }
+
+  ReplicaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReplicaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+      # Deliberately no statement restricting writers: after a failover the application in the
+      # DR Region writes to this bucket directly (see the README, "S3 replica promotion"). If you
+      # want the replica read-only until then, add a Deny on s3:PutObject for every principal
+      # except the replication role and remove it as a runbook step.
+
+Outputs:
+  ReplicaBucketName:
+    Value: !Ref ReplicaBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataReplicaBucketName'
+  ReplicaBucketArn:
+    Description: Pass this to layer 20 (DestinationBucketArn parameter)
+    Value: !GetAtt ReplicaBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataReplicaBucketArn'
+  ReplicaBucketRegionalDomainName:
+    Description: Endpoint to point the application at after an S3 failover
+    Value: !GetAtt ReplicaBucket.RegionalDomainName

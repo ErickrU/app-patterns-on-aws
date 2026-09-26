@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "EnableFifoVariant", "ParameterValue": "false" },
+  { "ParameterKey": "BacklogAgeThresholdSeconds", "ParameterValue": "600" },
+  { "ParameterKey": "QueueDepthThreshold", "ParameterValue": "10000" },
+  { "ParameterKey": "ConsumerErrorThreshold", "ParameterValue": "3" },
+  { "ParameterKey": "Api5xxThreshold", "ParameterValue": "3" },
+  { "ParameterKey": "Api4xxSpikeThreshold", "ParameterValue": "1000" },
+  { "ParameterKey": "ApiLatencyP99ThresholdMs", "ParameterValue": "800" }
+]

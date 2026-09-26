@@ -1,0 +1,34 @@
+# app-patterns-on-aws | 05 Containers on EKS | HorizontalPodAutoscaler for the sample application.
+# Needs metrics-server (installed as an add-on in layer 20). Scales on CPU relative to requests;
+# scale-out is fast, scale-in waits 5 minutes of low load and removes at most half the pods per
+# minute, so a brief dip never empties the deployment. Karpenter adds nodes when pods go Pending.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sample-app
+  namespace: app
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sample-app
+  minReplicas: 3          # one per AZ
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - { type: Percent, value: 100, periodSeconds: 60 }   # double every minute if needed
+        - { type: Pods, value: 4, periodSeconds: 60 }
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - { type: Percent, value: 50, periodSeconds: 60 }

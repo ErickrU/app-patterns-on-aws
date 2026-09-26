@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "OnPremDomainName", "ParameterValue": "corp.example.com" },
+  { "ParameterKey": "OnPremDnsServerIp1", "ParameterValue": "10.200.0.10" },
+  { "ParameterKey": "OnPremDnsServerIp2", "ParameterValue": "10.200.0.11" },
+  { "ParameterKey": "BlockedDomains", "ParameterValue": "malware.example.net,*.phishing.example.org,cryptominer.example.com,*.dyndns.example.net" },
+  { "ParameterKey": "FirewallDropsPer5MinThreshold", "ParameterValue": "2000" },
+  { "ParameterKey": "DnsBlocksPer5MinThreshold", "ParameterValue": "100" }
+]

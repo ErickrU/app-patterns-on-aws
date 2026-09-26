@@ -1,0 +1,468 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 26 Strangler fig migration | Layer 30 - routing cutover.
+  The strangler itself: path-based listener rules on the monolith's HTTP listener that split
+  /api/orders* between the legacy target group and the new orders service by weight (with
+  stickiness so a user never flips mid-session), a header rule so testers can force the new
+  path, an AppConfig feature-flag profile for the fine-grained read/write switches, an
+  EventBridge bus that records migration events and SSM parameters that publish the current
+  weights. Re-deploy with new LegacyWeight/NewWeight values to move traffic: 90/10, 50/50,
+  0/100, then delete the rule (or the monolith route) once the wave is complete.
+
+# ---------------------------------------------------------------------------------------------
+# HOW THE CUTOVER WORKS (README author)
+#
+# Rule evaluation order on the listener (lowest priority number first):
+#   50   /api/orders* AND header X-Canary: true  -> 100% new service   (testers, synthetic checks)
+#   100  /api/orders*                            -> weighted legacy/new (real users, sticky)
+#   200  /api/customers*                         -> 100% legacy         (next wave, pinned on purpose)
+#   default (layer 10)                           -> legacy              (everything else)
+#
+# * Weights are relative: ALB normalises them, so 90/10 and 9/1 behave the same. Keeping them
+#   summing to 100 (the defaults do) is a convention that makes the SSM parameters readable as
+#   percentages; the template does not enforce it.
+# * Rolling back is a parameter change (NewWeight 0) that takes effect on the next request; no
+#   redeploy of either service. Setting a weight to 0 keeps the target group in the rule (health
+#   checks continue) but sends it no traffic.
+# * The AppConfig deployment is part of stack creation and CloudFormation waits for it to reach
+#   COMPLETE: with the prod strategy (20 min linear + 10 min bake) the first prod deploy of this
+#   layer takes about 30 minutes. dev/staging use a 1-minute roll-out with no bake time.
+# ---------------------------------------------------------------------------------------------
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Weighted routing for /api/orders* }
+        Parameters: [LegacyWeight, NewWeight, StickinessDurationSeconds]
+      - Label: { default: Canary header rule }
+        Parameters: [EnableCanaryHeaderRule, CanaryHeaderName, CanaryHeaderValue]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LegacyWeight:
+    Type: Number
+    Default: 90
+    MinValue: 0
+    MaxValue: 100
+    Description: Share of /api/orders* requests forwarded to the monolith (relative weight, 0-100).
+  NewWeight:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    MaxValue: 100
+    Description: Share of /api/orders* requests forwarded to the new orders service (relative weight, 0-100).
+  StickinessDurationSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 1
+    MaxValue: 604800
+    Description: >-
+      How long (seconds) a client keeps hitting the target group it was first routed to. One hour
+      covers a typical session so nobody sees the legacy and the new representation of the same
+      order within one visit.
+  EnableCanaryHeaderRule:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create the header-based rule that forces /api/orders* to the new service for testers.
+  CanaryHeaderName:
+    Type: String
+    Default: X-Canary
+    AllowedPattern: '^[A-Za-z0-9-]{1,40}$'
+    Description: HTTP header that selects the new service unconditionally.
+  CanaryHeaderValue:
+    Type: String
+    Default: 'true'
+    MinLength: 1
+    MaxLength: 128
+    Description: Value the canary header must carry (exact match, case-insensitive on the ALB).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  CanaryHeaderEnabled: !Equals [!Ref EnableCanaryHeaderRule, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Listener rules. The listener and both target groups belong to other stacks (imports), so this
+  # stack can be updated or deleted without touching either service. Listener rules are not
+  # taggable in CloudFormation.
+  # ---------------------------------------------------------------------------
+
+  # Priority 50 - evaluated before the weighted rule. A request for /api/orders* that carries the
+  # canary header always lands on the new service, whatever the weights are: this is how the
+  # team (and the synthetic canary of layer 50) exercises the new path at 0% public traffic.
+  OrdersCanaryHeaderRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: CanaryHeaderEnabled
+    Properties:
+      ListenerArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-HttpListenerArn'
+      Priority: 50
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ['/api/orders', '/api/orders/*']
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: !Ref CanaryHeaderName
+            Values: [!Ref CanaryHeaderValue]
+      Actions:
+        - Type: forward
+          TargetGroupArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupArn'
+
+  # Priority 100 - the weighted forward. Stickiness is per rule (a cookie named
+  # AWSALBTG): once a client is sent to one target group it stays there for
+  # StickinessDurationSeconds, so weight changes only affect NEW sessions and a user
+  # never sees a legacy order list followed by a new-service order detail.
+  OrdersWeightedRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-HttpListenerArn'
+      Priority: 100
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ['/api/orders', '/api/orders/*']
+      Actions:
+        - Type: forward
+          ForwardConfig:
+            TargetGroups:
+              - TargetGroupArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupArn'
+                Weight: !Ref LegacyWeight
+              - TargetGroupArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupArn'
+                Weight: !Ref NewWeight
+            TargetGroupStickinessConfig:
+              Enabled: true
+              DurationSeconds: !Ref StickinessDurationSeconds
+
+  # Priority 200 - /api/customers* stays on the monolith. The default action would send it there
+  # anyway; the rule exists so the route is visible and pinned: the next migration wave replaces
+  # this rule with a weighted one (same shape as OrdersWeightedRule) pointing at a customers
+  # target group, without touching the orders rules above.
+  CustomersLegacyRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-HttpListenerArn'
+      Priority: 200
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ['/api/customers*']
+      Actions:
+        - Type: forward
+          TargetGroupArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupArn'
+
+  # ---------------------------------------------------------------------------
+  # AppConfig feature flags. The listener weights are the COARSE switch (which process answers);
+  # the flags are the FINE switches both processes consult at runtime (which store a code path
+  # reads from or writes to) - for example the monolith can keep answering /api/orders while it
+  # already dual-writes to DynamoDB, or the new service can be forced back to reading MySQL.
+  # Flags are fetched through the AppConfig Agent / Lambda extension with a local cache, so a
+  # flip propagates in seconds without a deployment of either service.
+  # Application -> Environment -> ConfigurationProfile (hosted, feature-flags type) ->
+  # HostedConfigurationVersion (the flag document) -> Deployment (rolls the version out to the
+  # environment with a strategy).
+  # ---------------------------------------------------------------------------
+  AppConfigApplication:
+    Type: AWS::AppConfig::Application
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-migration'
+      Description: Feature flags steering the strangler fig migration (which store each code path uses)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # One AppConfig environment per deployment environment. Layer 50 can attach its alarms here
+  # (Monitors) so a flag roll-out is rolled back automatically when the error-rate alarm fires.
+  AppConfigEnvironment:
+    Type: AWS::AppConfig::Environment
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      Name: !Ref Environment
+      Description: !Sub 'Flag values in effect for the ${Environment} stacks'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  FeatureFlagsProfile:
+    Type: AWS::AppConfig::ConfigurationProfile
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      Name: migration-flags
+      Description: Read/write switches per migrated capability (orders now, customers next wave)
+      LocationUri: hosted                  # stored in AppConfig itself, no S3/SSM/Parameter Store round trip
+      Type: AWS.AppConfig.FeatureFlags     # schema-validated flag document, boolean per flag
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Version 1 of the flag document (AppConfig feature-flags format, version "1"). Editing the
+  # Content and re-deploying creates a new hosted version and a new Deployment rolls it out.
+  # Initial state matches the routing above: reads of orders may come from the new service,
+  # writes still go to the monolith (dual-write not enabled yet), customers untouched.
+  FeatureFlagsVersion:
+    Type: AWS::AppConfig::HostedConfigurationVersion
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      ConfigurationProfileId: !Ref FeatureFlagsProfile
+      ContentType: application/json
+      Description: Wave 1 - orders reads on, orders writes off, customers off
+      Content: |
+        {
+          "flags": {
+            "orders-read-from-new-service": {
+              "name": "orders-read-from-new-service",
+              "description": "GET /api/orders* may be served from DynamoDB by the new orders service"
+            },
+            "orders-write-to-new-service": {
+              "name": "orders-write-to-new-service",
+              "description": "POST /api/orders writes to DynamoDB (dual-write phase); off means the monolith owns writes and DMS replicates them"
+            },
+            "customers-read-from-new-service": {
+              "name": "customers-read-from-new-service",
+              "description": "Reserved for the next wave; the customers capability is still fully in the monolith"
+            }
+          },
+          "values": {
+            "orders-read-from-new-service": { "enabled": true },
+            "orders-write-to-new-service": { "enabled": false },
+            "customers-read-from-new-service": { "enabled": false }
+          },
+          "version": "1"
+        }
+
+  # Linear roll-out: 10% of the environment's clients get the new flag values every
+  # (duration / 10) minutes, then the deployment "bakes" (an alarm attached to the environment
+  # during the bake time rolls it back). prod: 20 min roll-out + 10 min bake. dev/staging: 1 min,
+  # no bake, so the stack finishes quickly.
+  LinearDeploymentStrategy:
+    Type: AWS::AppConfig::DeploymentStrategy
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-linear-10pct'
+      Description: 10% linear steps with a bake time in prod; near-instant in dev/staging
+      DeploymentDurationInMinutes: !If [IsProd, 20, 1]
+      GrowthFactor: 10
+      GrowthType: LINEAR
+      FinalBakeTimeInMinutes: !If [IsProd, 10, 0]
+      ReplicateTo: NONE
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Rolls version 1 out to the environment. CloudFormation only marks this resource complete
+  # when the AppConfig deployment reaches COMPLETE (see the header note on duration).
+  FeatureFlagsDeployment:
+    Type: AWS::AppConfig::Deployment
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      EnvironmentId: !Ref AppConfigEnvironment
+      ConfigurationProfileId: !Ref FeatureFlagsProfile
+      ConfigurationVersion: !Ref FeatureFlagsVersion   # Ref of a hosted version is its version number, as a string
+      DeploymentStrategyId: !Ref LinearDeploymentStrategy
+      Description: Initial roll-out of the wave 1 flag values
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Migration event bus. Both processes (and the operators, via the CLI) publish what happened
+  # during the migration - order.created from either side, cutover.weights-changed, dms.task-state
+  # - with source "<ProjectName>.migration.<component>". Two consumers are wired here: an archive
+  # (replay-able, for reconciliation and audits) and a log group (searchable with Logs Insights).
+  # Encryption: the bus uses the AWS-owned key; the pattern's CMK would need an events.amazonaws.com
+  # grant in the layer 10 key policy before KmsKeyIdentifier could be set here.
+  # ---------------------------------------------------------------------------
+  MigrationEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-migration'
+      Description: Migration events of the strangler fig pattern (monolith, new service, DMS, cutover)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Any principal of THIS account (monolith instance role, orders function role, operators) may
+  # publish; still gated by the caller's own IAM policy, which must also allow events:PutEvents.
+  MigrationEventBusPolicy:
+    Type: AWS::Events::EventBusPolicy
+    Properties:
+      EventBusName: !Ref MigrationEventBus
+      StatementId: AllowAccountPutEvents
+      Statement:
+        Effect: Allow
+        Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+        Action: events:PutEvents
+        Resource: !GetAtt MigrationEventBus.Arn
+
+  # Every migration event is kept for replay: 30 days in dev, a year in prod (audit trail of the
+  # cutover). Replays go back through the bus to a rule of your choice, e.g. into a
+  # reconciliation function that compares MySQL and DynamoDB for the replayed order ids.
+  MigrationEventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      ArchiveName: !Sub '${ProjectName}-${Environment}-migration'
+      SourceArn: !GetAtt MigrationEventBus.Arn
+      Description: Replay-able history of the migration events
+      RetentionDays: !If [IsProd, 365, 30]
+      EventPattern:
+        source:
+          - prefix: !Sub '${ProjectName}.migration'
+
+  # Log group the rule below writes to (KMS encrypted with the pattern's key, hence the
+  # /${ProjectName}/${Environment}/ prefix required by the key policy).
+  MigrationEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/strangler-fig/migration-events'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Catch-all rule: everything published with the pattern's source prefix is copied to the log
+  # group. The target ARN is spelled without the ":*" suffix that GetAtt LogGroup.Arn carries;
+  # EventBridge wants the bare log-group ARN.
+  MigrationEventsToLogsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-migration-to-logs'
+      Description: Copies every migration event to CloudWatch Logs for Logs Insights queries
+      EventBusName: !Ref MigrationEventBus
+      State: ENABLED
+      EventPattern:
+        source:
+          - prefix: !Sub '${ProjectName}.migration'
+      Targets:
+        - Id: migration-events-log-group
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${MigrationEventsLogGroup}'
+
+  # CloudWatch Logs targets do not use an IAM role: the LOG GROUP must trust EventBridge through a
+  # Logs resource policy (account-wide resource, max 10 per region - keep it to one per pattern).
+  # The aws:SourceArn condition limits the grant to this one rule (confused-deputy protection).
+  # PolicyDocument is a JSON string, hence the !Sub.
+  MigrationEventsLogPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-migration-events'
+      PolicyDocument: !Sub >-
+        {"Version":"2012-10-17","Statement":[{"Sid":"AllowMigrationRuleToWrite","Effect":"Allow",
+        "Principal":{"Service":["events.amazonaws.com","delivery.logs.amazonaws.com"]},
+        "Action":["logs:CreateLogStream","logs:PutLogEvents"],
+        "Resource":"${MigrationEventsLogGroup.Arn}",
+        "Condition":{"ArnEquals":{"aws:SourceArn":"${MigrationEventsToLogsRule.Arn}"}}}]}
+
+  # ---------------------------------------------------------------------------
+  # Cutover state, readable by anyone with ssm:GetParameter (operators, dashboards, the README's
+  # validation commands): `aws ssm get-parameters-by-path --path /<project>/<env>/migration/orders`.
+  # They change only through this stack, so they always reflect the deployed rule.
+  # ---------------------------------------------------------------------------
+  LegacyWeightParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/migration/orders/legacy-weight'
+      Type: String
+      Value: !Ref LegacyWeight
+      Description: Relative weight of the monolith target group in the /api/orders* rule
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 26-strangler-fig-migration
+        ManagedBy: cloudformation
+  NewWeightParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/migration/orders/new-weight'
+      Type: String
+      Value: !Ref NewWeight
+      Description: Relative weight of the new orders service target group in the /api/orders* rule
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 26-strangler-fig-migration
+        ManagedBy: cloudformation
+
+Outputs:
+  OrdersWeightedRuleArn:
+    Description: Listener rule splitting /api/orders* between monolith and new service
+    Value: !Ref OrdersWeightedRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersWeightedRuleArn'
+  OrdersCanaryHeaderRuleArn:
+    Condition: CanaryHeaderEnabled
+    Description: Listener rule forcing /api/orders* to the new service when the canary header is present
+    Value: !Ref OrdersCanaryHeaderRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersCanaryHeaderRuleArn'
+  CustomersLegacyRuleArn:
+    Description: Listener rule pinning /api/customers* to the monolith (next migration wave)
+    Value: !Ref CustomersLegacyRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CustomersLegacyRuleArn'
+  MigrationEventBusName:
+    Value: !Ref MigrationEventBus
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MigrationEventBusName'
+  MigrationEventBusArn:
+    Value: !GetAtt MigrationEventBus.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MigrationEventBusArn'
+  MigrationEventsLogGroupName:
+    Description: Log group receiving a copy of every migration event
+    Value: !Ref MigrationEventsLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MigrationEventsLogGroupName'
+  AppConfigApplicationId:
+    Value: !Ref AppConfigApplication
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppConfigApplicationId'
+  AppConfigEnvironmentId:
+    Value: !Ref AppConfigEnvironment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppConfigEnvironmentId'
+  FeatureFlagsProfileId:
+    Value: !Ref FeatureFlagsProfile
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FeatureFlagsProfileId'
+  LegacyWeight:
+    Description: Weight currently deployed for the monolith on /api/orders*
+    Value: !Ref LegacyWeight
+  NewWeight:
+    Description: Weight currently deployed for the new orders service on /api/orders*
+    Value: !Ref NewWeight
+  CanaryHeader:
+    Description: Header that forces a request through the new service regardless of the weights (curl -H '<value>' http://<AlbDnsName>/api/orders)
+    Value: !Sub '${CanaryHeaderName}: ${CanaryHeaderValue}'

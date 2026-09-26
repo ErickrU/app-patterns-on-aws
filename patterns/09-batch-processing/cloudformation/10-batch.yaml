@@ -1,0 +1,731 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 09 Batch processing | Layer 10 - batch.
+  Customer-managed KMS key, SNS topics (alarms and job notifications), S3 input and output buckets
+  with archive lifecycles, AWS Batch managed compute environments on Fargate Spot and Fargate
+  (on-demand fallback), a job queue that tries Spot first, and a Fargate/arm64 job definition
+  running a shell job that reads an object from the input bucket and writes a report to the
+  output bucket, with retries on Spot reclaim, a timeout and CloudWatch Logs.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail, NotificationEmail]
+      - Label: { default: Compute }
+        Parameters: [MaxVcpusDev, MaxVcpusProd, JobImage, JobVcpu, JobMemoryMb, JobTimeoutSeconds, JobAttempts]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the operational alarm topic (leave empty to skip).
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional e-mail address subscribed to the job notification topic (failed jobs, failed runs).
+      In real life this is the data/reporting team, not on-call.
+  MaxVcpusDev:
+    Type: Number
+    Default: 16
+    MinValue: 1
+    Description: >-
+      Ceiling of vCPUs each compute environment may run at once in dev/staging. With 0.5 vCPU jobs
+      this allows 32 concurrent jobs per environment. Also the cost ceiling of a runaway run.
+  MaxVcpusProd:
+    Type: Number
+    Default: 256
+    MinValue: 1
+    Description: Ceiling of vCPUs per compute environment in prod (256 vCPU = 512 concurrent 0.5 vCPU jobs).
+  JobImage:
+    Type: String
+    Default: public.ecr.aws/amazonlinux/amazonlinux:2023
+    Description: >-
+      Container image of the job. The default public Amazon Linux 2023 image installs the AWS CLI at
+      start-up (needs NAT egress). For production, build an image with your tooling baked in, push it
+      to a private ECR repository and set CreateInterfaceEndpoints=true in layer 00.
+  JobVcpu:
+    Type: String
+    Default: '0.5'
+    AllowedValues: ['0.25', '0.5', '1', '2', '4', '8', '16']
+    Description: Fargate vCPU per job. Memory must be a valid combination (0.5 vCPU allows 1-4 GB).
+  JobMemoryMb:
+    Type: String
+    Default: '1024'
+    Description: Fargate memory (MiB) per job. See Fargate task size table for valid vCPU/memory pairs.
+  JobTimeoutSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 60
+    Description: >-
+      Maximum duration of one job attempt. A job that exceeds it is terminated (and retried if attempts
+      remain). Set it to 2-3x the expected duration so a hung job never blocks the queue for hours.
+  JobAttempts:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+    Description: Total attempts per job (1 = no retries). Spot reclaims consume attempts, so keep at least 3 for Spot.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the pattern (S3 buckets, SNS topics, SQS dead-letter queue,
+  # CloudWatch log groups). A CMK gives you rotation, a CloudTrail audit trail of every decrypt and
+  # the ability to revoke access, which AWS-managed keys do not.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} batch processing encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups with this key.
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS and CloudWatch Alarms publish encrypted messages to the topics; EventBridge (Batch
+          # job events) and EventBridge Scheduler (dead-letter queue) also need to use the key.
+          - Sid: AllowAwsServicesPublishing
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - scheduler.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Topics. Two on purpose: operational alarms go to on-call, job/run notifications go to the team
+  # that owns the reports. Mixing them trains people to ignore both.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-batch-notifications'
+      DisplayName: !Sub '${ProjectName} ${Environment} batch notifications'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # EventBridge rules (layer 30) publish Batch job FAILED events here.
+          - Sid: AllowEventBridge
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  NotificationEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---------------------------------------------------------------------------
+  # Input bucket: files dropped under incoming/ are processed by the nightly run and moved to
+  # processed/ by the job. Storage classes are chosen by access pattern:
+  #   STANDARD          hot, until the run has consumed the file
+  #   GLACIER_IR        milliseconds retrieval, 68% cheaper than STANDARD: re-runs and audits still
+  #                     read files immediately, but nobody reads them daily any more
+  #   DEEP_ARCHIVE      USD 0.00099/GB-month, 12-48 h retrieval: regulatory retention only (prod)
+  # ---------------------------------------------------------------------------
+  InputBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-batch-input-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true   # one data key per bucket instead of one KMS call per object
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: archive-inputs
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER_IR
+                TransitionInDays: !If [IsProd, 90, 30]
+              - !If
+                - IsProd
+                - { StorageClass: DEEP_ARCHIVE, TransitionInDays: 365 }
+                - !Ref AWS::NoValue
+            # 7 years is a common regulatory retention for financial inputs; dev keeps 90 days.
+            ExpirationInDays: !If [IsProd, 2555, 90]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+        - { Key: ManagedBy, Value: cloudformation }
+  InputBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref InputBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt InputBucket.Arn
+              - !Sub '${InputBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Output bucket: reports. Access is unpredictable (a report is read a lot the week it is produced,
+  # then maybe once a year), which is exactly what Intelligent-Tiering is for: S3 moves objects
+  # between frequent, infrequent and archive-instant tiers by observed access, with no retrieval fee.
+  # ---------------------------------------------------------------------------
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-batch-output-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-reports
+            Status: Enabled
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+              - !If
+                - IsProd
+                - { StorageClass: DEEP_ARCHIVE, TransitionInDays: 730 }
+                - !Ref AWS::NoValue
+            ExpirationInDays: !If [IsProd, !Ref AWS::NoValue, 90]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !If [IsProd, 90, 7]
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+        - { Key: ManagedBy, Value: cloudformation }
+  OutputBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OutputBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt OutputBucket.Arn
+              - !Sub '${OutputBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Network: Fargate tasks accept nothing and only talk HTTPS (S3 through the gateway endpoint,
+  # public ECR and package repositories through the NAT, CloudWatch Logs).
+  # ---------------------------------------------------------------------------
+  BatchSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-batch-sg'
+      GroupDescription: AWS Batch Fargate tasks - no ingress, HTTPS egress only
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to S3 (gateway endpoint), ECR, package repositories and CloudWatch Logs
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-batch-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Logs: one group for all job attempts, one stream per attempt (awslogs-stream-prefix/<task id>).
+  # ---------------------------------------------------------------------------
+  JobLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/batch/jobs'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  # ---------------------------------------------------------------------------
+  # IAM. Two roles, as with any ECS task:
+  #   * execution role - used by the Fargate agent to pull the image and ship logs
+  #   * job role       - used by YOUR code inside the container (S3 in/out, nothing else)
+  # ---------------------------------------------------------------------------
+  JobExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-batch-execution'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              # Confused-deputy protection: only tasks of this account may assume the role.
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: batch-execution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteJobLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt JobLogGroup.Arn
+              # Only needed once the image moves to a private ECR repository of this account.
+              # GetAuthorizationToken has no resource-level scope.
+              - Sid: PullPrivateImages
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-*'
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  JobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-batch-job'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: batch-job
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListInputs
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt InputBucket.Arn
+              # Read incoming/ and move consumed files to processed/ (copy = PutObject, then Delete).
+              - Sid: ReadAndArchiveInputs
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:DeleteObject]
+                Resource: !Sub '${InputBucket.Arn}/incoming/*'
+              - Sid: WriteProcessedInputs
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${InputBucket.Arn}/processed/*'
+              - Sid: WriteReports
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${OutputBucket.Arn}/reports/*'
+              # Both buckets are SSE-KMS: the job must be allowed to use the key, but only through S3.
+              - Sid: UseKeyViaS3
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Compute environments. MANAGED means AWS Batch launches and scales the capacity; with Fargate
+  # there are no instances, AMIs or agents to look after. MaxvCpus is both the scaling ceiling and
+  # the cost ceiling. No ServiceRole: the AWSServiceRoleForBatch service-linked role is used
+  # automatically (recommended for new environments).
+  # ---------------------------------------------------------------------------
+  SpotComputeEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    Properties:
+      ComputeEnvironmentName: !Sub '${ProjectName}-${Environment}-fargate-spot'
+      Type: MANAGED
+      State: ENABLED
+      ReplaceComputeEnvironment: false   # update MaxvCpus/subnets in place instead of recreating
+      ComputeResources:
+        Type: FARGATE_SPOT   # up to 70% cheaper than Fargate; tasks can be reclaimed with 2 minutes notice
+        MaxvCpus: !If [IsProd, !Ref MaxVcpusProd, !Ref MaxVcpusDev]
+        Subnets:
+          Fn::Split:
+            - ','
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+        SecurityGroupIds: [!Ref BatchSecurityGroup]
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 09-batch-processing
+        ManagedBy: cloudformation
+
+  OnDemandComputeEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    Properties:
+      ComputeEnvironmentName: !Sub '${ProjectName}-${Environment}-fargate-ondemand'
+      Type: MANAGED
+      State: ENABLED
+      ReplaceComputeEnvironment: false
+      ComputeResources:
+        Type: FARGATE
+        MaxvCpus: !If [IsProd, !Ref MaxVcpusProd, !Ref MaxVcpusDev]
+        Subnets:
+          Fn::Split:
+            - ','
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+        SecurityGroupIds: [!Ref BatchSecurityGroup]
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 09-batch-processing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Job queue: Spot first, on-demand as overflow. Batch places a job in the first environment in
+  # the order that has room below MaxvCpus; when the Spot environment is full (or Spot capacity is
+  # scarce and jobs pile up), the next jobs spill over to on-demand. Jobs that sit in RUNNABLE for
+  # an hour because of capacity or misconfiguration are cancelled with an explicit reason instead
+  # of silently blocking the queue.
+  # ---------------------------------------------------------------------------
+  JobQueue:
+    Type: AWS::Batch::JobQueue
+    Properties:
+      JobQueueName: !Sub '${ProjectName}-${Environment}-reports'
+      State: ENABLED
+      Priority: 10   # higher wins when several queues share a compute environment
+      ComputeEnvironmentOrder:
+        - Order: 1
+          ComputeEnvironment: !Ref SpotComputeEnvironment
+        - Order: 2
+          ComputeEnvironment: !Ref OnDemandComputeEnvironment
+      JobStateTimeLimitActions:
+        - Action: CANCEL
+          State: RUNNABLE
+          MaxTimeSeconds: 3600
+          Reason: CAPACITY:INSUFFICIENT_INSTANCE_CAPACITY
+        - Action: CANCEL
+          State: RUNNABLE
+          MaxTimeSeconds: 3600
+          Reason: MISCONFIGURATION:COMPUTE_ENVIRONMENT_MAX_RESOURCE
+        - Action: CANCEL
+          State: RUNNABLE
+          MaxTimeSeconds: 600
+          Reason: MISCONFIGURATION:JOB_RESOURCE_REQUIREMENT
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 09-batch-processing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Job definition: the "what to run". Fargate, arm64 (Graviton: ~20% cheaper per vCPU-hour),
+  # public Amazon Linux 2023 image, a shell job that:
+  #   1. downloads s3://<input>/<key>          (the key comes from Step Functions as a parameter)
+  #   2. computes a tiny report (lines, bytes, sum of the last CSV column)
+  #   3. writes s3://<output>/reports/<key>.json  (deterministic key => re-runs overwrite, never duplicate)
+  #   4. moves the input to processed/            (so the next nightly run does not see it again)
+  # A key containing "poison" fails deliberately (exit 1) to demonstrate the failure path.
+  # ---------------------------------------------------------------------------
+  JobDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub '${ProjectName}-${Environment}-report-job'
+      Type: container
+      PlatformCapabilities: [FARGATE]
+      PropagateTags: true   # job tags flow to the ECS task, so Cost Explorer can split the bill per run
+      # Defaults for Ref:: placeholders in the command; Step Functions overrides them per job.
+      Parameters:
+        inputKey: incoming/sample.csv
+        sleepSeconds: '0'
+        runId: manual
+      Timeout:
+        AttemptDurationSeconds: !Ref JobTimeoutSeconds
+      RetryStrategy:
+        Attempts: !Ref JobAttempts
+        # Evaluated top to bottom, first match wins. Infrastructure failures are retried (the job
+        # goes back to RUNNABLE at the front of the queue); a deterministic application error
+        # (exit 1) is not, because retrying it only burns Spot capacity.
+        EvaluateOnExit:
+          - Action: RETRY
+            OnStatusReason: 'Host EC2*'              # EC2 Spot reclaim (when the queue also has EC2 environments)
+          - Action: RETRY
+            OnStatusReason: 'Task failed to start'   # Fargate could not place/start the task (capacity, image pull)
+          - Action: EXIT
+            OnExitCode: '1'                          # application said "this input is bad": fail fast
+          - Action: RETRY
+            OnReason: '*'                            # everything else: SIGTERM/SIGKILL from a Spot reclaim (143/137), OOM, transient S3 errors
+      ContainerProperties:
+        Image: !Ref JobImage
+        ExecutionRoleArn: !GetAtt JobExecutionRole.Arn
+        JobRoleArn: !GetAtt JobRole.Arn
+        ResourceRequirements:
+          - { Type: VCPU, Value: !Ref JobVcpu }
+          - { Type: MEMORY, Value: !Ref JobMemoryMb }
+        RuntimePlatform:
+          CpuArchitecture: ARM64
+          OperatingSystemFamily: LINUX
+        FargatePlatformConfiguration:
+          PlatformVersion: LATEST
+        NetworkConfiguration:
+          AssignPublicIp: DISABLED   # private subnets; egress goes through the NAT and the S3 endpoint
+        Environment:
+          - { Name: INPUT_BUCKET, Value: !Ref InputBucket }
+          - { Name: OUTPUT_BUCKET, Value: !Ref OutputBucket }
+          - { Name: ARCHIVE_PROCESSED, Value: 'true' }
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref JobLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: report-job
+        # bash -c '<script>' <argv0> <inputKey> <sleepSeconds> <runId>
+        Command:
+          - /bin/bash
+          - -c
+          - |
+            set -euo pipefail
+            INPUT_KEY="$1"; SLEEP_SECONDS="${2:-0}"; RUN_ID="${3:-manual}"
+            REPORT_KEY="reports/${INPUT_KEY%.*}.json"
+            echo "[job] id=$AWS_BATCH_JOB_ID attempt=$AWS_BATCH_JOB_ATTEMPT run=$RUN_ID input=s3://$INPUT_BUCKET/$INPUT_KEY"
+            # The lab image is plain Amazon Linux 2023: install the CLI (~15 s). Bake it into your own image in real life.
+            dnf -q -y install awscli-2 >/dev/null 2>&1 || { echo "[job] could not install awscli (no NAT egress?)"; exit 2; }
+            case "$INPUT_KEY" in
+              *poison*) echo "[job] input marked as poison: failing deliberately (exit 1, not retried)"; exit 1 ;;
+            esac
+            if ! aws s3 cp "s3://$INPUT_BUCKET/$INPUT_KEY" /tmp/input --only-show-errors; then
+              # Idempotency: a previous attempt may have finished and archived the input just before
+              # being killed. If the report already exists, this attempt has nothing left to do.
+              if aws s3api head-object --bucket "$OUTPUT_BUCKET" --key "$REPORT_KEY" >/dev/null 2>&1; then
+                echo "[job] input gone but report exists: already processed, exiting 0"; exit 0
+              fi
+              echo "[job] input object not found"; exit 1
+            fi
+            sleep "$SLEEP_SECONDS"   # >0 only in tests, to trigger the execution-time alarm
+            LINES=$(wc -l </tmp/input | tr -d ' '); BYTES=$(wc -c </tmp/input | tr -d ' ')
+            SUM=$(awk -F, 'NR>1 {s+=$NF} END {printf "%.2f", s+0}' /tmp/input)
+            printf '{"input":"%s","lines":%s,"bytes":%s,"lastColumnSum":%s,"jobId":"%s","attempt":%s,"runId":"%s","finishedAt":"%s"}\n' \
+              "$INPUT_KEY" "$LINES" "$BYTES" "$SUM" "$AWS_BATCH_JOB_ID" "$AWS_BATCH_JOB_ATTEMPT" "$RUN_ID" "$(date -u +%FT%TZ)" >/tmp/report.json
+            aws s3 cp /tmp/report.json "s3://$OUTPUT_BUCKET/$REPORT_KEY" --only-show-errors
+            echo "[job] wrote s3://$OUTPUT_BUCKET/$REPORT_KEY ($LINES lines, $BYTES bytes)"
+            if [ "$ARCHIVE_PROCESSED" = "true" ]; then
+              aws s3 mv "s3://$INPUT_BUCKET/$INPUT_KEY" "s3://$INPUT_BUCKET/processed/${INPUT_KEY#incoming/}" --only-show-errors
+              echo "[job] archived input to processed/"
+            fi
+          - report-job
+          - Ref::inputKey
+          - Ref::sleepSeconds
+          - Ref::runId
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 09-batch-processing
+        ManagedBy: cloudformation
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every operational alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  NotificationTopicArn:
+    Description: SNS topic for job and run notifications (business audience)
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NotificationTopicArn'
+  InputBucketName:
+    Value: !Ref InputBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InputBucketName'
+  InputBucketArn:
+    Value: !GetAtt InputBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InputBucketArn'
+  OutputBucketName:
+    Value: !Ref OutputBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OutputBucketName'
+  OutputBucketArn:
+    Value: !GetAtt OutputBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OutputBucketArn'
+  BatchSecurityGroupId:
+    Value: !Ref BatchSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BatchSecurityGroupId'
+  JobQueueArn:
+    Value: !GetAtt JobQueue.JobQueueArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobQueueArn'
+  JobQueueName:
+    Value: !Sub '${ProjectName}-${Environment}-reports'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobQueueName'
+  JobDefinitionArn:
+    Description: ARN of the active revision of the job definition
+    Value: !Ref JobDefinition
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobDefinitionArn'
+  JobDefinitionName:
+    Value: !Sub '${ProjectName}-${Environment}-report-job'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobDefinitionName'
+  JobLogGroupName:
+    Value: !Ref JobLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobLogGroupName'
+  SpotComputeEnvironmentArn:
+    Value: !Ref SpotComputeEnvironment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpotComputeEnvironmentArn'
+  OnDemandComputeEnvironmentArn:
+    Value: !Ref OnDemandComputeEnvironment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OnDemandComputeEnvironmentArn'

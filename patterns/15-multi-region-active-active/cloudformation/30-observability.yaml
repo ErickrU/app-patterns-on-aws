@@ -1,0 +1,358 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 15 Multi-Region active-active | Layer 30 - observability.
+  Per-Region CloudWatch alarms (API 5xx and p99 latency, Lambda errors and throttles, DynamoDB
+  replication latency, throttles and system errors), a composite "this Region is unhealthy" alarm,
+  and a global dashboard with cross-Region widgets that compares both Regions side by side.
+  Deploy this template in BOTH Regions: each Region alarms on itself and each Region hosts a copy
+  of the global dashboard, so the picture is still available when one Region's console is impaired.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Regions }
+        Parameters: [PrimaryRegion, SecondaryRegion]
+      - Label: { default: Thresholds }
+        Parameters: [Api5xxThreshold, LatencyP99ThresholdMs, ReplicationLatencyThresholdMs]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+  SecondaryRegion:
+    Type: String
+    Default: us-west-2
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+  Api5xxThreshold:
+    Type: Number
+    Default: 10
+    Description: 5xx responses per minute from this Region's API that trigger the error alarm.
+  LatencyP99ThresholdMs:
+    Type: Number
+    Default: 1500
+    Description: p99 API latency (milliseconds, measured by API Gateway) above which the latency alarm fires.
+  ReplicationLatencyThresholdMs:
+    Type: Number
+    Default: 5000
+    Description: >-
+      DynamoDB replication latency to the other Region (milliseconds) above which the alarm fires.
+      Normal is well under one second; sustained seconds mean the other Region is lagging behind.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsPrimaryRegion: !Equals [!Ref AWS::Region, !Ref PrimaryRegion]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # API layer alarms (this Region). Dimension values are the names used in layer 10.
+  # ---------------------------------------------------------------------------
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-5xx'
+      AlarmDescription: !Sub 'The API in ${AWS::Region} is returning 5xx (function errors, DynamoDB errors, throttling)'
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Api5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-latency-p99'
+      AlarmDescription: !Sub 'p99 latency of the API in ${AWS::Region} is above the SLO - compare with the other Region on the dashboard'
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Function alarms (this Region)
+  # ---------------------------------------------------------------------------
+  LambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-errors'
+      AlarmDescription: !Sub 'Unhandled function errors in ${AWS::Region} - check the function log group'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !If [IsProd, 5, 20]   # labs generate deliberate errors; prod should page early
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  LambdaThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-throttles'
+      AlarmDescription: !Sub 'Lambda is throttling in ${AWS::Region} - a failover doubles this Region''s traffic; check the concurrency quota (REL 1)'
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Data layer alarms (this Region's replica). ReplicationLatency is emitted by the Region that
+  # SENDS the change, with ReceivingRegion = the Region that receives it, so each Region alarms on
+  # "my writes are arriving late in the other Region".
+  # ---------------------------------------------------------------------------
+  ReplicationLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ddb-replication-latency'
+      AlarmDescription: !Sub
+        - 'Writes made in ${AWS::Region} take too long to appear in ${Other} - users switching Regions may read stale data (RPO is growing)'
+        - Other: !If [IsPrimaryRegion, !Ref SecondaryRegion, !Ref PrimaryRegion]
+      Namespace: AWS/DynamoDB
+      MetricName: ReplicationLatency
+      Dimensions:
+        - Name: TableName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableNameInUse'
+        - Name: ReceivingRegion
+          Value: !If [IsPrimaryRegion, !Ref SecondaryRegion, !Ref PrimaryRegion]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ReplicationLatencyThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # On-demand tables still throttle when a single partition exceeds 1,000 WCU / 3,000 RCU (hot
+  # key) or when the account-level table quota is reached.
+  TableThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ddb-throttles'
+      AlarmDescription: !Sub 'DynamoDB throttled requests in ${AWS::Region} - hot partition key or table-level quota'
+      Metrics:
+        - Id: writes
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableNameInUse'
+            Period: 60
+            Stat: Sum
+        - Id: reads
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableNameInUse'
+            Period: 60
+            Stat: Sum
+        - Id: total
+          Expression: FILL(writes, 0) + FILL(reads, 0)
+          Label: Throttled requests
+          ReturnData: true
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  TableSystemErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ddb-system-errors'
+      AlarmDescription: !Sub 'DynamoDB returned 5xx in ${AWS::Region} - a service event in this Region; the health check will move traffic if it persists'
+      Namespace: AWS/DynamoDB
+      MetricName: SystemErrors
+      Dimensions:
+        - Name: TableName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableNameInUse'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm per Region to route to on-call. Route 53 sees the same thing from outside (layer 20);
+  # this one explains it from inside.
+  # ---------------------------------------------------------------------------
+  RegionUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-REGION-UNHEALTHY-${AWS::Region}'
+      AlarmDescription: !Sub 'Customer-facing impact in ${AWS::Region} (errors, latency or function failures). Route 53 should already be shifting traffic.'
+      AlarmRule: !Sub >-
+        ALARM("${Api5xxAlarm}") OR ALARM("${ApiLatencyP99Alarm}") OR
+        ALARM("${LambdaErrorsAlarm}") OR ALARM("${TableSystemErrorsAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Global dashboard. Every metric widget names the Region of each series explicitly, so one
+  # dashboard shows both Regions side by side. The same dashboard is created in both Regions.
+  # Route 53 health check metrics only exist in us-east-1, hence the fixed region on that widget;
+  # SEARCH finds every health check in the account, so no ids need to cross Regions.
+  # ---------------------------------------------------------------------------
+  GlobalDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-active-active'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - multi-Region active-active. Left to right: what users see (Route 53), API per Region, compute per Region, data replication. Viewed from ${AWS::Region}." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Route 53 health checks (1 = healthy)", "region": "us-east-1", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/Route53,HealthCheckId} MetricName=\"HealthCheckStatus\"', 'Minimum', 60)", "id": "hc", "label": "" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 1 } } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Health check latency from Route 53 checkers (ms)", "region": "us-east-1", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/Route53,HealthCheckId} MetricName=\"TimeToFirstByte\"', 'Average', 60)", "id": "ttfb", "label": "" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API requests by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${StageName}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "API 5xx by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${StageName}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "API latency p99 by Region (ms)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "p99", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${StageName}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "WAF blocked requests by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/WAFV2", "BlockedRequests", "WebACL", "${ApiName}-acl", "Region", "${PrimaryRegion}", "Rule", "ALL", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "AWS/WAFV2", "BlockedRequests", "WebACL", "${ApiName}-acl", "Region", "${SecondaryRegion}", "Rule", "ALL", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Lambda invocations by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${FunctionName}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Lambda errors and throttles by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Errors", "FunctionName", "${FunctionName}", { "region": "${PrimaryRegion}", "label": "errors ${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "errors ${SecondaryRegion}" } ],
+                               [ ".", "Throttles", ".", ".", { "region": "${PrimaryRegion}", "label": "throttles ${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "throttles ${SecondaryRegion}" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Lambda duration p99 by Region (ms)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "p99", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${FunctionName}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "DynamoDB replication latency, both directions (ms)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ReplicationLatency", "TableName", "${TableName}", "ReceivingRegion", "${SecondaryRegion}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion} -> ${SecondaryRegion}" } ],
+                               [ "AWS/DynamoDB", "ReplicationLatency", "TableName", "${TableName}", "ReceivingRegion", "${PrimaryRegion}", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion} -> ${PrimaryRegion}" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "DynamoDB consumed write units by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${TableName}", { "region": "${PrimaryRegion}", "label": "${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "${SecondaryRegion}" } ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "DynamoDB throttles and system errors by Region", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "WriteThrottleEvents", "TableName", "${TableName}", { "region": "${PrimaryRegion}", "label": "write throttles ${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "write throttles ${SecondaryRegion}" } ],
+                               [ ".", "SystemErrors", ".", ".", { "region": "${PrimaryRegion}", "label": "system errors ${PrimaryRegion}" } ],
+                               [ "...", { "region": "${SecondaryRegion}", "label": "system errors ${SecondaryRegion}" } ] ] } }
+            ]
+          }
+        - ApiName: !Sub '${ProjectName}-${Environment}-api'
+          StageName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          FunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+          TableName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableNameInUse'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${GlobalDashboard}'
+  CompositeAlarmName:
+    Description: The one alarm per Region to route to on-call
+    Value: !Ref RegionUnhealthyAlarm
+  RegionRole:
+    Value: !If [IsPrimaryRegion, primary, secondary]

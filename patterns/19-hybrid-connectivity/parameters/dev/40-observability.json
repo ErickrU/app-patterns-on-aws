@@ -1,0 +1,3 @@
+[
+  { "ParameterKey": "DnsServfailPer5MinThreshold", "ParameterValue": "50" }
+]

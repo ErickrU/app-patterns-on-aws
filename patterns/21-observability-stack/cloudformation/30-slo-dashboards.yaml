@@ -1,0 +1,755 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 21 Observability stack | Layer 30 - SLOs and dashboards.
+  CloudWatch Application Signals service level objectives (availability, latency) on the sample
+  API, multi-window multi-burn-rate error budget alarms built from metric math (fast burn pages,
+  slow burn tickets), three dashboards (service RED view, infrastructure, SLO / error budget) and
+  optional CloudWatch cross-account observability (OAM sink for a monitoring account, OAM link for
+  a source account).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Service level objectives }
+        Parameters: [AvailabilityGoalPercent, LatencyGoalPercent, LatencyThresholdMs, EnableApplicationSignals]
+      - Label: { default: Burn rate alarms }
+        Parameters: [FastBurnRateThreshold, SlowBurnRateThreshold]
+      - Label: { default: Cross-account observability (optional) }
+        Parameters: [SourceAccountIds, MonitoringAccountSinkArn]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AvailabilityGoalPercent:
+    Type: Number
+    Default: 99.9
+    MinValue: 90
+    MaxValue: 99.999
+    Description: >-
+      Availability SLO over a rolling 30 days. 99.9% = an error budget of 0.1% of requests
+      (43 minutes of full outage per month, or 1 failed request in 1,000 all month long).
+  LatencyGoalPercent:
+    Type: Number
+    Default: 99
+    MinValue: 90
+    MaxValue: 99.999
+    Description: Percentage of 1-minute periods whose p99 latency must be under LatencyThresholdMs.
+  LatencyThresholdMs:
+    Type: Number
+    Default: 1000
+    MinValue: 50
+    Description: Latency SLI threshold in milliseconds (p99 of API Gateway Latency per period).
+  EnableApplicationSignals:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create Application Signals SLO resources (needs the account-level Application Signals
+      service-linked role, created here by AWS::ApplicationSignals::Discovery). The burn-rate alarms
+      below work without it.
+  FastBurnRateThreshold:
+    Type: Number
+    Default: 14.4
+    Description: >-
+      Burn rate over 1 hour (confirmed over the last 5 minutes) that pages. 14.4 = 2% of a 30-day
+      error budget consumed in one hour; at that pace the budget lasts about 2 days.
+  SlowBurnRateThreshold:
+    Type: Number
+    Default: 6
+    Description: >-
+      Burn rate over 6 hours (confirmed over the last 30 minutes) that opens a ticket. 6 = 5% of the
+      budget in 6 hours; the budget would be gone in 5 days.
+  SourceAccountIds:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Fill in this account is the central MONITORING account: comma-separated ids of the workload
+      accounts allowed to link to the sink created here. Leave empty otherwise.
+  MonitoringAccountSinkArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Fill in this account is a SOURCE (workload) account: ARN of the sink in the monitoring account.
+      Creates a link that shares this account's metrics, logs, traces and SLOs. Leave empty otherwise.
+
+Conditions:
+  AppSignals: !Equals [!Ref EnableApplicationSignals, 'true']
+  IsMonitoringAccount: !Not [!Equals [!Join ['', !Ref SourceAccountIds], '']]
+  IsSourceAccount: !Not [!Equals [!Ref MonitoringAccountSinkArn, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Application Signals SLOs. An SLO is an SLI (a metric or metric expression), a threshold, a
+  # goal and an interval. Application Signals tracks attainment, remaining error budget and burn
+  # rates, and shows them on its SLO dashboard. The SLIs below come from API Gateway metrics, so
+  # they work without instrumenting the code with the Application Signals agent.
+  # ---------------------------------------------------------------------------
+  ApplicationSignalsDiscovery:
+    Type: AWS::ApplicationSignals::Discovery
+    Condition: AppSignals
+
+  # Request-based: good requests / total requests over a rolling 30 days.
+  AvailabilitySlo:
+    Type: AWS::ApplicationSignals::ServiceLevelObjective
+    Condition: AppSignals
+    DependsOn: ApplicationSignalsDiscovery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api-availability'
+      Description: Share of sample API requests not answered with a 5xx, rolling 30 days
+      EvaluationType: RequestBased
+      RequestBasedSli:
+        RequestBasedSliMetric:
+          TotalRequestCountMetric:
+            - Id: total
+              MetricStat:
+                Metric:
+                  Namespace: AWS/ApiGateway
+                  MetricName: Count
+                  Dimensions:
+                    - Name: ApiName
+                      Value:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                    - Name: Stage
+                      Value:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+                Period: 60
+                Stat: Sum
+          MonitoredRequestCountMetric:
+            BadCountMetric:
+              - Id: bad
+                MetricStat:
+                  Metric:
+                    Namespace: AWS/ApiGateway
+                    MetricName: 5XXError
+                    Dimensions:
+                      - Name: ApiName
+                        Value:
+                          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                      - Name: Stage
+                        Value:
+                          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+                  Period: 60
+                  Stat: Sum
+      Goal:
+        AttainmentGoal: !Ref AvailabilityGoalPercent
+        WarningThreshold: 30   # "warning" health when less than 30% of the error budget is left
+        Interval:
+          RollingInterval:
+            Duration: 30
+            DurationUnit: DAY
+      # Application Signals computes burn-rate metrics (AWS/ApplicationSignals, BurnRate) for these
+      # look-back windows; they mirror the metric-math alarms below.
+      BurnRateConfigurations:
+        - LookBackWindowMinutes: 5
+        - LookBackWindowMinutes: 60
+        - LookBackWindowMinutes: 30
+        - LookBackWindowMinutes: 360
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # Period-based: a 1-minute period is "good" when p99 latency is under the threshold; the goal is
+  # the share of good periods in 30 days.
+  LatencySlo:
+    Type: AWS::ApplicationSignals::ServiceLevelObjective
+    Condition: AppSignals
+    DependsOn: ApplicationSignalsDiscovery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api-latency'
+      Description: Share of 1-minute periods with p99 latency under the threshold, rolling 30 days
+      EvaluationType: PeriodBased
+      Sli:
+        ComparisonOperator: LessThanOrEqualTo
+        MetricThreshold: !Ref LatencyThresholdMs
+        SliMetric:
+          PeriodSeconds: 60
+          MetricDataQueries:
+            - Id: latency
+              MetricStat:
+                Metric:
+                  Namespace: AWS/ApiGateway
+                  MetricName: Latency
+                  Dimensions:
+                    - Name: ApiName
+                      Value:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                    - Name: Stage
+                      Value:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+                Period: 60
+                Stat: p99
+      Goal:
+        AttainmentGoal: !Ref LatencyGoalPercent
+        WarningThreshold: 30
+        Interval:
+          RollingInterval:
+            Duration: 30
+            DurationUnit: DAY
+      BurnRateConfigurations:
+        - LookBackWindowMinutes: 60
+        - LookBackWindowMinutes: 360
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # ---------------------------------------------------------------------------
+  # Multi-window, multi-burn-rate alarms (the SRE workbook recipe), in plain metric math so the
+  # mechanics are visible:
+  #
+  #   error ratio = 5xx / requests over the window
+  #   burn rate   = error ratio / (1 - SLO)  ->  1.0 means "spending the budget exactly on schedule"
+  #
+  # A long window (1 h / 6 h) gives a stable signal; a short window (5 min / 30 min) makes the alarm
+  # reset quickly once the incident is over. Both must fire (composite AND). Fast burn pages, slow
+  # burn tickets. Thresholds are the classic 14.4x (2% of budget in 1 h) and 6x (5% in 6 h).
+  # ---------------------------------------------------------------------------
+  FastBurnLongWindowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-slo-burn-fast-1h'
+      AlarmDescription: Error budget burn rate over the last hour is above the fast-burn threshold
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 3600
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 3600
+            Stat: Sum
+        - Id: burn
+          Label: burn rate (1h)
+          ReturnData: true
+          Expression: !Sub 'IF(requests > 0, (FILL(errors, 0) / requests) * 100 / (100 - ${AvailabilityGoalPercent}), 0)'
+      EvaluationPeriods: 1
+      Threshold: !Ref FastBurnRateThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  FastBurnShortWindowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-slo-burn-fast-5m'
+      AlarmDescription: Error budget burn rate over the last 5 minutes is above the fast-burn threshold (confirms the 1h window is still burning)
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 300
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 300
+            Stat: Sum
+        - Id: burn
+          Label: burn rate (5m)
+          ReturnData: true
+          Expression: !Sub 'IF(requests > 0, (FILL(errors, 0) / requests) * 100 / (100 - ${AvailabilityGoalPercent}), 0)'
+      EvaluationPeriods: 1
+      Threshold: !Ref FastBurnRateThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  SlowBurnLongWindowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-slo-burn-slow-6h'
+      AlarmDescription: Error budget burn rate over the last 6 hours is above the slow-burn threshold
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 21600
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 21600
+            Stat: Sum
+        - Id: burn
+          Label: burn rate (6h)
+          ReturnData: true
+          Expression: !Sub 'IF(requests > 0, (FILL(errors, 0) / requests) * 100 / (100 - ${AvailabilityGoalPercent}), 0)'
+      EvaluationPeriods: 1
+      Threshold: !Ref SlowBurnRateThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  SlowBurnShortWindowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-slo-burn-slow-30m'
+      AlarmDescription: Error budget burn rate over the last 30 minutes is above the slow-burn threshold (confirms the 6h window is still burning)
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 1800
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 1800
+            Stat: Sum
+        - Id: burn
+          Label: burn rate (30m)
+          ReturnData: true
+          Expression: !Sub 'IF(requests > 0, (FILL(errors, 0) / requests) * 100 / (100 - ${AvailabilityGoalPercent}), 0)'
+      EvaluationPeriods: 1
+      Threshold: !Ref SlowBurnRateThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  FastBurnAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SLO-FAST-BURN'
+      AlarmDescription: >-
+        The availability error budget is burning at least 14x faster than sustainable (both the 1h
+        and the 5m windows agree). At this pace the monthly budget is gone in about two days. Page.
+      AlarmRule: !Sub 'ALARM("${FastBurnLongWindowAlarm}") AND ALARM("${FastBurnShortWindowAlarm}")'
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PageTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PageTopicArn'
+  SlowBurnAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SLO-SLOW-BURN'
+      AlarmDescription: >-
+        The availability error budget is burning 6x faster than sustainable over 6 hours. Not an
+        outage, but the budget will not last the month: investigate during office hours.
+      AlarmRule: !Sub 'ALARM("${SlowBurnLongWindowAlarm}") AND ALARM("${SlowBurnShortWindowAlarm}")'
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TicketTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TicketTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard 1 - service (RED: rate, errors, duration). Read top to bottom like a request:
+  # what users see, then per route, then the function, then the logs.
+  # ---------------------------------------------------------------------------
+  ServiceDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-service'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - service view (RED). Row 1: what users see. Row 2: per route (EMF). Row 3: the function. Row 4: logs and alarms." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Rate: requests / min", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${Stage}", { "label": "requests" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Errors: 4xx, 5xx and 5xx %", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "4XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "label": "4xx" } ],
+                               [ ".", "5XXError", ".", ".", ".", ".", { "stat": "Sum", "id": "e5", "label": "5xx" } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "cnt", "visible": false } ],
+                               [ { "expression": "IF(cnt > 0, 100 * FILL(e5, 0) / cnt, 0)", "label": "5xx %", "id": "rate", "yAxis": "right" } ] ],
+                  "yAxis": { "right": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Duration: latency p50 / p90 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p90" } ],
+                               [ "...", { "stat": "p99" } ] ],
+                  "annotations": { "horizontal": [ { "value": ${LatencyThresholdMs}, "label": "p99 SLO threshold" } ] } } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Requests per route (EMF)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Route,Service} Service=\"${Service}\" MetricName=\"Requests\"', 'Sum', 60)", "label": "", "id": "req" } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Errors per route (EMF)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Route,Service} Service=\"${Service}\" MetricName=\"Errors\"', 'Sum', 60)", "label": "", "id": "err" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "p99 latency per route (EMF, ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Route,Service} Service=\"${Service}\" MetricName=\"Latency\"', 'p99', 60)", "label": "", "id": "lat" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Function: invocations, errors, throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${FunctionName}" ],
+                               [ ".", "Errors", ".", "." ],
+                               [ ".", "Throttles", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Function: duration p50 / p99 (ms) and concurrency", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${FunctionName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "ConcurrentExecutions", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Top client IPs (Contributor Insights)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": false, "period": 60, "stat": "Sum",
+                  "insightRule": { "maxContributorCount": 10, "orderBy": "Sum", "ruleName": "${TopIpsRule}" }, "legend": { "position": "right" } } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Log-derived: ERROR lines and access-log 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "${Namespace}", "LogErrorCount" ],
+                               [ ".", "AccessLog5xx" ] ] } },
+              { "type": "log", "x": 8, "y": 19, "width": 10, "height": 6,
+                "properties": { "title": "Top errors (last hour)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${AppLogGroup}' | filter level = \"ERROR\" | stats count() as errors by message, route | sort errors desc | limit 10" } },
+              { "type": "alarm", "x": 18, "y": 19, "width": 6, "height": 6,
+                "properties": { "title": "Symptoms", "alarms": [
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-SERVICE-IMPAIRED",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ErrorRateAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${LatencyAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${CanaryAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${FastBurnAlarm}" ] } }
+            ]
+          }
+        - ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          Stage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          Namespace:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+          Service:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ServiceName'
+          FunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SampleFunctionName'
+          TopIpsRule:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TopClientIpsRuleName'
+          AppLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppLogGroupName'
+          ErrorRateAlarm:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ErrorRateAlarmName'
+          LatencyAlarm:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LatencyAlarmName'
+          CanaryAlarm:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiCanaryAlarmName'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard 2 - infrastructure and the observability pipeline itself (USE-style: utilisation,
+  # saturation, errors of the components), plus what the telemetry costs.
+  # ---------------------------------------------------------------------------
+  InfrastructureDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-infrastructure'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - infrastructure. Saturation of the function, health of the telemetry pipeline, outside-in probes, real users." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API Gateway vs integration latency p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "p99", "label": "Latency p99 (total)" } ],
+                               [ ".", "IntegrationLatency", ".", ".", ".", ".", { "stat": "p99", "label": "IntegrationLatency p99 (function)" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Function saturation: concurrency and throttles", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${FunctionName}", { "stat": "Maximum" } ],
+                               [ ".", "Throttles", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Function duration max vs timeout (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${FunctionName}", { "stat": "Maximum" } ] ],
+                  "annotations": { "horizontal": [ { "value": 10000, "label": "timeout" } ] } } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Log ingestion (bytes / 5 min) - this is the CloudWatch Logs bill", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Logs", "IncomingBytes", "LogGroupName", "${AppLogGroup}" ],
+                               [ ".", ".", ".", "${AccessLogGroup}" ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Archive pipeline: Firehose records in, S3 delivery success", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "IncomingRecords", "DeliveryStreamName", "${DeliveryStream}", { "stat": "Sum" } ],
+                               [ ".", "DeliveryToS3.Success", ".", ".", { "stat": "Average", "yAxis": "right" } ] ],
+                  "yAxis": { "right": { "min": 0, "max": 1 } } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Archive pipeline: data freshness (s, max) - oldest record not yet in S3", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "DeliveryToS3.DataFreshness", "DeliveryStreamName", "${DeliveryStream}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Canaries: success %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "CloudWatchSynthetics", "SuccessPercent", "CanaryName", "${ApiCanary}" ],
+                               [ ".", ".", ".", "${LinksCanary}" ] ],
+                  "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Canaries: run duration (ms)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "CloudWatchSynthetics", "Duration", "CanaryName", "${ApiCanary}" ],
+                               [ ".", ".", ".", "${LinksCanary}" ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Real users: sessions, page views, JS errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/RUM", "SessionCount", "application_name", "${RumMonitor}" ],
+                               [ ".", "PageViewCount", ".", "." ],
+                               [ ".", "JsErrorCount", ".", ".", { "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Real users: Largest Contentful Paint p75 (ms) - Core Web Vital", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/RUM", "WebVitalsLargestContentfulPaint", "application_name", "${RumMonitor}", { "stat": "p75" } ] ],
+                  "annotations": { "horizontal": [ { "value": 2500, "label": "good" }, { "value": 4000, "label": "poor" } ] } } },
+              { "type": "alarm", "x": 8, "y": 19, "width": 16, "height": 6,
+                "properties": { "title": "Causes and capacity (ticket queue)", "alarms": [
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-lambda-errors",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-lambda-throttles",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-api-traffic-anomaly",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-log-errors",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-api-top-talker",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-links-canary-failed",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${ProjectName}-${Environment}-rum-js-errors",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${SlowBurnAlarm}" ] } }
+            ]
+          }
+        - ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          Stage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          FunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SampleFunctionName'
+          AppLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppLogGroupName'
+          AccessLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiAccessLogGroupName'
+          DeliveryStream: !Sub '${ProjectName}-${Environment}-log-archive'
+          ApiCanary:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiCanaryName'
+          LinksCanary:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LinksCanaryName'
+          RumMonitor:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RumAppMonitorName'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard 3 - SLO and error budget. Single values for the 30-day picture, time series for the
+  # burn rates the alarms watch, and the running budget consumption for the selected time range.
+  # ---------------------------------------------------------------------------
+  SloDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-slo'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - SLOs and error budget\nAvailability goal **${AvailabilityGoalPercent}%** over 30 days (the error budget is the rest: 100 - goal, so 0.1% of requests at the default). Latency goal **${LatencyGoalPercent}%** of minutes with p99 under **${LatencyThresholdMs} ms**. Burn rate 1.0 = spending the budget exactly on schedule; ${FastBurnRateThreshold}x pages, ${SlowBurnRateThreshold}x opens a ticket." } },
+
+              { "type": "metric", "x": 0, "y": 2, "width": 8, "height": 5,
+                "properties": { "title": "Availability, last 30 days (%)", "region": "${AWS::Region}", "view": "singleValue", "period": 2592000,
+                  "metrics": [ [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e5", "visible": false } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "cnt", "visible": false } ],
+                               [ { "expression": "IF(cnt > 0, 100 - 100 * FILL(e5, 0) / cnt, 100)", "label": "availability", "id": "avail" } ] ] } },
+              { "type": "metric", "x": 8, "y": 2, "width": 8, "height": 5,
+                "properties": { "title": "Error budget remaining, last 30 days (%)", "region": "${AWS::Region}", "view": "singleValue", "period": 2592000,
+                  "metrics": [ [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e5", "visible": false } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "cnt", "visible": false } ],
+                               [ { "expression": "IF(cnt > 0, 100 - 100 * (FILL(e5, 0) / cnt) * 100 / (100 - ${AvailabilityGoalPercent}), 100)", "label": "budget remaining", "id": "budget" } ] ] } },
+              { "type": "metric", "x": 16, "y": 2, "width": 8, "height": 5,
+                "properties": { "title": "Latency SLI: share of 5-min periods with p99 under threshold, 30 days (%)", "region": "${AWS::Region}", "view": "singleValue", "period": 300,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "p99", "id": "lat", "visible": false, "period": 300 } ],
+                               [ { "expression": "100 * AVG(IF(lat <= ${LatencyThresholdMs}, 1, 0))", "label": "good periods", "id": "good", "period": 300 } ] ],
+                  "start": "-P30D", "end": "P0D" } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 12, "height": 6,
+                "properties": { "title": "Fast burn: 1h and 5m windows (pages when both cross the line)", "region": "${AWS::Region}", "view": "timeSeries",
+                  "metrics": [ [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e1", "visible": false, "period": 3600 } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "c1", "visible": false, "period": 3600 } ],
+                               [ { "expression": "IF(c1 > 0, (FILL(e1, 0) / c1) * 100 / (100 - ${AvailabilityGoalPercent}), 0)", "label": "burn rate 1h", "id": "b1", "period": 3600 } ],
+                               [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e2", "visible": false, "period": 300 } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "c2", "visible": false, "period": 300 } ],
+                               [ { "expression": "IF(c2 > 0, (FILL(e2, 0) / c2) * 100 / (100 - ${AvailabilityGoalPercent}), 0)", "label": "burn rate 5m", "id": "b2", "period": 300 } ] ],
+                  "annotations": { "horizontal": [ { "value": ${FastBurnRateThreshold}, "label": "page", "color": "#d62728" } ] } } },
+              { "type": "metric", "x": 12, "y": 7, "width": 12, "height": 6,
+                "properties": { "title": "Slow burn: 6h and 30m windows (ticket when both cross the line)", "region": "${AWS::Region}", "view": "timeSeries",
+                  "metrics": [ [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e3", "visible": false, "period": 21600 } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "c3", "visible": false, "period": 21600 } ],
+                               [ { "expression": "IF(c3 > 0, (FILL(e3, 0) / c3) * 100 / (100 - ${AvailabilityGoalPercent}), 0)", "label": "burn rate 6h", "id": "b3", "period": 21600 } ],
+                               [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e4", "visible": false, "period": 1800 } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "c4", "visible": false, "period": 1800 } ],
+                               [ { "expression": "IF(c4 > 0, (FILL(e4, 0) / c4) * 100 / (100 - ${AvailabilityGoalPercent}), 0)", "label": "burn rate 30m", "id": "b4", "period": 1800 } ] ],
+                  "annotations": { "horizontal": [ { "value": ${SlowBurnRateThreshold}, "label": "ticket", "color": "#ff7f0e" } ] } } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "Error budget consumed over the selected range (%, running)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/ApiGateway", "5XXError", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "Sum", "id": "e6", "visible": false } ],
+                               [ ".", "Count", ".", ".", ".", ".", { "stat": "Sum", "id": "c6", "visible": false } ],
+                               [ { "expression": "100 * RUNNING_SUM(FILL(e6, 0)) / (RUNNING_SUM(c6) * (100 - ${AvailabilityGoalPercent}) / 100)", "label": "budget consumed", "id": "consumed" } ] ],
+                  "annotations": { "horizontal": [ { "value": 100, "label": "budget exhausted" } ] } } },
+              { "type": "metric", "x": 12, "y": 13, "width": 6, "height": 6,
+                "properties": { "title": "Application Signals burn rates (AWS/ApplicationSignals)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/ApplicationSignals,BurnRateWindowMinutes,SloName} SloName=\"${ProjectName}-${Environment}-api-availability\" MetricName=\"BurnRate\"', 'Average', 300)", "label": "", "id": "asbr" } ] ] } },
+              { "type": "alarm", "x": 18, "y": 13, "width": 6, "height": 6,
+                "properties": { "title": "Burn-rate alarms", "alarms": [
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${FastBurnAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${SlowBurnAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${FastBurnLongWindowAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${FastBurnShortWindowAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${SlowBurnLongWindowAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${SlowBurnShortWindowAlarm}" ] } }
+            ]
+          }
+        - ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          Stage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+
+  # ---------------------------------------------------------------------------
+  # Cross-account observability (CloudWatch OAM). A central monitoring account creates a *sink*
+  # and a policy saying which workload accounts may link to it; each workload account creates a
+  # *link* to the sink. After that, the monitoring account's console, dashboards and alarms can
+  # read the source accounts' metrics, logs, traces and SLOs without copying any data.
+  # ---------------------------------------------------------------------------
+  MonitoringSink:
+    Type: AWS::Oam::Sink
+    Condition: IsMonitoringAccount
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-monitoring-sink'
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref SourceAccountIds
+            Action: [oam:CreateLink, oam:UpdateLink]
+            Resource: '*'
+            Condition:
+              ForAllValues:StringEquals:
+                oam:ResourceTypes:
+                  - AWS::CloudWatch::Metric
+                  - AWS::Logs::LogGroup
+                  - AWS::XRay::Trace
+                  - AWS::ApplicationSignals::Service
+                  - AWS::ApplicationSignals::ServiceLevelObjective
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 21-observability-stack
+  SourceLink:
+    Type: AWS::Oam::Link
+    Condition: IsSourceAccount
+    Properties:
+      LabelTemplate: '$AccountName'   # how this account shows up in the monitoring account's console
+      ResourceTypes:
+        - AWS::CloudWatch::Metric
+        - AWS::Logs::LogGroup
+        - AWS::XRay::Trace
+        - AWS::ApplicationSignals::Service
+        - AWS::ApplicationSignals::ServiceLevelObjective
+      SinkIdentifier: !Ref MonitoringAccountSinkArn
+      # Share only this pattern's log groups and metric namespaces, not the whole account.
+      LinkConfiguration:
+        LogGroupConfiguration:
+          Filter: !Sub "LogGroupName LIKE '/${ProjectName}/${Environment}/%'"
+        MetricConfiguration:
+          Filter: !Sub "Namespace IN ('AWS/ApiGateway', 'AWS/Lambda', 'CloudWatchSynthetics', 'AWS/RUM', '${ProjectName}/${Environment}')"
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 21-observability-stack
+
+Outputs:
+  ServiceDashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${ServiceDashboard}'
+  InfrastructureDashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${InfrastructureDashboard}'
+  SloDashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${SloDashboard}'
+  ApplicationSignalsSloConsoleUrl:
+    Description: Application Signals SLO list (attainment, error budget, burn rates)
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#application-signals:slo'
+  AvailabilitySloArn:
+    Value: !If [AppSignals, !GetAtt AvailabilitySlo.Arn, 'disabled']
+  LatencySloArn:
+    Value: !If [AppSignals, !GetAtt LatencySlo.Arn, 'disabled']
+  FastBurnAlarmName:
+    Description: Pages when the error budget burns 14x too fast
+    Value: !Ref FastBurnAlarm
+  SlowBurnAlarmName:
+    Value: !Ref SlowBurnAlarm
+  MonitoringSinkArn:
+    Description: Give this ARN to the workload accounts (MonitoringAccountSinkArn parameter)
+    Value: !If [IsMonitoringAccount, !GetAtt MonitoringSink.Arn, 'not-a-monitoring-account']

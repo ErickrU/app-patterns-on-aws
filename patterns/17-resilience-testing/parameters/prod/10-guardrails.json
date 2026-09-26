@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "Max5xxRatePercent", "ParameterValue": "2" },
+  { "ParameterKey": "LatencyP99ThresholdSeconds", "ParameterValue": "1" },
+  { "ParameterKey": "EnableZonalAutoshift", "ParameterValue": "true" }
+]

@@ -1,0 +1,15 @@
+# Python virtualenv created by scripts/lint.sh
+.venv/
+__pycache__/
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local deployment artefacts
+*.packaged.yaml
+.aws-sam/
+cdk.out/
+*.log

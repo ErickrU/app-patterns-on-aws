@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "MaxWorkersDev", "ParameterValue": "2" },
+  { "ParameterKey": "JobTimeoutMinutes", "ParameterValue": "60" },
+  { "ParameterKey": "ScheduleState", "ParameterValue": "DISABLED" },
+  { "ParameterKey": "WorkflowTimeoutSeconds", "ParameterValue": "5400" }
+]

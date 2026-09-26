@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "BatchSize", "ParameterValue": "100" },
+  { "ParameterKey": "MaximumBatchingWindowSeconds", "ParameterValue": "1" },
+  { "ParameterKey": "ParallelizationFactor", "ParameterValue": "4" },
+  { "ParameterKey": "PoisonCustomerId", "ParameterValue": "cust-poison" }
+]

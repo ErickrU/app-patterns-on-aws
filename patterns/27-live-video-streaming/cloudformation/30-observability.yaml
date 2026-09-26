@@ -1,0 +1,603 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 27 Live video streaming | Layer 30 - observability.
+  CloudWatch alarms along the media path (MediaLive input/encode/output, MediaPackage egress,
+  CloudFront error rate, origin latency and cache hit rate), a "channel running longer than the
+  event" cost alarm, EventBridge rules that forward MediaLive state changes and alerts to the
+  alarm topic, one composite STREAM-UNHEALTHY alarm to page on, and a dashboard that reads like
+  the media flow: contribution, encode, package, deliver.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [MaxEventDurationHours, Cdn5xxRateThresholdPercent, OriginLatencyP99ThresholdMs, CacheHitRateMinimumPercent]
+      - Label: { default: Optional }
+        Parameters: [ScheduleDlqAlarm]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  MaxEventDurationHours:
+    Type: Number
+    Default: 6
+    MinValue: 1
+    MaxValue: 24
+    Description: >-
+      Alarm when the channel has been producing output for this many consecutive hours. The event
+      (plus rehearsal) should never run longer; if it does, somebody forgot to stop the meter.
+  Cdn5xxRateThresholdPercent:
+    Type: Number
+    Default: 1
+    Description: CloudFront 5xx error rate (%) above which viewers are visibly affected.
+  OriginLatencyP99ThresholdMs:
+    Type: Number
+    Default: 1000
+    Description: p99 CloudFront origin latency (ms) - a manifest that takes longer than a second stalls low-latency players.
+  CacheHitRateMinimumPercent:
+    Type: Number
+    Default: 85
+    Description: Cache hit rate below which the CDN is not absorbing the audience (misconfigured cache keys, too many unique query strings).
+  ScheduleDlqAlarm:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Set to true when AutoStartAtUtc/AutoStopAtUtc are configured in layer 10, to alarm on failed start/stop calls.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  # CloudFront metrics are published in us-east-1 only; alarms on them must live there.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+  MonitorScheduleDlq: !Equals [!Ref ScheduleDlqAlarm, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Contribution and encoding (MediaLive). Alarms are per pipeline: pipeline 0 always exists,
+  # pipeline 1 only in prod (STANDARD channel class).
+  # ---------------------------------------------------------------------------
+  MediaLiveActiveAlertsPipeline0Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-alerts-p0'
+      AlarmDescription: MediaLive pipeline 0 has active alerts (input loss, audio/video not detected, output failure). Check the channel's Alerts tab.
+      Namespace: AWS/MediaLive
+      MetricName: ActiveAlerts
+      Dimensions:
+        - Name: ChannelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+        - Name: Pipeline
+          Value: '0'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching   # no datapoints = channel not running
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MediaLiveActiveAlertsPipeline1Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-alerts-p1'
+      AlarmDescription: MediaLive pipeline 1 (redundant) has active alerts. Viewers are fine if pipeline 0 is healthy, but redundancy is gone.
+      Namespace: AWS/MediaLive
+      MetricName: ActiveAlerts
+      Dimensions:
+        - Name: ChannelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+        - Name: Pipeline
+          Value: '1'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The contribution encoder stopped sending frames (network, encoder crash, wrong stream key
+  # after a restart). MediaLive is showing the slate; fix the upstream, not AWS.
+  MediaLiveNoVideoFramesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-no-input-frames'
+      AlarmDescription: Input video frame rate is 0 on pipeline 0 - the contribution feed is gone, viewers see the slate. Check the encoder and its uplink.
+      Namespace: AWS/MediaLive
+      MetricName: InputVideoFrameRate
+      Dimensions:
+        - Name: ChannelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+        - Name: Pipeline
+          Value: '0'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # MediaLive cannot deliver to MediaPackage (4xx = IAM/policy, 5xx = origin trouble).
+  MediaLiveOutputErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-output-errors'
+      AlarmDescription: MediaLive is getting 4xx/5xx from the MediaPackage ingest endpoint (pipeline 0). 4xx = channel role/policy; 5xx = MediaPackage side, check its ingest metrics.
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: e4xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: Output4xxErrors
+              Dimensions:
+                - { Name: OutputGroupName, Value: mediapackage }
+                - Name: ChannelId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+                - { Name: Pipeline, Value: '0' }
+            Period: 60
+            Stat: Sum
+        - Id: e5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: Output5xxErrors
+              Dimensions:
+                - { Name: OutputGroupName, Value: mediapackage }
+                - Name: ChannelId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+                - { Name: Pipeline, Value: '0' }
+            Period: 60
+            Stat: Sum
+        - Id: errors
+          Expression: FILL(e4xx, 0) + FILL(e5xx, 0)
+          Label: Output errors (4xx + 5xx)
+          ReturnData: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The encoder cannot keep up with real time (input too complex for the ladder, or a pipeline
+  # under stress). A few dropped frames are a warning; sustained drops mean stutter for everyone.
+  MediaLiveDroppedFramesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-dropped-frames'
+      AlarmDescription: MediaLive is dropping input frames on pipeline 0 for 3 minutes - the encode is not real time. Reduce ladder complexity or input bitrate.
+      Namespace: AWS/MediaLive
+      MetricName: DroppedFrames
+      Dimensions:
+        - Name: ChannelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+        - Name: Pipeline
+          Value: '0'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Cost guard: a RUNNING channel bills per hour whether anyone watches or not. ActiveOutputs has
+  # datapoints only while the channel produces output, so "N consecutive hourly datapoints >= 1"
+  # means "running for N hours". Pair it with the AutoStopAtUtc schedule in layer 10.
+  # ---------------------------------------------------------------------------
+  ChannelRunningTooLongAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-running-too-long'
+      AlarmDescription: !Sub 'The MediaLive channel has been running for more than ${MaxEventDurationHours} hours. Is the event still on? If not: aws medialive stop-channel.'
+      Namespace: AWS/MediaLive
+      MetricName: ActiveOutputs
+      Dimensions:
+        - { Name: OutputGroupName, Value: mediapackage }
+        - Name: ChannelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+        - { Name: Pipeline, Value: '0' }
+      Statistic: Minimum
+      Period: 3600
+      EvaluationPeriods: !Ref MaxEventDurationHours
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ScheduleDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorScheduleDlq
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-medialive-schedule-dlq'
+      AlarmDescription: A scheduled start/stop of the MediaLive channel failed after retries. Start or stop the channel by hand NOW and check the DLQ message.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveScheduleDlqName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Origin (MediaPackage v2). Egress metrics only see CloudFront's cache misses; a 5xx here is
+  # amplified by every edge that requested the same object.
+  # ---------------------------------------------------------------------------
+  MediaPackageStandard5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-mediapackage-standard-5xx'
+      AlarmDescription: MediaPackage is answering 5xx on the standard (HLS/DASH) endpoint. Check ingest from MediaLive first (stale/incomplete manifest = no fresh segments).
+      Namespace: AWS/MediaPackage
+      MetricName: EgressRequestCount
+      Dimensions:
+        - Name: ChannelGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+        - Name: Channel
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+        - Name: OriginEndpoint
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+        - Name: StatusCode
+          Value: 5xx
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MediaPackageLowLatency5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-mediapackage-lowlatency-5xx'
+      AlarmDescription: MediaPackage is answering 5xx on the low-latency HLS endpoint.
+      Namespace: AWS/MediaPackage
+      MetricName: EgressRequestCount
+      Dimensions:
+        - Name: ChannelGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+        - Name: Channel
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+        - Name: OriginEndpoint
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointName'
+        - Name: StatusCode
+          Value: 5xx
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MediaPackageEgressLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-mediapackage-egress-latency-p99'
+      AlarmDescription: p99 time for MediaPackage to answer CloudFront is above 1 s on the standard endpoint - players will rebuffer on manifest refresh.
+      Namespace: AWS/MediaPackage
+      MetricName: EgressResponseTime
+      Dimensions:
+        - Name: ChannelGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+        - Name: Channel
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+        - Name: OriginEndpoint
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Delivery (CloudFront). Metrics are global and stored in us-east-1, so these alarms exist only
+  # when the pattern is deployed there (deploy this layer alone in us-east-1 otherwise, see README).
+  # OriginLatency and CacheHitRate come from the additional metrics enabled in layer 20.
+  # ---------------------------------------------------------------------------
+  CloudFront5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cdn-5xx-rate'
+      AlarmDescription: Viewers receive 5xx from CloudFront - origin errors or timeouts. Look at MediaPackage 5xx and MediaLive output errors.
+      Namespace: AWS/CloudFront
+      MetricName: 5xxErrorRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - Name: Region
+          Value: Global
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Cdn5xxRateThresholdPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CloudFrontOriginLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cdn-origin-latency-p99'
+      AlarmDescription: p99 origin latency seen by CloudFront is high - MediaPackage is slow or Origin Shield is saturating. Low-latency players stall first.
+      Namespace: AWS/CloudFront
+      MetricName: OriginLatency
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - Name: Region
+          Value: Global
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref OriginLatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CloudFrontCacheHitRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cdn-cache-hit-rate-low'
+      AlarmDescription: Cache hit rate is low - the CDN is forwarding too much to the origin (cache-busting query strings, TTLs too short, tiny audience). Origin load scales with viewers, which it must not.
+      Namespace: AWS/CloudFront
+      MetricName: CacheHitRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - Name: Region
+          Value: Global
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref CacheHitRateMinimumPercent
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # MediaLive events -> alarm topic. State changes tell you when the per-hour meter starts and
+  # stops; alerts (SET/CLEARED) are the encoder's own diagnosis ("RTMP Has No Video", "Failed to
+  # publish to MediaPackage"...). Both arrive within seconds, faster than any metric alarm.
+  # ---------------------------------------------------------------------------
+  ChannelStateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-medialive-state-change'
+      Description: Notify when the MediaLive channel starts or stops (billing starts and stops with it)
+      State: ENABLED
+      EventPattern:
+        source: [aws.medialive]
+        detail-type: [MediaLive Channel State Change]
+        resources:
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelArn'
+        detail:
+          state: [RUNNING, STOPPED, STOPPING, STARTING, CREATE_FAILED, UPDATE_FAILED]
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              state: $.detail.state
+              message: $.detail.message
+              channel: $.detail.channel_arn
+              time: $.time
+            # <placeholders> come from InputPathsMap; ${...} are resolved by CloudFormation.
+            InputTemplate: !Sub
+              - |
+                "[${ProjectName}/${Environment}] MediaLive channel is now <state> at <time> (<message>). Channel: <channel>. A RUNNING channel is billed per hour; stop it with: aws medialive stop-channel --channel-id ${ChannelId} --region ${AWS::Region}"
+              - ChannelId:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+  ChannelAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-medialive-alerts'
+      Description: Forward MediaLive channel alerts (set and cleared) to the alarm topic
+      State: ENABLED
+      EventPattern:
+        source: [aws.medialive]
+        detail-type: [MediaLive Channel Alert]
+        resources:
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelArn'
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              alertState: $.detail.alarm_state
+              alertType: $.detail.alert_type
+              pipeline: $.detail.pipeline
+              message: $.detail.message
+              time: $.time
+            InputTemplate: !Sub |
+              "[${ProjectName}/${Environment}] MediaLive alert <alertState>: <alertType> on pipeline <pipeline> at <time>. <message>"
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: are viewers affected right now?
+  # ---------------------------------------------------------------------------
+  StreamUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-STREAM-UNHEALTHY'
+      AlarmDescription: Viewer-facing impact detected somewhere on the media path (contribution, encode, origin or CDN). The individual alarms say where.
+      AlarmRule: !If
+        - IsUsEast1
+        - !Sub >-
+          ALARM("${MediaLiveActiveAlertsPipeline0Alarm}") OR ALARM("${MediaLiveNoVideoFramesAlarm}") OR
+          ALARM("${MediaLiveOutputErrorsAlarm}") OR ALARM("${MediaPackageStandard5xxAlarm}") OR
+          ALARM("${MediaPackageLowLatency5xxAlarm}") OR ALARM("${CloudFront5xxRateAlarm}")
+        - !Sub >-
+          ALARM("${MediaLiveActiveAlertsPipeline0Alarm}") OR ALARM("${MediaLiveNoVideoFramesAlarm}") OR
+          ALARM("${MediaLiveOutputErrorsAlarm}") OR ALARM("${MediaPackageStandard5xxAlarm}") OR
+          ALARM("${MediaPackageLowLatency5xxAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read left to right, top to bottom, like the media flow.
+  # CloudFront widgets point at us-east-1 explicitly because that is where its metrics live.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-live-streaming'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - live streaming. Rows: contribution + encode (MediaLive), origin (MediaPackage), delivery (CloudFront)." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Input video frame rate (fps)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/MediaLive", "InputVideoFrameRate", "ChannelId", "${ChannelId}", "Pipeline", "0" ],
+                               [ "...", "1" ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Network in (Mbps) - contribution bitrate", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/MediaLive", "NetworkIn", "ChannelId", "${ChannelId}", "Pipeline", "0" ],
+                               [ "...", "1" ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Active alerts / dropped frames", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/MediaLive", "ActiveAlerts", "ChannelId", "${ChannelId}", "Pipeline", "0" ],
+                               [ "...", "1" ],
+                               [ ".", "DroppedFrames", ".", ".", ".", "0", { "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Active outputs (running = billing)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 60,
+                  "metrics": [ [ "AWS/MediaLive", "ActiveOutputs", "OutputGroupName", "mediapackage", "ChannelId", "${ChannelId}", "Pipeline", "0" ],
+                               [ "...", "1" ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "MediaLive -> MediaPackage output errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/MediaLive", "Output4xxErrors", "OutputGroupName", "mediapackage", "ChannelId", "${ChannelId}", "Pipeline", "0" ],
+                               [ ".", "Output5xxErrors", ".", ".", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "MediaPackage ingress (bytes/min)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/MediaPackage", "IngressBytes", "ChannelGroup", "${ChannelGroup}", "Channel", "${ChannelName}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "MediaPackage egress requests by status (standard)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/MediaPackage", "EgressRequestCount", "ChannelGroup", "${ChannelGroup}", "Channel", "${ChannelName}", "OriginEndpoint", "${StandardEndpoint}", "StatusCode", "2xx" ],
+                               [ "...", "4xx" ],
+                               [ "...", "5xx" ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "MediaPackage egress requests by status (low-latency)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/MediaPackage", "EgressRequestCount", "ChannelGroup", "${ChannelGroup}", "Channel", "${ChannelName}", "OriginEndpoint", "${LowLatencyEndpoint}", "StatusCode", "2xx" ],
+                               [ "...", "4xx" ],
+                               [ "...", "5xx" ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "MediaPackage egress response time p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/MediaPackage", "EgressResponseTime", "ChannelGroup", "${ChannelGroup}", "Channel", "${ChannelName}", "OriginEndpoint", "${StandardEndpoint}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "CloudFront requests / bytes downloaded", "region": "us-east-1", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/CloudFront", "Requests", "DistributionId", "${DistributionId}", "Region", "Global" ],
+                               [ ".", "BytesDownloaded", ".", ".", ".", ".", { "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "CloudFront error rates (%)", "region": "us-east-1", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/CloudFront", "4xxErrorRate", "DistributionId", "${DistributionId}", "Region", "Global" ],
+                               [ ".", "5xxErrorRate", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Cache hit rate (%) / origin latency p99 (ms)", "region": "us-east-1", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/CloudFront", "CacheHitRate", "DistributionId", "${DistributionId}", "Region", "Global", { "stat": "Average" } ],
+                               [ ".", "OriginLatency", ".", ".", ".", ".", { "stat": "p99", "yAxis": "right" } ] ] } }
+            ]
+          }
+        - ChannelId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+          ChannelGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+          ChannelName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+          StandardEndpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+          LowLatencyEndpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointName'
+          DistributionId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to the event control room
+    Value: !Ref StreamUnhealthyAlarm
+  CloudFrontAlarmsCreated:
+    Description: CloudFront alarms exist only in us-east-1 deployments
+    Value: !If [IsUsEast1, 'true', 'false']

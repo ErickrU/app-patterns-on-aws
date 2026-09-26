@@ -1,0 +1,436 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 02 Serverless web app | Layer 20 - frontend.
+  Private S3 bucket for the single-page application served by Amazon CloudFront through Origin
+  Access Control, a CloudFront Function that rewrites SPA routes to index.html, an /api/* behaviour
+  that proxies to the regional API Gateway stage (same origin, so no CORS), security headers,
+  optional custom domain (ACM + Route 53) and CloudFront-scope WAF / standard logs when deployed
+  in us-east-1.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Custom domain (optional) }
+        Parameters: [DomainName, HostedZoneId, CloudFrontCertificateArn]
+      - Label: { default: Edge }
+        Parameters: [PriceClass]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional fully qualified domain name for the app (for example app.example.com).
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route 53 hosted zone id that owns DomainName. Required when DomainName is set.
+  CloudFrontCertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate ARN for DomainName. MUST be in us-east-1 (CloudFront requirement).
+  PriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: Edge locations to use. PriceClass_100 = North America and Europe (cheapest).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref CloudFrontCertificateArn, '']]
+  # CLOUDFRONT-scope web ACLs and CloudFront standard logs (v2) are managed from us-east-1.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # SPA bucket: private, versioned, encrypted with the pattern's CMK. Nothing reads it except
+  # CloudFront (Origin Access Control) and your deployment pipeline (aws s3 sync).
+  # ---------------------------------------------------------------------------
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-spa-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled   # a bad deploy is undone by restoring the previous object versions
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-builds
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  SiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${ProjectName}-${Environment}-spa-oac'
+        Description: CloudFront access to the SPA bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SiteBucket.Arn
+              - !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # CloudFront Functions: sub-millisecond JavaScript at the edge, ~1/6 the price of Lambda@Edge.
+  # ---------------------------------------------------------------------------
+  # 1. SPA routing: /items/42 or /settings are client-side routes, not objects in S3. Anything
+  #    without a file extension is rewritten to /index.html so the app boots and its router takes over.
+  SpaRoutingFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-spa-routing'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Rewrite extension-less paths to /index.html for the single-page app
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+          // Files (anything whose last path segment contains a dot) are served as-is from S3.
+          var lastSegment = uri.split('/').pop();
+          if (uri === '/' || !lastSegment.includes('.')) {
+            request.uri = '/index.html';
+          }
+          return request;
+        }
+  # 2. API prefix: the browser calls https://<site>/api/items; the API Gateway stage expects
+  #    /items. CloudFront cannot strip a path prefix by itself, so the function does it.
+  ApiPrefixFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api-prefix'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Strip the /api prefix before forwarding to API Gateway
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          if (request.uri.startsWith('/api/')) {
+            request.uri = request.uri.substring(4);
+          } else if (request.uri === '/api') {
+            request.uri = '/';
+          }
+          return request;
+        }
+
+  # ---------------------------------------------------------------------------
+  # Security headers added to every response. CSP allows the app to talk to itself (the API is
+  # same-origin) and to Cognito; tighten script-src/style-src to your build's needs (nonces/hashes).
+  # ---------------------------------------------------------------------------
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-spa-headers'
+        Comment: Security headers for the single-page app
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000   # 2 years
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions: { Override: true }
+          FrameOptions: { FrameOption: DENY, Override: true }
+          ReferrerPolicy: { ReferrerPolicy: strict-origin-when-cross-origin, Override: true }
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: !Sub >-
+              default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
+              font-src 'self' data:; connect-src 'self' https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}
+              https://${ProjectName}-${Environment}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com;
+              frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
+        CustomHeadersConfig:
+          Items:
+            - Header: Permissions-Policy
+              Value: camera=(), microphone=(), geolocation=()
+              Override: true
+        RemoveHeadersConfig:
+          Items:
+            - Header: Server   # do not advertise the origin software
+
+  # ---------------------------------------------------------------------------
+  # Optional CloudFront-scope WAF (us-east-1 only). The regional web ACL in layer 10 protects the API
+  # stage even when this one does not exist.
+  # ---------------------------------------------------------------------------
+  CloudFrontWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-spa-acl'
+      Scope: CLOUDFRONT
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-spa-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: 5000
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The distribution: two origins (S3 for the app shell and assets, API Gateway for /api/*).
+  # ---------------------------------------------------------------------------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${ProjectName}-${Environment} serverless web app'
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: !Ref PriceClass
+        Aliases: !If [HasDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasDomain
+          - AcmCertificateArn: !Ref CloudFrontCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        WebACLId: !If [IsUsEast1, !GetAtt CloudFrontWebAcl.Arn, !Ref AWS::NoValue]
+        Origins:
+          - Id: spa
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: api
+            DomainName:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiDomainName'
+            # The stage name is part of the API Gateway path; putting it in OriginPath keeps it out
+            # of the browser's URLs.
+            OriginPath: !Sub
+              - '/${Stage}'
+              - Stage:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+              OriginKeepaliveTimeout: 5
+        DefaultCacheBehavior:
+          TargetOriginId: spa
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed CachingOptimized: honours Cache-Control from S3 (set it at upload time: long for
+          # hashed assets, no-cache for index.html), ignores cookies and query strings.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt SpaRoutingFunction.FunctionARN
+        CacheBehaviors:
+          - PathPattern: '/api/*'
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed CachingDisabled + AllViewerExceptHostHeader: API responses are never cached at
+            # the edge; headers (including Authorization), query strings and cookies are forwarded;
+            # the Host header is replaced so API Gateway recognises its own hostname.
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt ApiPrefixFunction.FunctionARN
+        CustomErrorResponses:
+          # S3 answers 403 for missing keys (CloudFront has no ListBucket permission). Serve the app
+          # shell with a 404 status so the SPA router shows its own not-found page.
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 500
+            ErrorCachingMinTTL: 5
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 5
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 5
+          - ErrorCode: 504
+            ErrorCachingMinTTL: 5
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # CloudFront standard logs (v2) to CloudWatch Logs (us-east-1 only).
+  # ---------------------------------------------------------------------------
+  CloudFrontLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: IsUsEast1
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/serverless/cloudfront'
+      RetentionInDays: !If [IsProd, 365, 30]
+  CloudFrontLogDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-spa-cloudfront'
+      LogType: ACCESS_LOGS
+      ResourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+  CloudFrontLogDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-spa-cloudfront-logs'
+      DestinationResourceArn: !GetAtt CloudFrontLogGroup.Arn
+      OutputFormat: json
+  CloudFrontLogDelivery:
+    Type: AWS::Logs::Delivery
+    Condition: IsUsEast1
+    Properties:
+      DeliverySourceName: !Ref CloudFrontLogDeliverySource
+      DeliveryDestinationArn: !GetAtt CloudFrontLogDeliveryDestination.Arn
+
+  # ---------------------------------------------------------------------------
+  # DNS (optional). Z2FDTNDATAQYW2 is the fixed hosted zone id of every CloudFront distribution.
+  # ---------------------------------------------------------------------------
+  DnsRecordIpv4:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+  DnsRecordIpv6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+Outputs:
+  SiteBucketName:
+    Description: Upload the built SPA here (aws s3 sync dist/ s3://<bucket>/)
+    Value: !Ref SiteBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SiteBucketName'
+  DistributionId:
+    Value: !Ref Distribution
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionId'
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionDomainName'
+  SiteUrl:
+    Description: Public URL of the application (add it to CallbackUrls in layer 00)
+    Value: !If
+      - HasDomain
+      - !Sub 'https://${DomainName}/'
+      - !Sub 'https://${Distribution.DomainName}/'
+  ApiThroughCloudFront:
+    Description: Same-origin API base URL used by the SPA
+    Value: !If
+      - HasDomain
+      - !Sub 'https://${DomainName}/api'
+      - !Sub 'https://${Distribution.DomainName}/api'

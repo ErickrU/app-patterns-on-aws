@@ -1,0 +1,611 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 18 Hub-and-spoke networking | Layer 40 - DNS and observability.
+  Route 53 Resolver inbound and outbound endpoints in the hub, a forwarding rule for the
+  on-premises domain shared with every spoke, Resolver query logging to CloudWatch Logs, a
+  Route 53 Resolver DNS Firewall rule group that blocks known-bad domains in every VPC, and the
+  alarms and dashboard for the whole hub-and-spoke network (Network Firewall drops, NAT port
+  allocation errors, transit gateway blackhole/no-route drops, DNS Firewall blocks).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Hybrid DNS }
+        Parameters: [OnPremDomainName, OnPremDnsServerIp1, OnPremDnsServerIp2]
+      - Label: { default: DNS Firewall }
+        Parameters: [BlockedDomains]
+      - Label: { default: Alarm thresholds }
+        Parameters: [FirewallDropsPer5MinThreshold, DnsBlocksPer5MinThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  OnPremDomainName:
+    Type: String
+    Default: corp.example.com
+    Description: >-
+      DNS domain owned by the on-premises DNS servers. Queries for it from any spoke are
+      forwarded through the outbound Resolver endpoint (the link itself is pattern 19).
+  OnPremDnsServerIp1:
+    Type: String
+    Default: 10.200.0.10
+    Description: First on-premises DNS server (placeholder until pattern 19 connects the site).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}$'
+  OnPremDnsServerIp2:
+    Type: String
+    Default: 10.200.0.11
+    Description: Second on-premises DNS server.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}$'
+  BlockedDomains:
+    Type: CommaDelimitedList
+    Default: 'malware.example.net,*.phishing.example.org,cryptominer.example.com'
+    Description: >-
+      Domains no VPC may resolve (your threat intel feed). "*.domain" matches sub-domains. AWS
+      managed lists (malware, botnet C2) are added at deploy time with the CLI, see the README.
+  FirewallDropsPer5MinThreshold:
+    Type: Number
+    Default: 500
+    Description: Network Firewall dropped packets in 5 minutes (per AZ) that trigger the drop-spike alarm.
+  DnsBlocksPer5MinThreshold:
+    Type: Number
+    Default: 50
+    Description: DNS Firewall blocked queries in 5 minutes that trigger the DNS-block-spike alarm.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Security group for both Resolver endpoints: DNS (53 TCP+UDP) from every private range
+  # (spokes, hub, on-premises) inbound; DNS towards the on-premises servers outbound.
+  # ---------------------------------------------------------------------------
+  ResolverSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-resolver-sg'
+      GroupDescription: Route 53 Resolver endpoints - DNS from and to private ranges only
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      SecurityGroupIngress:
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+          Description: DNS/UDP from on-premises and spokes (inbound endpoint)
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+          Description: DNS/TCP from on-premises and spokes (inbound endpoint)
+      SecurityGroupEgress:
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+          Description: DNS/UDP to on-premises servers (outbound endpoint)
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+          Description: DNS/TCP to on-premises servers (outbound endpoint)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-resolver-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Inbound endpoint: on-premises DNS servers forward "*.aws" zones to these IPs so that
+  # private hosted zone names (and the centralised endpoint names) resolve from the data centre.
+  # Outbound endpoint: the VPC resolver (.2) forwards matching rules through these ENIs.
+  # Two IPs (one per AZ, three in prod) because each ENI handles ~10,000 queries/s and an AZ
+  # can fail.
+  # ---------------------------------------------------------------------------
+  InboundEndpoint:
+    Type: AWS::Route53Resolver::ResolverEndpoint
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-inbound'
+      Direction: INBOUND
+      SecurityGroupIds: [!Ref ResolverSecurityGroup]
+      Protocols: [Do53]
+      IpAddresses:
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdA'
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdB'
+        - !If
+          - IsProd
+          - SubnetId:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdC'
+          - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  OutboundEndpoint:
+    Type: AWS::Route53Resolver::ResolverEndpoint
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-outbound'
+      Direction: OUTBOUND
+      SecurityGroupIds: [!Ref ResolverSecurityGroup]
+      Protocols: [Do53]
+      IpAddresses:
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdA'
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdB'
+        - !If
+          - IsProd
+          - SubnetId:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdC'
+          - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  # Forwarding rule: one rule, created once in the hub, associated with every VPC. In a
+  # multi-account network the rule is shared with AWS RAM instead of being re-created.
+  OnPremForwardingRule:
+    Type: AWS::Route53Resolver::ResolverRule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-forward-onprem'
+      RuleType: FORWARD
+      DomainName: !Ref OnPremDomainName
+      ResolverEndpointId: !Ref OutboundEndpoint
+      TargetIps:
+        - { Ip: !Ref OnPremDnsServerIp1, Port: '53' }
+        - { Ip: !Ref OnPremDnsServerIp2, Port: '53' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  OnPremRuleAssociationHub:
+    Type: AWS::Route53Resolver::ResolverRuleAssociation
+    Properties:
+      ResolverRuleId: !Ref OnPremForwardingRule
+      VPCId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+  OnPremRuleAssociationSpokeA:
+    Type: AWS::Route53Resolver::ResolverRuleAssociation
+    Properties:
+      ResolverRuleId: !Ref OnPremForwardingRule
+      VPCId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+  OnPremRuleAssociationSpokeB:
+    Type: AWS::Route53Resolver::ResolverRuleAssociation
+    Properties:
+      ResolverRuleId: !Ref OnPremForwardingRule
+      VPCId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+
+  # ---------------------------------------------------------------------------
+  # Resolver query logging: every DNS query made inside the associated VPCs (who asked what,
+  # answer, and the DNS Firewall verdict). Indispensable for incident response.
+  # ---------------------------------------------------------------------------
+  QueryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/dns/resolver-query-logs'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  QueryLoggingConfig:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfig
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-query-logs'
+      DestinationArn: !GetAtt QueryLogGroup.Arn
+  QueryLoggingHub:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfigAssociation
+    Properties:
+      ResolverQueryLogConfigId: !Ref QueryLoggingConfig
+      ResourceId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+  QueryLoggingSpokeA:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfigAssociation
+    Properties:
+      ResolverQueryLogConfigId: !Ref QueryLoggingConfig
+      ResourceId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+  QueryLoggingSpokeB:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfigAssociation
+    Properties:
+      ResolverQueryLogConfigId: !Ref QueryLoggingConfig
+      ResourceId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+
+  # ---------------------------------------------------------------------------
+  # DNS Firewall: blocks resolution of known-bad domains before a single packet leaves the
+  # VPC. Complements Network Firewall (which sees the connection, not the lookup) and stops
+  # DNS-based exfiltration and C2 beacons. BLOCK in prod, ALERT in dev so you can tune.
+  # ---------------------------------------------------------------------------
+  BlockedDomainList:
+    Type: AWS::Route53Resolver::FirewallDomainList
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-blocked-domains'
+      Domains: !Ref BlockedDomains
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  DnsFirewallRuleGroup:
+    Type: AWS::Route53Resolver::FirewallRuleGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dns-firewall'
+      FirewallRules:
+        - Priority: 100
+          FirewallDomainListId: !Ref BlockedDomainList
+          Action: !If [IsProd, BLOCK, ALERT]
+          BlockResponse: !If [IsProd, NXDOMAIN, !Ref AWS::NoValue]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  DnsFirewallAssociationHub:
+    Type: AWS::Route53Resolver::FirewallRuleGroupAssociation
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dns-firewall-hub'
+      FirewallRuleGroupId: !Ref DnsFirewallRuleGroup
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      Priority: 101
+      MutationProtection: !If [IsProd, ENABLED, DISABLED]
+  DnsFirewallAssociationSpokeA:
+    Type: AWS::Route53Resolver::FirewallRuleGroupAssociation
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dns-firewall-spoke-a'
+      FirewallRuleGroupId: !Ref DnsFirewallRuleGroup
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+      Priority: 101
+      MutationProtection: !If [IsProd, ENABLED, DISABLED]
+  DnsFirewallAssociationSpokeB:
+    Type: AWS::Route53Resolver::FirewallRuleGroupAssociation
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dns-firewall-spoke-b'
+      FirewallRuleGroupId: !Ref DnsFirewallRuleGroup
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+      Priority: 101
+      MutationProtection: !If [IsProd, ENABLED, DISABLED]
+
+  # DNS Firewall verdicts are in the query logs; turn them into metrics for alarms/dashboard.
+  DnsBlockedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref QueryLogGroup
+      FilterPattern: '{ $.firewall_rule_action = "BLOCK" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/Network'
+          MetricName: DnsFirewallBlockedQueries
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+  DnsAlertedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref QueryLogGroup
+      FilterPattern: '{ $.firewall_rule_action = "ALERT" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/Network'
+          MetricName: DnsFirewallAlertedQueries
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------------------------------------------------------------------------
+  # Alarms. Each one names the likely cause so on-call knows where to look first.
+  # ---------------------------------------------------------------------------
+  # Network Firewall drops (per AZ): a spike means an attack, a misbehaving workload or a new
+  # dependency that is not on the domain allowlist yet (check the alert log first).
+  FirewallDropsAlarmA:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firewall-drops-az-a'
+      AlarmDescription: Network Firewall dropped-packet spike in AZ a - check alert logs for the signature/domain and the source IP
+      Namespace: AWS/NetworkFirewall
+      MetricName: DroppedPackets
+      Dimensions:
+        - Name: FirewallName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallName'
+        - Name: AvailabilityZone
+          Value: !Select [0, !GetAZs '']
+        - Name: Engine
+          Value: Stateful
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref FirewallDropsPer5MinThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  FirewallDropsAlarmB:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firewall-drops-az-b'
+      AlarmDescription: Network Firewall dropped-packet spike in AZ b - check alert logs for the signature/domain and the source IP
+      Namespace: AWS/NetworkFirewall
+      MetricName: DroppedPackets
+      Dimensions:
+        - Name: FirewallName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallName'
+        - Name: AvailabilityZone
+          Value: !Select [1, !GetAZs '']
+        - Name: Engine
+          Value: Stateful
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref FirewallDropsPer5MinThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  FirewallDropsAlarmC:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firewall-drops-az-c'
+      AlarmDescription: Network Firewall dropped-packet spike in AZ c - check alert logs for the signature/domain and the source IP
+      Namespace: AWS/NetworkFirewall
+      MetricName: DroppedPackets
+      Dimensions:
+        - Name: FirewallName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallName'
+        - Name: AvailabilityZone
+          Value: !Select [2, !GetAZs '']
+        - Name: Engine
+          Value: Stateful
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref FirewallDropsPer5MinThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # NAT port allocation errors: a NAT gateway supports ~55,000 simultaneous connections per
+  # destination IP:port. Errors mean a spoke is opening too many connections to one destination
+  # (connection leak, missing keep-alive) or the NAT needs a second EIP.
+  NatPortAllocationAlarmA:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-nat-a-port-allocation'
+      AlarmDescription: NAT gateway a could not allocate a source port - connection storm to a single destination or too many connections; add EIPs or fix the client
+      Namespace: AWS/NATGateway
+      MetricName: ErrorPortAllocation
+      Dimensions:
+        - Name: NatGatewayId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayIdA'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  NatPortAllocationAlarmB:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-nat-b-port-allocation'
+      AlarmDescription: NAT gateway b could not allocate a source port - connection storm to a single destination or too many connections; add EIPs or fix the client
+      Namespace: AWS/NATGateway
+      MetricName: ErrorPortAllocation
+      Dimensions:
+        - Name: NatGatewayId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayIdB'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  NatPortAllocationAlarmC:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-nat-c-port-allocation'
+      AlarmDescription: NAT gateway c could not allocate a source port - connection storm to a single destination or too many connections; add EIPs or fix the client
+      Namespace: AWS/NATGateway
+      MetricName: ErrorPortAllocation
+      Dimensions:
+        - Name: NatGatewayId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayIdC'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Transit gateway drops. Blackhole = a route deliberately or accidentally points at a
+  # blackhole (deleted attachment). NoRoute = the route table consulted has no matching route
+  # (typical after adding a spoke without propagation, or a CIDR nobody knows).
+  TgwBlackholeDropsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-tgw-blackhole-drops'
+      AlarmDescription: Transit gateway is dropping bytes on blackhole routes - an attachment was deleted or a route points at a blackhole
+      Namespace: AWS/TransitGateway
+      MetricName: BytesDropCountBlackhole
+      Dimensions:
+        - Name: TransitGateway
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  TgwNoRouteDropsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-tgw-no-route-drops'
+      AlarmDescription: Transit gateway has no route for some traffic - check propagations of new spokes and the return routes in the inspection table
+      Namespace: AWS/TransitGateway
+      MetricName: BytesDropCountNoRoute
+      Dimensions:
+        - Name: TransitGateway
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # DNS Firewall block spike: a host is repeatedly asking for denied domains (malware beacon).
+  DnsBlockSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dns-firewall-block-spike'
+      AlarmDescription: DNS Firewall is blocking many queries - query the resolver logs for srcids.instance and query_name (possible malware beaconing)
+      Namespace: !Sub '${ProjectName}/${Environment}/Network'
+      MetricName: DnsFirewallBlockedQueries
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DnsBlocksPer5MinThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it like a packet - transit gateway, firewall, NAT, DNS.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-hub-and-spoke'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - hub-and-spoke network. Rows: transit gateway, Network Firewall, NAT egress, DNS." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 12, "height": 6,
+                "properties": { "title": "TGW bytes in per attachment", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/TransitGateway", "BytesIn", "TransitGateway", "${TgwId}", "TransitGatewayAttachment", "${SpokeAAttachment}", { "label": "spoke A" } ],
+                               [ "...", "${SpokeBAttachment}", { "label": "spoke B" } ],
+                               [ "...", "${InspectionAttachment}", { "label": "inspection" } ] ] } },
+              { "type": "metric", "x": 12, "y": 1, "width": 12, "height": 6,
+                "properties": { "title": "TGW drops (blackhole / no route)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/TransitGateway", "BytesDropCountBlackhole", "TransitGateway", "${TgwId}" ],
+                               [ ".", "BytesDropCountNoRoute", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Firewall passed vs dropped packets (AZ a)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/NetworkFirewall", "PassedPackets", "FirewallName", "${FirewallName}", "AvailabilityZone", "${AzA}", "Engine", "Stateful" ],
+                               [ ".", "DroppedPackets", ".", ".", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Firewall passed vs dropped packets (AZ b)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/NetworkFirewall", "PassedPackets", "FirewallName", "${FirewallName}", "AvailabilityZone", "${AzB}", "Engine", "Stateful" ],
+                               [ ".", "DroppedPackets", ".", ".", ".", ".", ".", "." ] ] } },
+              { "type": "log", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Top blocked flows (last 3h)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${AlertLogGroup}' | filter event.alert.action = \"blocked\" | stats count() as drops by event.alert.signature, event.dest_ip | sort drops desc | limit 20" } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "NAT bytes out to internet", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/NATGateway", "BytesOutToDestination", "NatGatewayId", "${NatA}", { "label": "NAT a" } ],
+                               [ "...", "${NatB}", { "label": "NAT b" } ] ] } },
+              { "type": "metric", "x": 12, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "NAT errors (port allocation, drops)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/NATGateway", "ErrorPortAllocation", "NatGatewayId", "${NatA}", { "label": "port alloc a" } ],
+                               [ "...", "${NatB}", { "label": "port alloc b" } ],
+                               [ ".", "PacketsDropCount", ".", "${NatA}", { "label": "drops a" } ],
+                               [ "...", "${NatB}", { "label": "drops b" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Resolver endpoint query volume", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Route53Resolver", "InboundQueryVolume", "EndpointId", "${InboundEndpoint}", { "label": "inbound (from on-prem)" } ],
+                               [ ".", "OutboundQueryVolume", ".", "${OutboundEndpoint}", { "label": "outbound (to on-prem)" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "DNS Firewall blocked / alerted queries", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "${ProjectName}/${Environment}/Network", "DnsFirewallBlockedQueries" ],
+                               [ ".", "DnsFirewallAlertedQueries" ] ] } },
+              { "type": "log", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Top blocked/alerted DNS names (last 3h)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${QueryLogGroup}' | filter ispresent(firewall_rule_action) | stats count() as hits by query_name, firewall_rule_action | sort hits desc | limit 20" } }
+            ]
+          }
+        - TgwId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+          SpokeAAttachment:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAAttachmentId'
+          SpokeBAttachment:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBAttachmentId'
+          InspectionAttachment:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionAttachmentId'
+          FirewallName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallName'
+          AlertLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallAlertLogGroupName'
+          NatA:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayIdA'
+          NatB:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayIdB'
+          AzA: !Select [0, !GetAZs '']
+          AzB: !Select [1, !GetAZs '']
+
+Outputs:
+  InboundEndpointId:
+    Description: Inbound Resolver endpoint id (list its IPs with aws route53resolver list-resolver-endpoint-ip-addresses)
+    Value: !Ref InboundEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResolverInboundEndpointId'
+  OutboundEndpointId:
+    Value: !Ref OutboundEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResolverOutboundEndpointId'
+  OnPremForwardingRuleId:
+    Description: Resolver rule to associate with new spokes (or share with AWS RAM)
+    Value: !Ref OnPremForwardingRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OnPremForwardingRuleId'
+  DnsFirewallRuleGroupId:
+    Description: DNS Firewall rule group to associate with new spokes
+    Value: !Ref DnsFirewallRuleGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DnsFirewallRuleGroupId'
+  QueryLogGroupName:
+    Value: !Ref QueryLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResolverQueryLogGroupName'
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'

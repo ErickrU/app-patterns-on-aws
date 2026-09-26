@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "LegacyWeight", "ParameterValue": "90" },
+  { "ParameterKey": "NewWeight", "ParameterValue": "10" }
+]

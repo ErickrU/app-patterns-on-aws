@@ -1,0 +1,749 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 02 Serverless web app | Layer 30 - observability.
+  CloudWatch alarms for API Gateway (5xx/4xx rate, p99 latency), Lambda (error rate, throttles,
+  p99 duration, provisioned concurrency spillover, iterator age, dead-letter queue depth), DynamoDB
+  (throttles, system errors) and WAF; a composite "API unhealthy" alarm; an optional Synthetics
+  canary; and a dashboard that follows a request from the edge to the table.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [ApiLatencyP99ThresholdMs, LambdaDurationP99ThresholdMs, ErrorRatePercent]
+      - Label: { default: Canary }
+        Parameters: [EnableCanary, CanaryRuntimeVersion, CanarySchedule]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ApiLatencyP99ThresholdMs:
+    Type: Number
+    Default: 2000
+    Description: API Gateway p99 latency (ms, includes the integration) above which the latency alarm fires.
+  LambdaDurationP99ThresholdMs:
+    Type: Number
+    Default: 3000
+    Description: API function p99 duration (ms) above which the duration alarm fires (timeout is 10s).
+  ErrorRatePercent:
+    Type: Number
+    Default: 2
+    Description: Percentage of failed requests (API 5xx, Lambda errors) that triggers the error alarms.
+  EnableCanary:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create a CloudWatch Synthetics canary that probes /health through the API every few minutes (billed per run).
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-10.0
+    Description: >-
+      CloudWatch Synthetics runtime. Runtimes are deprecated periodically; check the current list at
+      https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Library.html
+  CanarySchedule:
+    Type: String
+    Default: rate(5 minutes)
+    Description: How often the canary runs.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  CanaryEnabled: !Equals [!Ref EnableCanary, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # API Gateway alarms. Rates rather than counts, so the thresholds hold at 10 or 10,000 rps.
+  # ---------------------------------------------------------------------------
+  Api5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-5xx-rate'
+      AlarmDescription: More than the allowed percentage of requests fail with 5xx (Lambda errors, timeouts, throttled integrations). Check the API function log group first.
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 60
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 60
+            Stat: Sum
+        - Id: rate
+          Label: 5xx rate (%)
+          Expression: IF(requests > 20, 100 * errors / requests, 0)   # ignore near-idle minutes
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ErrorRatePercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  Api4xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-4xx-rate'
+      AlarmDescription: More than 25% of requests are rejected (401 expired tokens after a frontend bug, 400 validation, 429 throttling). Not paging, but worth a look.
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 4XXError
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 300
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 300
+            Stat: Sum
+        - Id: rate
+          Label: 4xx rate (%)
+          Expression: IF(requests > 50, 100 * errors / requests, 0)
+          ReturnData: true
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 25
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-latency-p99'
+      AlarmDescription: p99 end-to-end API latency above the SLO. Compare with Lambda Duration - if the gap is large, cold starts or the authorizer are the cause.
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-api' }
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ApiLatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Lambda alarms: API function
+  # ---------------------------------------------------------------------------
+  ApiFunctionErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-function-errors'
+      AlarmDescription: The API function is raising unhandled exceptions or timing out. Filter the log group on level=ERROR.
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+            Period: 60
+            Stat: Sum
+        - Id: invocations
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+            Period: 60
+            Stat: Sum
+        - Id: rate
+          Label: error rate (%)
+          Expression: IF(invocations > 20, 100 * errors / invocations, 0)
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ErrorRatePercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiFunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-function-throttles'
+      AlarmDescription: Lambda is refusing invocations - the account concurrency limit (1,000 default) or the function's reserved concurrency is exhausted. Users see 502/429.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiFunctionDurationP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-function-duration-p99'
+      AlarmDescription: p99 duration is approaching the 10s timeout - slow DynamoDB calls, retries, or too little memory (CPU scales with memory).
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LambdaDurationP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Provisioned concurrency (prod only): spillover means requests are being served by on-demand
+  # environments (cold starts are back). Raise ProvisionedConcurrency or add Application Auto Scaling.
+  ProvisionedConcurrencySpilloverAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-function-pc-spillover'
+      AlarmDescription: Requests exceed the provisioned concurrency of the live alias and spill over to on-demand environments (cold starts).
+      Namespace: AWS/Lambda
+      MetricName: ProvisionedConcurrencySpilloverInvocations
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+        - Name: Resource
+          Value: !Sub
+            - '${FunctionName}:live'
+            - FunctionName:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Lambda alarms: stream processor (asynchronous path)
+  # ---------------------------------------------------------------------------
+  ProcessorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-processor-errors'
+      AlarmDescription: The stream processor is failing. Retries and bisecting are automatic; sustained errors mean a poison record or a broken dependency.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProcessorFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProcessorIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-processor-iterator-age'
+      AlarmDescription: Records wait more than 60s in the stream before processing - the consumer is falling behind (errors, throttling or throughput). Raise ParallelizationFactor or fix the errors.
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProcessorFunctionName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 60000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-processor-dlq-not-empty'
+      AlarmDescription: At least one record exhausted its retries and sits in the dead-letter queue. Inspect it, fix the cause, replay it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DlqName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB alarms. On-demand tables still throttle: above double the previous peak within 30
+  # minutes, or when a single partition key exceeds 1,000 WCU / 3,000 RCU (hot key).
+  # ---------------------------------------------------------------------------
+  TableReadThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-table-read-throttles'
+      AlarmDescription: Read requests throttled - hot partition key or a burst beyond twice the previous peak. Contributor Insights (prod) shows the key.
+      Namespace: AWS/DynamoDB
+      MetricName: ReadThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  TableWriteThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-table-write-throttles'
+      AlarmDescription: Write requests throttled - hot partition key (one user creating thousands of items per second?) or GSI back-pressure.
+      Namespace: AWS/DynamoDB
+      MetricName: WriteThrottleEvents
+      Dimensions:
+        - Name: TableName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # SystemErrors carries an Operation dimension, so the four operations the API uses are summed.
+  TableSystemErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-table-system-errors'
+      AlarmDescription: DynamoDB returned 5xx (service-side). The SDK retries; sustained errors are an AWS incident - check the Health Dashboard.
+      Metrics:
+        - Id: put
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: SystemErrors
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+                - { Name: Operation, Value: PutItem }
+            Period: 60
+            Stat: Sum
+        - Id: get
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: SystemErrors
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+                - { Name: Operation, Value: GetItem }
+            Period: 60
+            Stat: Sum
+        - Id: query
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: SystemErrors
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+                - { Name: Operation, Value: Query }
+            Period: 60
+            Stat: Sum
+        - Id: del
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: SystemErrors
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+                - { Name: Operation, Value: DeleteItem }
+            Period: 60
+            Stat: Sum
+        - Id: total
+          Label: system errors
+          Expression: FILL(put, 0) + FILL(get, 0) + FILL(query, 0) + FILL(del, 0)
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Security signal
+  # ---------------------------------------------------------------------------
+  WafBlockedSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-waf-blocked-spike'
+      AlarmDescription: More than 1000 requests blocked by WAF in 5 minutes - review sampled requests and consider tightening the rate limit
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - Name: WebACL
+          Value: !Sub '${ProjectName}-${Environment}-api-acl'
+        - Name: Region
+          Value: !Ref AWS::Region
+        - Name: Rule
+          Value: ALL
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Optional synthetic monitoring of the public health endpoint.
+  # ---------------------------------------------------------------------------
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Condition: CanaryEnabled
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-canary-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 31
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+  CanaryRole:
+    Type: AWS::IAM::Role
+    Condition: CanaryEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: canary-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets   # required by the Synthetics runtime; no resource-level scope exists
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': CloudWatchSynthetics }
+  HealthCanary:
+    Type: AWS::Synthetics::Canary
+    Condition: CanaryEnabled
+    Properties:
+      # Canary names are limited to 21 characters: "app-patterns-staging" is 20.
+      Name: !Sub '${ProjectName}-${Environment}'
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/health'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref CanarySchedule
+      RunConfig:
+        TimeoutInSeconds: 60
+        EnvironmentVariables:
+          TARGET_URL: !Sub
+            - '${ApiUrl}/health'
+            - ApiUrl:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiUrl'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          // Calls /health on the API stage. executeHttpStep fails the step on any non-2xx status.
+          exports.handler = async () => {
+            const url = process.env.TARGET_URL;
+            log.info(`Probing ${url}`);
+            await synthetics.executeHttpStep('health', url);
+            log.info('Health endpoint returned 2xx');
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  CanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CanaryEnabled
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-canary-failed'
+      AlarmDescription: The public health endpoint is failing from outside AWS - users are affected
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref HealthCanary
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on. The others explain why.
+  # ---------------------------------------------------------------------------
+  ApiUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-API-UNHEALTHY'
+      AlarmDescription: Customer-facing impact detected (5xx rate, latency, function errors or throttles, failing canary)
+      AlarmRule: !If
+        - CanaryEnabled
+        - !Sub >-
+          ALARM("${Api5xxRateAlarm}") OR ALARM("${ApiLatencyP99Alarm}") OR
+          ALARM("${ApiFunctionErrorRateAlarm}") OR ALARM("${ApiFunctionThrottlesAlarm}") OR
+          ALARM("${CanaryFailedAlarm}")
+        - !Sub >-
+          ALARM("${Api5xxRateAlarm}") OR ALARM("${ApiLatencyP99Alarm}") OR
+          ALARM("${ApiFunctionErrorRateAlarm}") OR ALARM("${ApiFunctionThrottlesAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: edge and API first, then the functions, then the table.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-serverless'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - serverless web app. Read top to bottom: API, functions, data." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API requests and errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${StageName}" ],
+                               [ ".", "4XXError", ".", ".", ".", "." ],
+                               [ ".", "5XXError", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API latency p50 / p99 vs integration p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${StageName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "IntegrationLatency", ".", ".", ".", ".", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "WAF allowed vs blocked", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/WAFV2", "AllowedRequests", "WebACL", "${ProjectName}-${Environment}-api-acl", "Region", "${AWS::Region}", "Rule", "ALL" ],
+                               [ ".", "BlockedRequests", ".", ".", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "API function invocations / errors / throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${ApiFunctionName}" ],
+                               [ ".", "Errors", ".", "." ],
+                               [ ".", "Throttles", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "API function duration p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${ApiFunctionName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Concurrency: total vs provisioned (live alias)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${ApiFunctionName}" ],
+                               [ ".", "ProvisionedConcurrentExecutions", ".", ".", "Resource", "${ApiFunctionName}:live" ],
+                               [ ".", "ProvisionedConcurrencySpilloverInvocations", ".", ".", ".", ".", { "stat": "Sum" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Stream processor: iterator age (ms) and errors", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "IteratorAge", "FunctionName", "${ProcessorFunctionName}", { "stat": "Maximum" } ],
+                               [ ".", "Errors", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Business metrics (EMF): items created / deleted", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "ItemsCreated", "Service", "items" ],
+                               [ ".", "ItemsDeleted", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Dead-letter queue depth", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DlqName}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 12, "height": 6,
+                "properties": { "title": "DynamoDB consumed capacity (on-demand still reports units)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${TableName}" ],
+                               [ ".", "ConsumedWriteCapacityUnits", ".", "." ] ] } },
+              { "type": "metric", "x": 12, "y": 19, "width": 12, "height": 6,
+                "properties": { "title": "DynamoDB latency (ms) and throttles", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${TableName}", "Operation", "Query", { "stat": "p99" } ],
+                               [ "...", "PutItem", { "stat": "p99" } ],
+                               [ ".", "ReadThrottleEvents", ".", ".", { "stat": "Sum", "yAxis": "right" } ],
+                               [ ".", "WriteThrottleEvents", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } }
+            ]
+          }
+        - ApiName: !Sub '${ProjectName}-${Environment}-api'
+          StageName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          ApiFunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+          ProcessorFunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProcessorFunctionName'
+          DlqName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DlqName'
+          TableName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref ApiUnhealthyAlarm
+  CanaryName:
+    Value: !If [CanaryEnabled, !Ref HealthCanary, none]

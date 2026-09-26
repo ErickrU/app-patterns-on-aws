@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "ApprovalThreshold", "ParameterValue": "1000" },
+  { "ParameterKey": "ApprovalTimeoutSeconds", "ParameterValue": "900" },
+  { "ParameterKey": "SagaTimeoutSeconds", "ParameterValue": "3600" },
+  { "ParameterKey": "InitialStock", "ParameterValue": "100" },
+  { "ParameterKey": "ApiAuthorization", "ParameterValue": "AWS_IAM" }
+]

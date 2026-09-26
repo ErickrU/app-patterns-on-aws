@@ -1,0 +1,300 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain the stream in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 08 Real-time streaming | Layer 00 - stream.
+  Customer-managed KMS key, encrypted SNS alarm topic, the Kinesis Data Stream that carries the
+  clickstream (on-demand in dev, provisioned shards in prod) and the SQS on-failure queue that
+  receives the metadata of records the stream consumer could not process.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Stream }
+        Parameters: [ProvisionedShardCount, RetentionHoursDev, RetentionHoursProd]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ProvisionedShardCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 500   # default account quota for provisioned shards in the larger Regions
+    Description: >-
+      Shards when the stream runs in PROVISIONED mode (prod only). Each shard ingests 1 MB/s or
+      1,000 records/s and serves 2 MB/s to shared-throughput readers. Ignored in dev (ON_DEMAND).
+  RetentionHoursDev:
+    Type: Number
+    Default: 24
+    MinValue: 24
+    MaxValue: 8760
+    Description: Data retention in hours for dev/staging. 24 h is included in the shard price.
+  RetentionHoursProd:
+    Type: Number
+    Default: 168
+    MinValue: 24
+    MaxValue: 8760
+    Description: >-
+      Data retention in hours for prod. 168 h (7 days) of replay window; hours 25-168 are billed per
+      shard-hour, beyond 7 days per GB-month (up to 8760 h = 365 days).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the pattern (stream, SQS, SNS, log groups, and the Firehose
+  # delivery bucket in layer 20). A CMK gives you key rotation, an audit trail in CloudTrail and
+  # the ability to revoke access, which AWS-managed keys do not.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} streaming encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (/${ProjectName}/${Environment}/*) with
+          # this key. Logs is a service principal, so it needs an explicit grant in the key policy.
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS stores alarm messages encrypted and CloudWatch Alarms publish them.
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+          # No statement for Kinesis Data Streams or Data Firehose on purpose. Neither calls KMS as a
+          # service principal: Kinesis encrypts and decrypts records with the credentials of the
+          # producer (kms:GenerateDataKey) and of the consumer (kms:Decrypt), and Firehose uses its
+          # delivery role. The account-root statement above delegates those grants to IAM identity
+          # policies, which layers 10 and 20 scope to this key with kms:ViaService (kinesis, sqs, s3).
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm in the pattern (layer 30) publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Kinesis Data Stream: the ordered, replayable log at the heart of the pattern.
+  #
+  # Shards. A stream is a set of shards. Each shard is an ordered, append-only log that accepts
+  # 1 MB/s or 1,000 records/s of writes and serves 2 MB/s of reads shared by every classic
+  # (GetRecords) consumer, plus a dedicated 2 MB/s per enhanced fan-out consumer (see layer 10).
+  # Capacity scales linearly with shards: 10 shards = 10 MB/s in, 20 MB/s out per consumer.
+  #
+  # Partition keys and hot shards. Every record carries a partition key; Kinesis hashes it (MD5)
+  # and the hash range decides the shard. Records with the same key always land on the same shard,
+  # which is what gives per-key ordering (per user in this pattern). The flip side: a key written far
+  # more often than the others (a bot, a shared "anonymous" user id) creates a hot shard that hits
+  # the 1 MB/s limit while its neighbours idle. Mitigations: high-cardinality keys, a random suffix
+  # on known-hot keys (the producer in layer 10 shows where), or record aggregation (KPL).
+  #
+  # ON_DEMAND vs PROVISIONED. On-demand (dev) sizes shards automatically, doubles capacity as
+  # traffic grows (up to 200 MB/s by default) and bills per GB written and read: no capacity
+  # planning, ideal for spiky or unknown traffic. Provisioned (prod) bills per shard-hour and per
+  # million PUT payload units; it is 2-3x cheaper for steady, well-understood traffic and gives
+  # deterministic capacity, but needs UpdateShardCount (or Application Auto Scaling on the
+  # IncomingBytes metric) when traffic grows. Switching mode is an in-place update, twice per 24 h.
+  #
+  # Retention and replay. Records stay readable for RetentionPeriodHours no matter who has read them
+  # (a stream is a log, not a queue). A consumer chooses where to start (TRIM_HORIZON, LATEST,
+  # AT_TIMESTAMP, a sequence number) and can re-read the whole window: 24 h lets a fixed consumer
+  # catch up after an outage; 7 days lets you back-fill a new consumer or rebuild a downstream store.
+  # ---------------------------------------------------------------------------
+  Stream:
+    Type: AWS::Kinesis::Stream
+    # Prod keeps the stream (and its 7 days of data) if the stack is deleted by mistake.
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-clickstream'
+      StreamModeDetails:
+        StreamMode: !If [IsProd, PROVISIONED, ON_DEMAND]
+      # ShardCount is only valid in PROVISIONED mode; AWS::NoValue removes the property in dev.
+      ShardCount: !If [IsProd, !Ref ProvisionedShardCount, !Ref AWS::NoValue]
+      RetentionPeriodHours: !If [IsProd, !Ref RetentionHoursProd, !Ref RetentionHoursDev]
+      # Server-side encryption with the pattern's CMK: records are encrypted before they are written
+      # to the shard and decrypted on GetRecords/SubscribeToShard for callers allowed to use the key.
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: !GetAtt KmsKey.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # On-failure destination for the stream consumer (layer 10). Lambda does not copy the records
+  # here, only their metadata (shard id, start and end sequence numbers, batch size, the error), so
+  # an operator can replay exactly that slice of the shard with GetShardIterator AT_SEQUENCE_NUMBER
+  # while the records are still within retention. 14 days (the SQS maximum) is deliberately longer
+  # than the stream retention: you can at least see what was lost once the records have aged out.
+  # Layer 30 alarms when the queue is not empty.
+  # ---------------------------------------------------------------------------
+  ConsumerFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-consumer-failures'
+      MessageRetentionPeriod: 1209600   # 14 days (maximum): time to notice, fix and replay
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  ConsumerFailureQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref ConsumerFailureQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Lambda writes here with the consumer function's execution role (identity policy in layer
+          # 10), so no service-principal grant is needed; the resource policy only enforces TLS.
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt ConsumerFailureQueue.Arn
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Description: Customer-managed KMS key id
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  StreamName:
+    Description: Kinesis Data Stream name (producers PutRecords here)
+    Value: !Ref Stream
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StreamName'
+  StreamArn:
+    Description: Kinesis Data Stream ARN (IAM scoping, consumers, Firehose source)
+    Value: !GetAtt Stream.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StreamArn'
+  StreamMode:
+    Description: Capacity mode selected by Environment
+    Value: !If [IsProd, PROVISIONED, ON_DEMAND]
+  ConsumerFailureQueueArn:
+    Description: SQS queue receiving the metadata of batches the consumer gave up on
+    Value: !GetAtt ConsumerFailureQueue.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueArn'
+  ConsumerFailureQueueName:
+    Description: Queue name (CloudWatch dimension for the layer 30 alarm)
+    Value: !GetAtt ConsumerFailureQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueName'
+  ConsumerFailureQueueUrl:
+    Description: Queue URL (aws sqs receive-message during validation)
+    Value: !Ref ConsumerFailureQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueUrl'

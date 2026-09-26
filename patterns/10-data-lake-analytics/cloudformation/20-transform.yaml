@@ -1,0 +1,584 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 10 Data lake and analytics | Layer 20 - transform.
+  AWS Glue ETL job (PySpark, Glue 5.0, G.1X workers with auto scaling, job bookmarks, Flex in
+  dev) that turns raw clickstream partitions into a cleaned, deduplicated, date-partitioned
+  curated table, plus a Step Functions Standard workflow (crawler -> wait -> job) started daily by
+  EventBridge Scheduler with retries and a dead-letter queue, and SNS notification on failure.
+  The PySpark script lives in scripts/clickstream_etl.py and must be uploaded to the assets bucket.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: ETL job }
+        Parameters: [ScriptKey, WorkerType, MaxWorkersDev, MaxWorkersProd, JobTimeoutMinutes]
+      - Label: { default: Schedule }
+        Parameters: [ScheduleExpression, ScheduleTimezone, ScheduleState, WorkflowTimeoutSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ScriptKey:
+    Type: String
+    Default: scripts/clickstream_etl.py
+    Description: >-
+      Key of the PySpark script in the assets bucket. Upload it before the first run:
+      aws s3 cp scripts/clickstream_etl.py s3://<assets bucket>/scripts/clickstream_etl.py
+  WorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues: [G.1X, G.2X, G.4X, G.8X, R.1X, R.2X]
+    Description: >-
+      G.1X = 4 vCPU / 16 GB / 1 DPU per worker (the default for most ETL). G.2X doubles it (wide joins,
+      heavy shuffles); R.* are memory-optimised for skewed aggregations.
+  MaxWorkersDev:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    Description: Maximum workers in dev/staging (one is the driver). Auto scaling starts lower and grows to this.
+  MaxWorkersProd:
+    Type: Number
+    Default: 10
+    MinValue: 2
+    Description: Maximum workers in prod. Cost ceiling of one run = workers x DPU price x minutes.
+  JobTimeoutMinutes:
+    Type: Number
+    Default: 120
+    MinValue: 1
+    Description: A run longer than this is killed (and retried once in prod). Protects against runaway shuffles.
+  ScheduleExpression:
+    Type: String
+    Default: cron(30 3 * * ? *)
+    Description: When the transform workflow runs (default 03:30 daily). Run it after the raw crawler if both are scheduled.
+  ScheduleTimezone:
+    Type: String
+    Default: UTC
+    Description: IANA time zone for the schedule expression.
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Deploy the schedule paused (DISABLED) to run the workflow by hand only.
+  WorkflowTimeoutSeconds:
+    Type: Number
+    Default: 14400
+    MinValue: 300
+    Description: Whole-workflow timeout (4 h by default, crawler wait plus job run). Fails with States.Timeout and alarms.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Logs. Glue writes driver/executor logs to /aws-glue/jobs/* whatever you do; continuous logging
+  # additionally streams the application log lines (our print statements) to a group we own.
+  # ---------------------------------------------------------------------------
+  EtlLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/lake/etl'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  WorkflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/lake/transform-workflow'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # IAM for the job: read raw, write curated, read its script and scratch space, update the catalog
+  # for its own database. No AWSGlueServiceRole managed policy here: it grants glue:* on everything.
+  # ---------------------------------------------------------------------------
+  EtlJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-glue-etl'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: glue.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: clickstream-etl
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadRawZone
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+                  - !Sub
+                    - '${BucketArn}/clickstream/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+              - Sid: WriteCuratedZone
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket]
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedBucketArn'
+                  - !Sub
+                    - '${BucketArn}/clickstream/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedBucketArn'
+              - Sid: ReadScriptWriteScratch
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket]
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'
+                  - !Sub
+                    - '${BucketArn}/scripts/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'
+                  - !Sub
+                    - '${BucketArn}/temp/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'
+                  - !Sub
+                    - '${BucketArn}/spark-logs/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'
+              # Catalog: read the raw table and its partitions, create/update the curated table and
+              # its partitions. Scoped to the lake's database.
+              - Sid: UseCatalog
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetTableVersions
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:BatchGetPartition
+                  - glue:CreateTable
+                  - glue:UpdateTable
+                  - glue:CreatePartition
+                  - glue:BatchCreatePartition
+                  - glue:UpdatePartition
+                  - glue:GetUserDefinedFunctions
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub
+                    - 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${Db}'
+                    - Db:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+                  - !Sub
+                    - 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${Db}/*'
+                    - Db:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:AssociateKmsKey]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*'
+                  - !GetAtt EtlLogGroup.Arn
+              - Sid: PublishJobMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'   # no resource-level permissions; scoped to the Glue namespace
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': Glue }
+              # SSE-KMS on S3 writes, CSE-KMS bookmarks and encrypted logs all use the pattern key.
+              - Sid: UseKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The job. Serverless Spark: you choose worker type and maximum count, Glue provisions them for
+  # the run and bills per DPU-second (1-minute minimum). Bookmarks make every run incremental.
+  # ---------------------------------------------------------------------------
+  EtlJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-clickstream-etl'
+      Description: Raw clickstream partitions -> cleaned, deduplicated, date-partitioned curated Parquet
+      Role: !GetAtt EtlJobRole.Arn
+      GlueVersion: '5.0'   # Spark 3.5, Python 3.11
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub
+          - 's3://${Bucket}/${ScriptKey}'
+          - Bucket:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+      WorkerType: !Ref WorkerType
+      NumberOfWorkers: !If [IsProd, !Ref MaxWorkersProd, !Ref MaxWorkersDev]
+      # FLEX runs on spare capacity for ~35% less and may start up to 10 minutes late: fine for a
+      # nightly job in dev, not for a prod SLA.
+      ExecutionClass: !If [IsProd, STANDARD, FLEX]
+      ExecutionProperty:
+        MaxConcurrentRuns: 1   # two concurrent incremental runs would race on the bookmark
+      MaxRetries: !If [IsProd, 1, 0]
+      Timeout: !Ref JobTimeoutMinutes
+      SecurityConfiguration:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueSecurityConfigurationName'
+      NotificationProperty:
+        NotifyDelayAfter: 30   # emit a "job delayed" event after 30 minutes
+      DefaultArguments:
+        '--job-language': python
+        '--enable-glue-datacatalog': 'true'
+        '--enable-metrics': 'true'
+        '--enable-observability-metrics': 'true'
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--continuous-log-logGroup': !Ref EtlLogGroup
+        '--enable-spark-ui': 'true'
+        '--spark-event-logs-path': !Sub
+          - 's3://${Bucket}/spark-logs/'
+          - Bucket:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+        '--TempDir': !Sub
+          - 's3://${Bucket}/temp/'
+          - Bucket:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+        '--job-bookmark-option': job-bookmark-enable   # remember processed partitions between runs
+        '--enable-auto-scaling': 'true'                # scale executors between 1 and NumberOfWorkers with the load
+        '--source_database':
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+        '--source_table':
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawTableName'
+        '--target_database':
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+        '--target_table':
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+        '--target_path': !Sub
+          - 's3://${Bucket}/clickstream/'
+          - Bucket:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedBucketName'
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 10-data-lake-analytics
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Workflow: crawler (register new raw partitions) -> wait until READY -> ETL job (.sync).
+  # Step Functions rather than a Glue Workflow because the same tool then also runs Athena CTAS,
+  # Redshift COPY or notifications, and every run has a visual history.
+  # ---------------------------------------------------------------------------
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lake-transform'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:*' }
+      Policies:
+        - PolicyName: lake-transform
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RunCrawler
+                Effect: Allow
+                Action: [glue:StartCrawler, glue:GetCrawler]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:crawler/${Crawler}'
+                  - Crawler:
+                      Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CrawlerName'
+              # .sync needs to start, poll and (on abort) stop the job run.
+              - Sid: RunEtlJob
+                Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun, glue:GetJobRuns, glue:BatchStopJobRun]
+                Resource: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${EtlJob}'
+              - Sid: Notify
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+              - Sid: UseKeyViaSns
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sns.${AWS::Region}.amazonaws.com'
+              - Sid: ExecutionLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'   # log deliveries have no resource-level permissions
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  TransformWorkflow:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-${Environment}-lake-transform'
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt WorkflowRole.Arn
+      TracingConfiguration:
+        Enabled: true
+      LoggingConfiguration:
+        Level: !If [IsProd, ERROR, ALL]
+        IncludeExecutionData: !If [IsProd, false, true]
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt WorkflowLogGroup.Arn
+      DefinitionString: !Sub
+        - |
+          {
+            "Comment": "Daily lake transform: register new raw partitions (crawler), then run the incremental ETL job; notify and fail on any error.",
+            "StartAt": "StartCrawler",
+            "TimeoutSeconds": ${WorkflowTimeoutSeconds},
+            "States": {
+              "StartCrawler": {
+                "Type": "Task",
+                "Comment": "Asynchronous API: returns at once. If the crawler is already running (its own schedule), wait and try again for up to 15 minutes.",
+                "Resource": "arn:${AWS::Partition}:states:::aws-sdk:glue:startCrawler",
+                "Parameters": { "Name": "${CrawlerName}" },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["Glue.CrawlerRunningException"], "IntervalSeconds": 60, "MaxAttempts": 15, "BackoffRate": 1.0 },
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 10, "MaxAttempts": 3, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" } ],
+                "Next": "WaitForCrawler"
+              },
+              "WaitForCrawler": {
+                "Type": "Wait",
+                "Seconds": 60,
+                "Next": "GetCrawlerState"
+              },
+              "GetCrawlerState": {
+                "Type": "Task",
+                "Comment": "Crawlers have no .sync integration, so poll once a minute. Wait states are free; each poll is one state transition.",
+                "Resource": "arn:${AWS::Partition}:states:::aws-sdk:glue:getCrawler",
+                "Parameters": { "Name": "${CrawlerName}" },
+                "ResultPath": "$.crawler",
+                "Retry": [ { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 10, "MaxAttempts": 3, "BackoffRate": 2.0 } ],
+                "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" } ],
+                "Next": "CrawlerFinished"
+              },
+              "CrawlerFinished": {
+                "Type": "Choice",
+                "Choices": [
+                  { "Variable": "$.crawler.Crawler.State", "StringEquals": "READY", "Next": "CrawlSucceeded" }
+                ],
+                "Default": "WaitForCrawler"
+              },
+              "CrawlSucceeded": {
+                "Type": "Choice",
+                "Comment": "IsPresent first: on a brand-new crawler LastCrawl may be missing, and a missing path in a Choice is a runtime error.",
+                "Choices": [
+                  {
+                    "And": [
+                      { "Variable": "$.crawler.Crawler.LastCrawl.Status", "IsPresent": true },
+                      { "Variable": "$.crawler.Crawler.LastCrawl.Status", "StringEquals": "SUCCEEDED" }
+                    ],
+                    "Next": "RunEtlJob"
+                  }
+                ],
+                "Default": "CrawlFailed"
+              },
+              "CrawlFailed": {
+                "Type": "Pass",
+                "Parameters": { "Error": "CrawlerFailed", "Cause": "The raw crawler finished with a status other than SUCCEEDED (see /aws-glue/crawlers)." },
+                "ResultPath": "$.error",
+                "Next": "NotifyFailure"
+              },
+              "RunEtlJob": {
+                "Type": "Task",
+                "Comment": ".sync waits for the job run to reach SUCCEEDED/FAILED/TIMEOUT. Glue's own MaxRetries applies first; the workflow retries only API-level errors.",
+                "Resource": "arn:${AWS::Partition}:states:::glue:startJobRun.sync",
+                "Parameters": {
+                  "JobName": "${EtlJobName}",
+                  "Arguments": { "--run_id.$": "$$.Execution.Name" }
+                },
+                "ResultSelector": { "jobRunId.$": "$.JobRunId", "state.$": "$.JobRunState" },
+                "ResultPath": "$.etl",
+                "Retry": [
+                  { "ErrorEquals": ["Glue.ConcurrentRunsExceededException"], "IntervalSeconds": 300, "MaxAttempts": 3, "BackoffRate": 1.0 },
+                  { "ErrorEquals": ["Glue.AWSGlueException", "Glue.InternalServiceException"], "IntervalSeconds": 30, "MaxAttempts": 3, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" } ],
+                "Next": "TransformSucceeded"
+              },
+              "TransformSucceeded": {
+                "Type": "Succeed"
+              },
+              "NotifyFailure": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::sns:publish",
+                "Parameters": {
+                  "TopicArn": "${AlarmTopicArn}",
+                  "Subject": "${ProjectName}-${Environment}: lake transform failed",
+                  "Message.$": "States.JsonToString($)"
+                },
+                "ResultPath": null,
+                "Retry": [ { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2.0 } ],
+                "Catch": [ { "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "TransformFailed" } ],
+                "Next": "TransformFailed"
+              },
+              "TransformFailed": {
+                "Type": "Fail",
+                "Error": "TransformFailed",
+                "Cause": "Crawler or ETL job failed. The notification carries the error; job logs are in the lake/etl log group and /aws-glue/jobs."
+              }
+            }
+          }
+        - CrawlerName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CrawlerName'
+          EtlJobName: !Ref EtlJob
+          AlarmTopicArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # EventBridge Scheduler: daily start with time zone, retries and a dead-letter queue.
+  # ---------------------------------------------------------------------------
+  SchedulerDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-lake-scheduler-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+  SchedulerDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref SchedulerDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSchedulerDeadLetters
+            Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt SchedulerDeadLetterQueue.Arn
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-lake'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lake-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${ScheduleGroup}/*' }
+      Policies:
+        - PolicyName: start-transform
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref TransformWorkflow
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DailySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-lake-transform'
+      GroupName: !Ref ScheduleGroup
+      Description: Starts the daily raw -> curated transform workflow
+      State: !Ref ScheduleState
+      ScheduleExpression: !Ref ScheduleExpression
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow:
+        Mode: FLEXIBLE
+        MaximumWindowInMinutes: 15
+      Target:
+        Arn: !Ref TransformWorkflow
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"source": "scheduler"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 3
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+
+Outputs:
+  EtlJobName:
+    Value: !Ref EtlJob
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EtlJobName'
+  EtlLogGroupName:
+    Value: !Ref EtlLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EtlLogGroupName'
+  TransformStateMachineArn:
+    Value: !Ref TransformWorkflow
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TransformStateMachineArn'
+  TransformStateMachineName:
+    Value: !GetAtt TransformWorkflow.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TransformStateMachineName'
+  ScheduleGroupName:
+    Value: !Ref ScheduleGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LakeScheduleGroupName'
+  SchedulerDeadLetterQueueName:
+    Value: !GetAtt SchedulerDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LakeSchedulerDlqName'
+  ScriptKey:
+    Description: Upload scripts/clickstream_etl.py to this key in the assets bucket (layer 00 output AssetsBucketName) before the first run
+    Value: !Ref ScriptKey

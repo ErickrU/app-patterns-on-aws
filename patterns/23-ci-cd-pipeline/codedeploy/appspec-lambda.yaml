@@ -1,0 +1,22 @@
+# AppSpec template for the Lambda canary deployment (pattern 23, layer 30).
+#
+# The release build renders __PLACEHOLDERS__ and passes the result inline to
+# aws deploy create-deployment (revisionType AppSpecContent). CodeDeploy then shifts the alias
+# from CurrentVersion to TargetVersion following the deployment group's configuration
+# (CodeDeployDefault.LambdaCanary10Percent5Minutes: 10% for 5 minutes, then 100%).
+#
+# BeforeAllowTraffic runs before any production traffic reaches the new version (smoke test the
+# target version directly); AfterAllowTraffic runs after 100% has shifted (verify through the alias).
+# A hook that reports Failed, or a rollback alarm, moves the alias back to CurrentVersion.
+version: 0.0
+Resources:
+  - __FUNCTION_NAME__:
+      Type: AWS::Lambda::Function
+      Properties:
+        Name: "__FUNCTION_NAME__"
+        Alias: "__ALIAS_NAME__"
+        CurrentVersion: "__CURRENT_VERSION__"
+        TargetVersion: "__TARGET_VERSION__"
+Hooks:
+  - BeforeAllowTraffic: "__PRE_TRAFFIC_HOOK_FUNCTION__"
+  - AfterAllowTraffic: "__POST_TRAFFIC_HOOK_FUNCTION__"

@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "TraceSamplingRateProd", "ParameterValue": "0.05" },
+  { "ParameterKey": "RumDomain", "ParameterValue": "REPLACE-WITH-DOMAIN.example.com" },
+  { "ParameterKey": "RumSessionSampleRateProd", "ParameterValue": "0.1" },
+  { "ParameterKey": "ApiCanarySchedule", "ParameterValue": "rate(1 minute)" },
+  { "ParameterKey": "LinksCanarySchedule", "ParameterValue": "rate(30 minutes)" },
+  { "ParameterKey": "HeartbeatUrl", "ParameterValue": "https://REPLACE-WITH-DOMAIN.example.com/" }
+]

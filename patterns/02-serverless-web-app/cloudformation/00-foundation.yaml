@@ -1,0 +1,377 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 02 Serverless web app | Layer 00 - foundation.
+  Customer-managed KMS key, SNS alarm topic, Amazon Cognito user pool + SPA app client
+  (+ optional hosted UI domain) and a single-table DynamoDB table (on-demand, PITR, TTL, GSI,
+  streams) that the API layer reads and writes.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Identity }
+        Parameters: [UserPoolTier, CallbackUrls, LogoutUrls, CreateHostedUiDomain]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  UserPoolTier:
+    Type: String
+    Default: ESSENTIALS
+    AllowedValues: [LITE, ESSENTIALS, PLUS]
+    Description: >-
+      Cognito feature plan. ESSENTIALS (10,000 MAU free) covers MFA, passwordless and branding. PLUS
+      adds threat protection (leaked-password blocking, adaptive authentication) and is billed per
+      MAU with no free tier - the prod parameter file selects it.
+  CallbackUrls:
+    Type: CommaDelimitedList
+    Default: http://localhost:3000/
+    Description: >-
+      OAuth redirect URLs of the single-page app (hosted UI flow). Add the CloudFront URL from layer 20
+      once it exists, for example https://d111111abcdef8.cloudfront.net/, and redeploy this layer.
+  LogoutUrls:
+    Type: CommaDelimitedList
+    Default: http://localhost:3000/
+    Description: Allowed sign-out redirect URLs.
+  CreateHostedUiDomain:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create a Cognito-hosted sign-in page at <prefix>.auth.<region>.amazoncognito.com (free).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  HostedUi: !Equals [!Ref CreateHostedUiDomain, 'true']
+  ThreatProtection: !Equals [!Ref UserPoolTier, PLUS]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for DynamoDB, SQS, SNS, S3 and log groups. A CMK gives you
+  # rotation, an audit trail of every Decrypt in CloudTrail and the ability to revoke access.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} serverless web app data key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # Lets IAM policies in this account (Lambda roles, deployers) grant KMS permissions.
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (Lambda, API Gateway access logs).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # CloudFront (layer 20) reads SSE-KMS objects from the SPA bucket through Origin Access Control.
+          - Sid: AllowCloudFrontOriginAccessControl
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
+          # SNS (alarm topic) and CloudWatch Alarms publish encrypted messages.
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm of the pattern publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Amazon Cognito: the user directory. Users sign in with e-mail + password (SRP, so the password
+  # never leaves the browser in clear text), optionally with a TOTP second factor. Cognito issues
+  # JWTs (id/access/refresh tokens); API Gateway validates the access token with the authorizer in
+  # layer 10 before Lambda runs, so unauthenticated requests never cost you an invocation.
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    # A user pool holds identities you cannot recreate; never let a stack update replace it silently.
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      UserPoolName: !Sub '${ProjectName}-${Environment}-users'
+      DeletionProtection: !If [IsProd, ACTIVE, INACTIVE]
+      # Feature plan: ESSENTIALS covers passwordless/MFA/branding; PLUS adds threat protection
+      # (compromised-credential detection, adaptive authentication) and is billed per MAU.
+      UserPoolTier: !Ref UserPoolTier
+      UsernameAttributes: [email]        # e-mail is the username; no separate handle to remember
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      # MFA is optional so the lab stays easy to test; switch to ON for anything handling money.
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false   # self-service sign-up is on; set true for invite-only apps
+      UserPoolAddOns:
+        # Threat protection (PLUS plan only) blocks sign-ins with leaked passwords and challenges risky ones.
+        AdvancedSecurityMode: !If [ThreatProtection, ENFORCED, 'OFF']
+      # Cognito's built-in e-mail sender is limited to 50 messages/day: fine for dev, use SES in prod.
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+      UserPoolTags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 02-serverless-web-app
+        ManagedBy: cloudformation
+
+  # App client for a public single-page application: no client secret (a browser cannot keep one),
+  # SRP for sign-in, short-lived access tokens, refresh tokens that can be revoked.
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${ProjectName}-${Environment}-spa'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH          # what Amplify / amazon-cognito-identity-js use
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH     # only so the Validation section can get a token from the CLI; remove if unused
+      PreventUserExistenceErrors: ENABLED   # same error for "wrong password" and "no such user"
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      AuthSessionValidity: 3
+      SupportedIdentityProviders: [COGNITO]
+      # Hosted UI / OAuth 2.0 authorization code flow with PKCE (the only flow suitable for SPAs).
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      # aws.cognito.signin.user.admin is the scope the API authorizer (layer 10) requires on access tokens.
+      AllowedOAuthScopes: [openid, email, profile, aws.cognito.signin.user.admin]
+      CallbackURLs: !Ref CallbackUrls
+      LogoutURLs: !Ref LogoutUrls
+      ReadAttributes: [email, email_verified, name]
+      WriteAttributes: [email, name]
+
+  # Optional hosted sign-in page. The prefix must be unique per Region across all AWS accounts,
+  # hence the account id in the name.
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: HostedUi
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub '${ProjectName}-${Environment}-${AWS::AccountId}'
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB: single-table design. Every entity shares one table with generic keys:
+  #   pk = USER#<sub>      sk = ITEM#<id>            (items owned by a user; Query pk for "my items")
+  #   gsi1pk = ITEM        gsi1sk = <createdAt>#<id> (all items newest-first for admin/reporting views)
+  # One table means one set of alarms, one backup policy and one IAM resource; access patterns are
+  # encoded in keys rather than in joins. On-demand capacity: you pay per request, nothing at idle.
+  # ---------------------------------------------------------------------------
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-app'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }   # ALL avoids a second read; costs storage, not RCUs
+      # Point-in-time recovery: restore to any second in the window (protects against bad deploys
+      # and "DELETE without WHERE" style bugs). Backups are continuous and do not affect performance.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: !If [IsProd, 35, 7]
+      # TTL: items carry an epoch-seconds expiresAt attribute; DynamoDB deletes them for free
+      # (no write capacity consumed) within ~48 hours of expiry.
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      # Streams feed the asynchronous processor in layer 10 (change data capture, ordered per key).
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      ContributorInsightsSpecification:
+        Enabled: !If [IsProd, true, false]   # finds hot keys; billed per rule, so prod only
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  UserPoolId:
+    Value: !Ref UserPool
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolId'
+  UserPoolArn:
+    Description: Used by the API Gateway Cognito authorizer
+    Value: !GetAtt UserPool.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolArn'
+  UserPoolProviderUrl:
+    Description: OpenID Connect issuer (JWT iss claim)
+    Value: !GetAtt UserPool.ProviderURL
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolProviderUrl'
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolClientId'
+  HostedUiUrl:
+    Description: Sign-in page (hosted UI), when enabled
+    Value: !If
+      - HostedUi
+      - !Sub 'https://${ProjectName}-${Environment}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${UserPoolClient}&response_type=code&scope=openid+email+profile+aws.cognito.signin.user.admin&redirect_uri=http://localhost:3000/'
+      - none
+  TableName:
+    Value: !Ref Table
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableName'
+  TableArn:
+    Value: !GetAtt Table.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableArn'
+  TableStreamArn:
+    Description: DynamoDB stream consumed by the asynchronous processor
+    Value: !GetAtt Table.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableStreamArn'

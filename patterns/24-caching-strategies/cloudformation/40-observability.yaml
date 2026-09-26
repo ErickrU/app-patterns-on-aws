@@ -1,0 +1,744 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 24 Caching strategies | Layer 40 - observability.
+  Hit-ratio alarms for every caching layer (CloudFront, API Gateway, application/Valkey, DAX) built
+  with metric math, eviction and throttling alarms, RDS Proxy pinning and pool alarms, invalidator
+  dead-letter alarm, a composite "application unhealthy" alarm and a dashboard that shows the
+  funnel: how many requests each layer absorbed before the database saw them.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Hit-ratio thresholds }
+        Parameters: [HitRatioThreshold, CloudFrontHitRateThresholdPercent, MinimumSampleSize]
+      - Label: { default: Other thresholds }
+        Parameters: [ApiLatencyP99ThresholdMs, Api5xxThreshold, PinnedSessionsThreshold, DbPoolConnectionsThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  HitRatioThreshold:
+    Type: Number
+    Default: 0.7
+    MinValue: 0
+    MaxValue: 1
+    Description: Hit ratio (hits / (hits + misses)) below which the API, application and DAX cache alarms fire.
+  CloudFrontHitRateThresholdPercent:
+    Type: Number
+    Default: 70
+    MinValue: 0
+    MaxValue: 100
+    Description: CloudFront CacheHitRate (percent) below which the edge alarm fires.
+  MinimumSampleSize:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: >-
+      Requests per evaluation period below which hit-ratio alarms are suppressed. Ten requests with
+      six misses is not a 40% hit ratio worth paging for; it is a quiet cache.
+  ApiLatencyP99ThresholdMs:
+    Type: Number
+    Default: 1000
+    Description: API Gateway p99 latency (ms) above which the latency alarm fires.
+  Api5xxThreshold:
+    Type: Number
+    Default: 10
+    Description: 5xx responses per minute from the API that trigger the error alarm.
+  PinnedSessionsThreshold:
+    Type: Number
+    Default: 5
+    Description: >-
+      RDS Proxy sessions pinned to a database connection at the same time. Pinned sessions cannot be
+      multiplexed; a rising number means the application defeats the pool (SET statements, temp tables...).
+  DbPoolConnectionsThreshold:
+    Type: Number
+    Default: 80
+    Description: >-
+      Database connections opened by the proxy above which to alarm. Default = 80% of the dev
+      max_connections (100); set 1600 for the prod parameter group (2000).
+
+Conditions:
+  # CloudFront metrics only exist in us-east-1; the alarms on them are created there only.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+
+Resources:
+  # ===========================================================================
+  # Layer 1 - edge (CloudFront). Metrics live in us-east-1 with Region=Global.
+  # ===========================================================================
+  CloudFrontCacheHitRateLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-edge-hit-rate-low'
+      AlarmDescription: CloudFront cache hit rate is low - TTLs too short, cache key too wide (query strings, headers), or a scraper walking unique URLs
+      Namespace: AWS/CloudFront
+      MetricName: CacheHitRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - Name: Region
+          Value: Global
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: !Ref CloudFrontHitRateThresholdPercent
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  CloudFront5xxErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-edge-5xx-rate'
+      AlarmDescription: More than 5% of viewer responses are 5xx - origin (API Gateway / Lambda) failing
+      Namespace: AWS/CloudFront
+      MetricName: 5xxErrorRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - Name: Region
+          Value: Global
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ===========================================================================
+  # Layer 2 - API Gateway stage cache
+  # ===========================================================================
+  ApiCacheHitRatioLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-cache-hit-ratio-low'
+      AlarmDescription: API Gateway stage cache hit ratio is low - CloudFront is passing many unique keys through, or the API cache TTL is too short
+      ComparisonOperator: LessThanThreshold
+      Threshold: !Ref HitRatioThreshold
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: hits
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: CacheHitCount
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 300
+            Stat: Sum
+        - Id: misses
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: CacheMissCount
+              Dimensions:
+                - Name: ApiName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+                - Name: Stage
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+            Period: 300
+            Stat: Sum
+        # Ratio with a floor on sample size: a quiet cache reports 1 (healthy), not noise.
+        - Id: ratio
+          Label: API cache hit ratio
+          ReturnData: true
+          Expression: !Sub 'IF((hits + misses) < ${MinimumSampleSize}, 1, hits / (hits + misses))'
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-5xx'
+      AlarmDescription: The API is returning 5xx - Lambda errors, timeouts, or throttling of the function
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Api5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-latency-p99'
+      AlarmDescription: API p99 latency above the SLO - compare Latency with IntegrationLatency; if they match, the cache is not absorbing reads
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ApiLatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ===========================================================================
+  # Layer 3 - application cache (the Lambda's own EMF metrics + ElastiCache Serverless)
+  # ===========================================================================
+  # The function's view: did *my* GET find the key? This is the number the application team owns.
+  AppCacheHitRatioLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-app-cache-hit-ratio-low'
+      AlarmDescription: Application-level (cache-aside) hit ratio is low - TTL too short for the access pattern, working set larger than the storage limit (check Evictions), or a cold cache after a restore
+      ComparisonOperator: LessThanThreshold
+      Threshold: !Ref HitRatioThreshold
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: hits
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub '${ProjectName}/${Environment}'
+              MetricName: CacheHits
+              Dimensions:
+                - { Name: Layer, Value: application }
+            Period: 300
+            Stat: Sum
+        - Id: misses
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub '${ProjectName}/${Environment}'
+              MetricName: CacheMisses
+              Dimensions:
+                - { Name: Layer, Value: application }
+            Period: 300
+            Stat: Sum
+        - Id: ratio
+          Label: Application cache hit ratio
+          ReturnData: true
+          Expression: !Sub 'IF((hits + misses) < ${MinimumSampleSize}, 1, hits / (hits + misses))'
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The engine's view of the same thing (all clients, all commands). Serverless caches publish
+  # under AWS/ElastiCache with the dimension "clusterId" (lower-case c, unlike node-based clusters).
+  ValkeyHitRatioLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-valkey-hit-ratio-low'
+      AlarmDescription: ElastiCache Serverless hit ratio is low (engine view) - see the application alarm for the likely cause
+      ComparisonOperator: LessThanThreshold
+      Threshold: !Ref HitRatioThreshold
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: hits
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ElastiCache
+              MetricName: CacheHits
+              Dimensions:
+                - Name: clusterId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheName'
+            Period: 300
+            Stat: Sum
+        - Id: misses
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ElastiCache
+              MetricName: CacheMisses
+              Dimensions:
+                - Name: clusterId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheName'
+            Period: 300
+            Stat: Sum
+        - Id: ratio
+          Label: Valkey hit ratio
+          ReturnData: true
+          Expression: !Sub 'IF((hits + misses) < ${MinimumSampleSize}, 1, hits / (hits + misses))'
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ValkeyEvictionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-valkey-evictions'
+      AlarmDescription: Keys are being evicted - the working set exceeds the DataStorage usage limit; raise the limit or shorten TTLs (hit ratio will drop and database load rise)
+      Namespace: AWS/ElastiCache
+      MetricName: Evictions
+      Dimensions:
+        - Name: clusterId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ValkeyThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-valkey-throttled'
+      AlarmDescription: Commands throttled by ElastiCache Serverless - the ECPUPerSecond usage limit is too low for the traffic (the function fails open, so this shows up as database load, not errors)
+      Namespace: AWS/ElastiCache
+      MetricName: ThrottledCmds
+      Dimensions:
+        - Name: clusterId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ===========================================================================
+  # Layer 4 - database-side caches and pools (DAX, RDS Proxy, RDS)
+  # ===========================================================================
+  DaxItemCacheHitRatioLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dax-hit-ratio-low'
+      AlarmDescription: DAX item cache hit ratio is low - record TTL too short, key space too wide, or writes bypassing DAX and invalidating nothing
+      ComparisonOperator: LessThanThreshold
+      Threshold: !Ref HitRatioThreshold
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: hits
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DAX
+              MetricName: ItemCacheHits
+              Dimensions:
+                - Name: ClusterId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DaxClusterName'
+            Period: 300
+            Stat: Sum
+        - Id: misses
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DAX
+              MetricName: ItemCacheMisses
+              Dimensions:
+                - Name: ClusterId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DaxClusterName'
+            Period: 300
+            Stat: Sum
+        - Id: ratio
+          Label: DAX item cache hit ratio
+          ReturnData: true
+          Expression: !Sub 'IF((hits + misses) < ${MinimumSampleSize}, 1, hits / (hits + misses))'
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DaxEvictionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dax-evictions'
+      AlarmDescription: DAX is evicting items to make room - the node type is too small for the working set
+      Namespace: AWS/DAX
+      MetricName: EvictedSize
+      Dimensions:
+        - Name: ClusterId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DaxClusterName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DaxFaultsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dax-faults'
+      AlarmDescription: DAX returned server-side faults (node problem or DynamoDB throttling seen through DAX)
+      Namespace: AWS/DAX
+      MetricName: FaultRequestCount
+      Dimensions:
+        - Name: ClusterId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DaxClusterName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # RDS Proxy publishes under AWS/RDS with the ProxyName dimension.
+  ProxyPinnedSessionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-proxy-pinned-sessions'
+      AlarmDescription: Many client sessions are pinned to database connections - multiplexing is defeated; look for SET statements, temp tables, prepared statements or >16 KB queries in the application
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnectionsCurrentlySessionPinned
+      Dimensions:
+        - Name: ProxyName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProxyName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref PinnedSessionsThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProxyDatabaseConnectionsHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-proxy-db-connections-high'
+      AlarmDescription: The proxy has opened most of its allowed database connections - clients will start queueing (borrow latency) and then failing after ConnectionBorrowTimeout
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: ProxyName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProxyName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref DbPoolConnectionsThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProxyBorrowLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-proxy-borrow-latency'
+      AlarmDescription: Clients wait more than 1 s (average) to borrow a pooled connection - the pool is exhausted; raise MaxConnectionsPercent / max_connections or fix long transactions
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnectionsBorrowLatency
+      Dimensions:
+        - Name: ProxyName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProxyName'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1000000   # metric unit is microseconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DbCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-db-cpu-high'
+      AlarmDescription: Database CPU above 80% for 15 minutes - the caches in front are not absorbing enough reads (check the hit-ratio alarms first)
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ===========================================================================
+  # Functions and invalidation pipeline
+  # ===========================================================================
+  ApiFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cache-api-errors'
+      AlarmDescription: The cache-aside function is throwing errors (DynamoDB access, bad input) - it fails open on cache errors, so this is not the cache
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  InvalidatorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-invalidator-errors'
+      AlarmDescription: The stream invalidator cannot reach the cache - stale entries will live until their TTL; check the cache endpoint and security groups
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InvalidatorFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  InvalidatorDlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-invalidator-dlq'
+      AlarmDescription: Invalidation batches were parked in the dead-letter queue - those keys may be stale; flush them (DEL) and replay
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InvalidatorDlqName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: users are getting errors or slow answers. Hit-ratio alarms are
+  # efficiency signals for the team, not pages.
+  # ---------------------------------------------------------------------------
+  ApplicationUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-APPLICATION-UNHEALTHY'
+      AlarmDescription: Customer-facing impact detected (API errors, latency, function errors, edge 5xx)
+      AlarmRule: !If
+        - IsUsEast1
+        - !Sub 'ALARM("${Api5xxAlarm}") OR ALARM("${ApiLatencyP99Alarm}") OR ALARM("${ApiFunctionErrorsAlarm}") OR ALARM("${CloudFront5xxErrorRateAlarm}")'
+        - !Sub 'ALARM("${Api5xxAlarm}") OR ALARM("${ApiLatencyP99Alarm}") OR ALARM("${ApiFunctionErrorsAlarm}")'
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: the funnel. Row 1 shows the hit ratio of every layer side by side; the rows below
+  # drill into each layer in request order (edge, API, application cache, database-side).
+  # CloudFront widgets are pinned to us-east-1 because that is where its metrics live.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-caching'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - caching funnel: browser -> CloudFront -> API Gateway cache -> Lambda + Valkey -> DAX / RDS Proxy -> database. Each layer should absorb most of what the previous one let through." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 6, "height": 4,
+                "properties": { "title": "Edge hit rate % (CloudFront)", "region": "us-east-1", "view": "singleValue", "stat": "Average", "period": 300,
+                  "metrics": [ [ "AWS/CloudFront", "CacheHitRate", "DistributionId", "${DistributionId}", "Region", "Global" ] ] } },
+              { "type": "metric", "x": 6, "y": 1, "width": 6, "height": 4,
+                "properties": { "title": "API cache hit ratio", "region": "${AWS::Region}", "view": "singleValue", "period": 300,
+                  "metrics": [ [ { "expression": "IF((h+m)==0, 0, h/(h+m))", "label": "API Gateway", "id": "r" } ],
+                               [ "AWS/ApiGateway", "CacheHitCount", "ApiName", "${ApiName}", "Stage", "${StageName}", { "id": "h", "stat": "Sum", "visible": false } ],
+                               [ ".", "CacheMissCount", ".", ".", ".", ".", { "id": "m", "stat": "Sum", "visible": false } ] ] } },
+              { "type": "metric", "x": 12, "y": 1, "width": 6, "height": 4,
+                "properties": { "title": "Application cache hit ratio", "region": "${AWS::Region}", "view": "singleValue", "period": 300,
+                  "metrics": [ [ { "expression": "IF((h+m)==0, 0, h/(h+m))", "label": "cache-aside (Lambda)", "id": "r" } ],
+                               [ "${ProjectName}/${Environment}", "CacheHits", "Layer", "application", { "id": "h", "stat": "Sum", "visible": false } ],
+                               [ ".", "CacheMisses", ".", ".", { "id": "m", "stat": "Sum", "visible": false } ] ] } },
+              { "type": "metric", "x": 18, "y": 1, "width": 6, "height": 4,
+                "properties": { "title": "DAX item cache hit ratio", "region": "${AWS::Region}", "view": "singleValue", "period": 300,
+                  "metrics": [ [ { "expression": "IF((h+m)==0, 0, h/(h+m))", "label": "DAX", "id": "r" } ],
+                               [ "AWS/DAX", "ItemCacheHits", "ClusterId", "${DaxClusterName}", { "id": "h", "stat": "Sum", "visible": false } ],
+                               [ ".", "ItemCacheMisses", ".", ".", { "id": "m", "stat": "Sum", "visible": false } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 5, "width": 8, "height": 6,
+                "properties": { "title": "Edge: requests and hit rate", "region": "us-east-1", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/CloudFront", "Requests", "DistributionId", "${DistributionId}", "Region", "Global", { "stat": "Sum" } ],
+                               [ ".", "CacheHitRate", ".", ".", ".", ".", { "stat": "Average", "yAxis": "right" } ] ], "yAxis": { "right": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 8, "y": 5, "width": 8, "height": 6,
+                "properties": { "title": "Edge: origin latency and error rates", "region": "us-east-1", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/CloudFront", "OriginLatency", "DistributionId", "${DistributionId}", "Region", "Global", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "4xxErrorRate", ".", ".", ".", ".", { "stat": "Average", "yAxis": "right" } ],
+                               [ ".", "5xxErrorRate", ".", ".", ".", ".", { "stat": "Average", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 5, "width": 8, "height": 6,
+                "properties": { "title": "API: cache hits vs misses", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "CacheHitCount", "ApiName", "${ApiName}", "Stage", "${StageName}" ],
+                               [ ".", "CacheMissCount", ".", ".", ".", "." ],
+                               [ ".", "Count", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 11, "width": 8, "height": 6,
+                "properties": { "title": "API: latency vs integration latency (gap = served from cache)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${StageName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "IntegrationLatency", ".", ".", ".", ".", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 8, "y": 11, "width": 8, "height": 6,
+                "properties": { "title": "Application: hits / misses / invalidations (EMF)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "CacheHits", "Layer", "application" ],
+                               [ ".", "CacheMisses", ".", "." ],
+                               [ ".", "CacheInvalidations", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 11, "width": 8, "height": 6,
+                "properties": { "title": "Lambda: invocations, errors, duration p99", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${ApiFunctionName}", { "stat": "Sum" } ],
+                               [ ".", "Errors", ".", ".", { "stat": "Sum" } ],
+                               [ ".", "Duration", ".", ".", { "stat": "p99", "yAxis": "right" } ],
+                               [ ".", "Errors", ".", "${InvalidatorFunctionName}", { "stat": "Sum", "label": "invalidator errors" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 17, "width": 8, "height": 6,
+                "properties": { "title": "Valkey: hits / misses / evictions / throttled", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ElastiCache", "CacheHits", "clusterId", "${CacheName}" ],
+                               [ ".", "CacheMisses", ".", "." ],
+                               [ ".", "Evictions", ".", "." ],
+                               [ ".", "ThrottledCmds", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 17, "width": 8, "height": 6,
+                "properties": { "title": "Valkey: ECPUs, bytes stored, latency", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ElastiCache", "ElastiCacheProcessingUnits", "clusterId", "${CacheName}", { "stat": "Sum" } ],
+                               [ ".", "BytesUsedForCache", ".", ".", { "stat": "Maximum", "yAxis": "right" } ],
+                               [ ".", "SuccessfulReadRequestLatency", ".", ".", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 17, "width": 8, "height": 6,
+                "properties": { "title": "DAX: item/query cache, CPU", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/DAX", "ItemCacheHits", "ClusterId", "${DaxClusterName}", { "stat": "Sum" } ],
+                               [ ".", "ItemCacheMisses", ".", ".", { "stat": "Sum" } ],
+                               [ ".", "QueryCacheHits", ".", ".", { "stat": "Sum" } ],
+                               [ ".", "QueryCacheMisses", ".", ".", { "stat": "Sum" } ],
+                               [ ".", "CPUUtilization", ".", ".", { "stat": "Average", "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 23, "width": 8, "height": 6,
+                "properties": { "title": "RDS Proxy: client vs database connections, pinned", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "ClientConnections", "ProxyName", "${ProxyName}" ],
+                               [ ".", "DatabaseConnections", ".", "." ],
+                               [ ".", "DatabaseConnectionsCurrentlySessionPinned", ".", "." ],
+                               [ ".", "MaxDatabaseConnectionsAllowed", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 23, "width": 8, "height": 6,
+                "properties": { "title": "RDS Proxy: borrow latency and query latency (us)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "DatabaseConnectionsBorrowLatency", "ProxyName", "${ProxyName}", { "stat": "Average" } ],
+                               [ ".", "QueryDatabaseResponseLatency", ".", ".", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 23, "width": 8, "height": 6,
+                "properties": { "title": "RDS: CPU % and connections", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbId}", { "stat": "Average" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } }
+            ]
+          }
+        - DistributionId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+          ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          StageName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          ApiFunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+          InvalidatorFunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InvalidatorFunctionName'
+          CacheName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheName'
+          DaxClusterName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DaxClusterName'
+          ProxyName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProxyName'
+          DbId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref ApplicationUnhealthyAlarm

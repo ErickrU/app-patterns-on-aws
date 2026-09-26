@@ -1,0 +1,489 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 16 Cell-based architecture | Layer 00 - control plane.
+  The small, shared part of a cell-based system: the tenant-to-cell mapping table (DynamoDB), a
+  cell registry function used as a CloudFormation custom resource by every cell stack, an onboarding
+  function that assigns tenants to the least-loaded (or hashed) cell and migrates them, the KMS key,
+  the SNS topic for alarms and control-plane events, and the account-level API Gateway logging role.
+  Deploy once per Region, before any cell.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Placement }
+        Parameters: [AssignmentStrategy]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AssignmentStrategy:
+    Type: String
+    Default: least-loaded
+    AllowedValues: [least-loaded, hash]
+    Description: >-
+      Default placement rule of the onboarding function. least-loaded: the healthy cell with the fewest
+      tenants (even fill). hash: consistent hash of the tenant id over the healthy cells (deterministic,
+      matches the router's fallback for tenants that were never onboarded).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the control-plane topic (alarms and onboarding events).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: the control-plane key (mapping table, topic, control-plane logs). Cells have their OWN
+  # keys (layer 10): a key policy mistake or a compromised key then affects one cell, not all.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} cell control plane key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn':
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws-waf-logs-${ProjectName}-${Environment}*'
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service: [sns.amazonaws.com, cloudwatch.amazonaws.com]
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-control-plane'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Topic for alarms (all cells, the router) and control-plane events (tenant onboarded/migrated).
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} cells'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Mapping table: the only state the router needs. Two kinds of items:
+  #   pk = TENANT#<tenant>, sk = ASSIGNMENT   -> cellId, assignedAt
+  #   pk = CELL,            sk = <cellId>     -> endpoint, healthUrl, status (healthy|unhealthy|
+  #                                             draining), tenantCount, maxTenants
+  # One Query(pk = CELL) lists every cell; one GetItem resolves a tenant. The router caches both.
+  # On-demand capacity: the table sees a burst on router cold starts and almost nothing otherwise.
+  # ---------------------------------------------------------------------------
+  MappingTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-cell-map'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true     # losing the mapping = every tenant lands on the hash fallback
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Log groups
+  # ---------------------------------------------------------------------------
+  RegistryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cells/control-plane/registry'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  OnboardingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cells/control-plane/onboarding'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  # ---------------------------------------------------------------------------
+  # Cell registry: a CloudFormation custom resource handler. Every cell stack (layer 10) declares a
+  # Custom::CellRegistration that calls this function on create/update/delete, so a cell registers
+  # itself (endpoint, capacity) the moment it exists and unregisters when it is deleted. Deleting
+  # a cell that still has tenants is refused unless ForceDelete=true: the mapping would point at
+  # nothing and the router would return "cell unavailable" for those tenants.
+  # ---------------------------------------------------------------------------
+  RegistryFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-registry'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: cell-registry
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt RegistryLogGroup.Arn
+              - Sid: MaintainCellItems
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+                Resource: !GetAtt MappingTable.Arn
+                Condition:
+                  # Only the CELL partition; tenant assignments are the onboarding function's job.
+                  ForAllValues:StringEquals:
+                    'dynamodb:LeadingKeys': [CELL]
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  RegistryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-registry'
+      Description: Custom resource handler that registers cells in the mapping table - app-patterns-on-aws 16
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt RegistryFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref RegistryLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MappingTable
+      Code:
+        ZipFile: |
+          import json, os, time, urllib.request
+          import boto3
+
+          TABLE = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+
+
+          def respond(event, status, reason="ok"):
+              # CloudFormation waits on the pre-signed URL; the PhysicalResourceId is the cell id so that
+              # a change of CellId is a replacement and the old registration is deleted.
+              body = json.dumps({"Status": status, "Reason": reason, "PhysicalResourceId": event["ResourceProperties"]["CellId"],
+                                 "StackId": event["StackId"], "RequestId": event["RequestId"],
+                                 "LogicalResourceId": event["LogicalResourceId"], "NoEcho": False, "Data": {}}).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT", headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=10).read()
+
+
+          def handler(event, context):
+              p = event["ResourceProperties"]
+              cell = p["CellId"]
+              try:
+                  if event["RequestType"] == "Delete":
+                      # Refuse to forget a cell that still has tenants: their requests would start failing
+                      # with "unknown cell". Migrate them first (see README, cell drain procedure).
+                      cur = TABLE.get_item(Key={"pk": "CELL", "sk": cell}).get("Item") or {}
+                      if int(cur.get("tenantCount", 0)) > 0 and p.get("ForceDelete", "false") != "true":
+                          return respond(event, "FAILED", f"cell {cell} still has {cur['tenantCount']} tenants; migrate them or set ForceDelete=true")
+                      TABLE.delete_item(Key={"pk": "CELL", "sk": cell})
+                  else:
+                      # Create or Update: register endpoint and capacity, keep the operational fields
+                      # (status, tenantCount) if the cell already exists.
+                      TABLE.update_item(
+                          Key={"pk": "CELL", "sk": cell},
+                          UpdateExpression="SET cellId = :c, endpoint = :e, healthUrl = :h, maxTenants = :m, updatedAt = :t, "
+                                           "#s = if_not_exists(#s, :healthy), tenantCount = if_not_exists(tenantCount, :zero)",
+                          ExpressionAttributeNames={"#s": "status"},
+                          ExpressionAttributeValues={":c": cell, ":e": p["Endpoint"], ":h": p["HealthUrl"], ":m": int(p["MaxTenants"]),
+                                                     ":t": int(time.time()), ":healthy": "healthy", ":zero": 0})
+                  respond(event, "SUCCESS")
+              except Exception as e:  # never leave CloudFormation hanging for an hour
+                  respond(event, "FAILED", str(e)[:200])
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Onboarding: the ONLY writer of tenant assignments. Invoked by an operator or a signup workflow:
+  #   {"tenantId": "acme"}                                  assign to a cell (default strategy)
+  #   {"tenantId": "acme", "strategy": "hash"}              assign with a specific strategy
+  #   {"tenantId": "acme", "cellId": "cell-02"}             pin to a cell (VIP, compliance)
+  #   {"action": "migrate", "tenantId": "acme", "toCellId": "cell-02"}   move (mapping only; data
+  #                                                          copy is the application's job, README)
+  # Assignment and counters change in one DynamoDB transaction, so a cell can never exceed
+  # maxTenants and a tenant can never be in two cells.
+  # ---------------------------------------------------------------------------
+  OnboardingFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-onboarding'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: cell-onboarding
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt OnboardingLogGroup.Arn
+              - Sid: ReadAndAssign
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:UpdateItem]
+                Resource: !GetAtt MappingTable.Arn
+              - Sid: PublishEvents
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlarmTopic
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sns.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  OnboardingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-onboarding'
+      Description: Assigns tenants to cells and migrates them - app-patterns-on-aws 16
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt OnboardingFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref OnboardingLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MappingTable
+          TOPIC_ARN: !Ref AlarmTopic
+          STRATEGY: !Ref AssignmentStrategy
+      Code:
+        ZipFile: |
+          import hashlib, json, os, time
+          import boto3
+          from boto3.dynamodb.conditions import Key
+
+          DDB = boto3.client("dynamodb")
+          TABLE = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          SNS = boto3.client("sns")
+          TOPIC = os.environ["TOPIC_ARN"]
+          STRATEGY = os.environ.get("STRATEGY", "least-loaded")
+          T = os.environ["TABLE_NAME"]
+
+
+          def cells():
+              return [c for c in TABLE.query(KeyConditionExpression=Key("pk").eq("CELL"))["Items"]]
+
+
+          def pick(tenant, strategy):
+              # Only healthy cells with free capacity are candidates. least-loaded: fewest tenants.
+              # hash: consistent hash of the tenant id over the candidate list (same answer as the router's
+              # fallback when the candidates are the same), so an unknown tenant lands where the router
+              # already sends it.
+              ok = sorted([c for c in cells() if c["status"] == "healthy" and int(c["tenantCount"]) < int(c["maxTenants"])], key=lambda c: c["sk"])
+              if not ok:
+                  raise RuntimeError("no healthy cell with free capacity: add a cell before onboarding more tenants")
+              if strategy == "hash":
+                  return ok[int(hashlib.sha256(tenant.encode()).hexdigest(), 16) % len(ok)]
+              return min(ok, key=lambda c: int(c["tenantCount"]))
+
+
+          def move(tenant, old, new):
+              # One transaction: repoint the tenant and adjust both counters, or nothing at all.
+              items = [{"Update": {"TableName": T, "Key": {"pk": {"S": f"TENANT#{tenant}"}, "sk": {"S": "ASSIGNMENT"}},
+                                   "UpdateExpression": "SET cellId = :n, assignedAt = :t", "ConditionExpression": "cellId = :o" if old else "attribute_not_exists(pk)",
+                                   "ExpressionAttributeValues": {":n": {"S": new}, ":t": {"N": str(int(time.time()))}, **({":o": {"S": old}} if old else {})}}},
+                       {"Update": {"TableName": T, "Key": {"pk": {"S": "CELL"}, "sk": {"S": new}},
+                                   "UpdateExpression": "SET tenantCount = tenantCount + :one", "ConditionExpression": "tenantCount < maxTenants AND #s = :h",
+                                   "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":one": {"N": "1"}, ":h": {"S": "healthy"}}}}]
+              if old:
+                  items.append({"Update": {"TableName": T, "Key": {"pk": {"S": "CELL"}, "sk": {"S": old}},
+                                           "UpdateExpression": "SET tenantCount = tenantCount - :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}})
+              DDB.transact_write_items(TransactItems=items)
+
+
+          def handler(event, context):
+              tenant = event["tenantId"]
+              action = event.get("action", "onboard")
+              cur = TABLE.get_item(Key={"pk": f"TENANT#{tenant}", "sk": "ASSIGNMENT"}).get("Item")
+              if action == "onboard":
+                  if cur:
+                      return {"tenantId": tenant, "cellId": cur["cellId"], "result": "already-assigned"}
+                  new = event.get("cellId") or pick(tenant, event.get("strategy", STRATEGY))["sk"]
+                  move(tenant, None, new)
+              elif action == "migrate":
+                  if not cur:
+                      raise ValueError(f"{tenant} is not assigned to any cell")
+                  new = event["toCellId"]
+                  move(tenant, cur["cellId"], new)
+              else:
+                  raise ValueError("action must be onboard or migrate")
+              msg = {"event": f"tenant-{action}", "tenantId": tenant, "cellId": new, "from": cur["cellId"] if cur else None}
+              SNS.publish(TopicArn=TOPIC, Subject=f"[cells] {action}: {tenant} -> {new}", Message=json.dumps(msg))
+              print(json.dumps(msg))
+              return {**msg, "result": "ok"}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # API Gateway needs an account-level role to write logs to CloudWatch. It is a singleton per
+  # account and Region, so it lives here (once) rather than in every cell stack. If another stack
+  # already manages it, remove these two resources.
+  # ---------------------------------------------------------------------------
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+Outputs:
+  MappingTableName:
+    Value: !Ref MappingTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CellMapTableName'
+  MappingTableArn:
+    Value: !GetAtt MappingTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CellMapTableArn'
+  RegistryFunctionArn:
+    Description: ServiceToken for the Custom::CellRegistration resource in every cell stack
+    Value: !GetAtt RegistryFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CellRegistryFunctionArn'
+  OnboardingFunctionName:
+    Description: 'Invoke with {"tenantId": "..."} to assign a tenant to a cell'
+    Value: !Ref OnboardingFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CellOnboardingFunctionName'
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MetricNamespace:
+    Description: CloudWatch namespace used by every cell and the router for EMF metrics
+    Value: !Sub '${ProjectName}/${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MetricNamespace'

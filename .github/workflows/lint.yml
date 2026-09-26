@@ -1,0 +1,60 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cfn-lint:
+    name: cfn-lint all templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install cfn-lint
+        # Pinned to the version the templates were validated with; bump deliberately.
+        run: pip install 'cfn-lint==1.46.0'
+      - name: Lint
+        run: scripts/lint.sh
+
+  shellcheck:
+    name: shellcheck scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck scripts/*.sh
+
+  markdown-links:
+    name: check relative links in markdown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify relative links resolve
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          bad = []
+          for root, _, files in os.walk('.'):
+              if '.git' in root: continue
+              for f in files:
+                  if not f.endswith('.md'): continue
+                  p = os.path.join(root, f)
+                  for m in re.finditer(r'\]\(([^)\s#]+)(#[^)]*)?\)', open(p, encoding='utf-8').read()):
+                      link = m.group(1)
+                      if link.startswith(('http://', 'https://', 'mailto:')): continue
+                      target = os.path.normpath(os.path.join(os.path.dirname(p), link))
+                      if not os.path.exists(target):
+                          bad.append(f'{p}: {link}')
+          if bad:
+              print('\n'.join(bad)); sys.exit(1)
+          print('All relative links resolve.')
+          PY

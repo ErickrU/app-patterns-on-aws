@@ -1,0 +1,401 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 12 DR backup and restore | Layer 30 - primary Region observability.
+  Deployed in the PRIMARY REGION. EventBridge rules for failed backup and copy jobs and for
+  restore job completion, CloudWatch alarms on AWS Backup job metrics (failed, expired, "no
+  backup in 24 h") and on S3 replication health (failed operations, latency), and a dashboard
+  that answers "are we protected right now?".
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: S3 replication (output of layer 05) }
+        Parameters: [ReplicaBucketName, ReplicationLatencyThresholdSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ReplicaBucketName:
+    Type: String
+    Default: ''
+    Description: >-
+      Name of the replica bucket in the DR Region (output ReplicaBucketName of layer 05; deploy.sh
+      passes it). Enables the S3 replication alarms and dashboard widgets. Leave empty when
+      replication is not configured.
+  ReplicationLatencyThresholdSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    Description: >-
+      Replication latency above which the alarm fires. 900 s (15 min) matches the Replication Time
+      Control SLA; without RTC, replication is best effort and a spike is informational.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasReplication: !Not [!Equals [!Ref ReplicaBucketName, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # EventBridge: job state changes as they happen. Alarms below tell you a number crossed a
+  # line; these tell you which job, for which resource, failed with which message.
+  # ---------------------------------------------------------------------------
+  BackupJobFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-backup-job-failed'
+      Description: AWS Backup job failed, was aborted or expired (did not start in its window)
+      State: ENABLED
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Backup Job State Change]
+        detail:
+          state: [FAILED, ABORTED, EXPIRED]
+      Targets:
+        - Id: sns
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              state: $.detail.state
+              resourceType: $.detail.resourceType
+              resourceArn: $.detail.resourceArn
+              jobId: $.detail.backupJobId
+              message: $.detail.statusMessage
+            InputTemplate: |
+              "AWS Backup job <jobId> for <resourceType> <resourceArn> ended in state <state>: <message>"
+
+  CopyJobFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-copy-job-failed'
+      Description: Cross-Region copy to the DR vault failed - the DR Region is missing a recovery point
+      State: ENABLED
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Copy Job State Change]
+        detail:
+          state: [FAILED]
+      Targets:
+        - Id: sns
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              resourceType: $.detail.resourceType
+              resourceArn: $.detail.resourceArn
+              destination: $.detail.destinationBackupVaultArn
+              jobId: $.detail.copyJobId
+              message: $.detail.statusMessage
+            InputTemplate: |
+              "AWS Backup copy job <jobId> for <resourceType> <resourceArn> to <destination> FAILED: <message>"
+
+  RestoreJobStateRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-restore-job-state'
+      Description: Restore job finished (real recovery or restore test) in the primary Region
+      State: ENABLED
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Restore Job State Change]
+        detail:
+          status: [COMPLETED, FAILED, ABORTED]
+      Targets:
+        - Id: sns
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              status: $.detail.status
+              resourceType: $.detail.resourceType
+              createdResourceArn: $.detail.createdResourceArn
+              jobId: $.detail.restoreJobId
+            InputTemplate: |
+              "AWS Backup restore job <jobId> (<resourceType>) is <status>. Created resource: <createdResourceArn>"
+
+  # Restore testing publishes validation results; a FAILED validation means the recovery point
+  # restored but did not pass your checks (or timed out waiting for them).
+  RestoreTestingValidationRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-restore-test-validation'
+      Description: Restore testing validation status
+      State: ENABLED
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Restore Job State Change]
+        detail:
+          validationStatus: [FAILED, TIMED_OUT]
+      Targets:
+        - Id: sns
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Alarms on AWS Backup metrics (namespace AWS/Backup, dimension BackupVaultName). Sum over an
+  # hour: jobs are hourly events, not a continuous signal.
+  # ---------------------------------------------------------------------------
+  BackupJobsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-backup-jobs-failed'
+      AlarmDescription: One or more backup jobs failed in the last hour - check the EventBridge notification for the resource and message
+      Namespace: AWS/Backup
+      MetricName: NumberOfBackupJobsFailed
+      Dimensions:
+        - Name: BackupVaultName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  BackupJobsExpiredAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-backup-jobs-expired'
+      AlarmDescription: A backup job did not start inside its start window (service throttling, missing permissions, or too many concurrent jobs)
+      Namespace: AWS/Backup
+      MetricName: NumberOfBackupJobsExpired
+      Dimensions:
+        - Name: BackupVaultName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  CopyJobsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-copy-jobs-failed'
+      AlarmDescription: Cross-Region copy jobs failed - the DR vault is falling behind (KMS permissions, Vault Lock retention limits, unsupported resource type)
+      Namespace: AWS/Backup
+      MetricName: NumberOfCopyJobsFailed
+      Dimensions:
+        - Name: BackupVaultName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The most important alarm in the pattern: silence is not success. If no backup job completed
+  # in the last 24 h the plan is broken (selection matches nothing, role deleted, plan disabled)
+  # even though nothing "failed".
+  NoBackupCompletedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-no-backup-completed-24h'
+      AlarmDescription: No backup job completed in the last 24 hours - the daily rule is not producing recovery points
+      Namespace: AWS/Backup
+      MetricName: NumberOfBackupJobsCompleted
+      Dimensions:
+        - Name: BackupVaultName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching   # no data points at all means no jobs ran
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RestoreJobsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-restore-jobs-failed'
+      AlarmDescription: A restore job (recovery or weekly restore test) failed - the recovery point may be unusable
+      Namespace: AWS/Backup
+      MetricName: NumberOfRestoreJobsFailed
+      Dimensions:
+        - Name: BackupVaultName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # S3 replication health (namespace AWS/S3, per rule). Failed operations are objects that will
+  # never reach the DR Region without intervention (usually a KMS or permissions problem).
+  # ---------------------------------------------------------------------------
+  ReplicationFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasReplication
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-s3-replication-failed'
+      AlarmDescription: S3 objects failed to replicate to the DR bucket - check the replication role and KMS key policies, then re-drive with S3 Batch Replication
+      Namespace: AWS/S3
+      MetricName: OperationsFailedReplication
+      Dimensions:
+        - Name: SourceBucket
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataBucketName'
+        - Name: DestinationBucket
+          Value: !Ref ReplicaBucketName
+        - Name: RuleId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-S3ReplicationRuleId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ReplicationLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasReplication
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-s3-replication-latency'
+      AlarmDescription: S3 replication latency above threshold - the DR bucket is behind (large objects, throttling, or an S3 event in one Region)
+      Namespace: AWS/S3
+      MetricName: ReplicationLatency
+      Dimensions:
+        - Name: SourceBucket
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataBucketName'
+        - Name: DestinationBucket
+          Value: !Ref ReplicaBucketName
+        - Name: RuleId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-S3ReplicationRuleId'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref ReplicationLatencyThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: protection is degraded in some way.
+  # ---------------------------------------------------------------------------
+  ProtectionDegradedAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-DATA-PROTECTION-DEGRADED'
+      AlarmDescription: Backups, cross-Region copies or replication are not working - the recovery objectives are at risk
+      AlarmRule: !If
+        - HasReplication
+        - !Sub >-
+          ALARM("${BackupJobsFailedAlarm}") OR ALARM("${BackupJobsExpiredAlarm}") OR
+          ALARM("${CopyJobsFailedAlarm}") OR ALARM("${NoBackupCompletedAlarm}") OR
+          ALARM("${ReplicationFailedAlarm}")
+        - !Sub >-
+          ALARM("${BackupJobsFailedAlarm}") OR ALARM("${BackupJobsExpiredAlarm}") OR
+          ALARM("${CopyJobsFailedAlarm}") OR ALARM("${NoBackupCompletedAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: jobs (are backups running?), recovery points (what can we restore?), copies (is
+  # the DR Region current?) and S3 replication (is the application data current?).
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-dr-backup-restore'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - DR backup and restore. Primary vault ${VaultName} (${AWS::Region}); copies go to the DR Region. Retention: ${Retention} days daily." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Backup jobs per day (created / completed / failed / expired)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 86400,
+                  "metrics": [ [ "AWS/Backup", "NumberOfBackupJobsCreated", "BackupVaultName", "${VaultName}" ],
+                               [ ".", "NumberOfBackupJobsCompleted", ".", "." ],
+                               [ ".", "NumberOfBackupJobsFailed", ".", "." ],
+                               [ ".", "NumberOfBackupJobsExpired", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Cross-Region copy jobs per day (created / completed / failed)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 86400,
+                  "metrics": [ [ "AWS/Backup", "NumberOfCopyJobsCreated", "BackupVaultName", "${VaultName}" ],
+                               [ ".", "NumberOfCopyJobsCompleted", ".", "." ],
+                               [ ".", "NumberOfCopyJobsFailed", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Recovery points in the primary vault (warm / cold / expired)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 3600,
+                  "metrics": [ [ "AWS/Backup", "NumberOfRecoveryPointsCompleted", "BackupVaultName", "${VaultName}" ],
+                               [ ".", "NumberOfRecoveryPointsCold", ".", "." ],
+                               [ ".", "NumberOfRecoveryPointsExpired", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Restore jobs per day (created / completed / failed)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 86400,
+                  "metrics": [ [ "AWS/Backup", "NumberOfRestoreJobsCreated", "BackupVaultName", "${VaultName}" ],
+                               [ ".", "NumberOfRestoreJobsCompleted", ".", "." ],
+                               [ ".", "NumberOfRestoreJobsFailed", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "S3 replication latency (s, max) - RPO of the data bucket", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "AWS/S3", "ReplicationLatency", "SourceBucket", "${DataBucket}", "DestinationBucket", "${ReplicaBucketName}", "RuleId", "${RuleId}" ] ],
+                  "annotations": { "horizontal": [ { "label": "threshold", "value": ${ReplicationLatencyThresholdSeconds} } ] } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "S3 operations pending / failed replication", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/S3", "OperationsPendingReplication", "SourceBucket", "${DataBucket}", "DestinationBucket", "${ReplicaBucketName}", "RuleId", "${RuleId}", { "stat": "Maximum" } ],
+                               [ ".", "OperationsFailedReplication", ".", ".", ".", ".", ".", ".", { "stat": "Sum" } ] ] } },
+
+              { "type": "alarm", "x": 0, "y": 13, "width": 24, "height": 3,
+                "properties": { "title": "Protection alarms", "alarms": [ "${BackupJobsFailedAlarm.Arn}", "${BackupJobsExpiredAlarm.Arn}", "${CopyJobsFailedAlarm.Arn}", "${NoBackupCompletedAlarm.Arn}", "${RestoreJobsFailedAlarm.Arn}" ] } }
+            ]
+          }
+        - VaultName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+          DataBucket:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataBucketName'
+          RuleId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-S3ReplicationRuleId'
+          Retention: !If [IsProd, '35', '7']
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref ProtectionDegradedAlarm

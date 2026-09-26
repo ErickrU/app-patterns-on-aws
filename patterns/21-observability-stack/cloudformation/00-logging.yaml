@@ -1,0 +1,590 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 21 Observability stack | Layer 00 - logging.
+  Customer-managed KMS key, centralised CloudWatch log groups (application JSON logs and API
+  access logs) with retention, encryption, field indexes and a data protection policy that masks
+  e-mail addresses and card numbers, a subscription filter to Amazon Data Firehose that archives
+  every log event as GZIP JSON in S3 (lifecycle to Glacier), metric filters that turn log lines into
+  metrics (error count, request latency per route), saved Logs Insights queries and a log anomaly
+  detector.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Archive }
+        Parameters: [FirehoseBufferSeconds, ArchiveGlacierAfterDays]
+      - Label: { default: Analysis }
+        Parameters: [EnableLogAnomalyDetection]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  FirehoseBufferSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 900
+    Description: >-
+      How long Firehose buffers log events before writing an S3 object (or until 64 MB, whichever
+      comes first). Longer buffers mean fewer, larger objects: cheaper to store and faster to query.
+  ArchiveGlacierAfterDays:
+    Type: Number
+    Default: 90
+    MinValue: 30
+    Description: Days after which archived log objects move from S3 Standard to S3 Glacier Flexible Retrieval.
+  EnableLogAnomalyDetection:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create a CloudWatch Logs anomaly detector on the application log group (finds new/unusual log patterns automatically).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  AnomalyDetection: !Equals [!Ref EnableLogAnomalyDetection, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for everything this pattern stores: log groups, the S3 log
+  # archive, SNS topics (layer 10). The key policy names the AWS services that must be able to
+  # use it; IAM roles created later get their own kms:* grants through the account root statement.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} observability encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts log groups of this pattern with the key (scoped by the
+          # encryption context to log groups under the pattern's prefix).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS topics (layer 10) are encrypted with the key; CloudWatch Alarms and EventBridge
+          # publish to them and therefore need to generate data keys.
+          - Sid: AllowSnsPublishers
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-observability'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Centralised log groups. Created explicitly so retention, encryption, indexes and data
+  # protection are under version control instead of being whatever the first writer created.
+  #
+  # Structured logging contract for the application log group (one JSON object per line):
+  #   {"timestamp":"...","level":"INFO|WARN|ERROR","message":"...","event":"request",
+  #    "route":"/checkout","status":200,"ms":42,"user":"u-123",
+  #    "correlationId":"<propagated X-Correlation-Id>","requestId":"<API Gateway id>",
+  #    "traceId":"<X-Ray trace id>"}
+  # Every metric filter, saved query and Contributor Insights rule below depends on these names.
+  # ---------------------------------------------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/observability/app'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+      LogGroupClass: STANDARD   # Infrequent Access is half the ingestion price but has no metric filters, subscriptions or data protection
+      # Field indexes make Logs Insights queries that filter on these fields scan only the
+      # matching events (faster, and you pay per GB scanned).
+      FieldIndexPolicies:
+        - Fields: [correlationId, requestId, traceId, user, route]
+      # Data protection policy: the first statement audits (counts and reports) findings, the
+      # second masks the sensitive value in the stored event. Applies to everything written to the
+      # group, including anything a third-party library logs by mistake. Applies to new events only.
+      DataProtectionPolicy:
+        Name: !Sub '${ProjectName}-${Environment}-mask-pii'
+        Description: Detect and mask e-mail addresses and payment card numbers in application logs
+        Version: '2021-06-01'
+        Statement:
+          - Sid: AuditFindings
+            DataIdentifier:
+              - !Sub 'arn:${AWS::Partition}:dataprotection::aws:data-identifier/EmailAddress'
+              - !Sub 'arn:${AWS::Partition}:dataprotection::aws:data-identifier/CreditCardNumber'
+            Operation:
+              Audit:
+                FindingsDestination:
+                  CloudWatchLogs:
+                    LogGroup: !Ref DataProtectionAuditLogGroup
+          - Sid: MaskFindings
+            DataIdentifier:
+              - !Sub 'arn:${AWS::Partition}:dataprotection::aws:data-identifier/EmailAddress'
+              - !Sub 'arn:${AWS::Partition}:dataprotection::aws:data-identifier/CreditCardNumber'
+            Operation:
+              Deidentify:
+                MaskConfig: {}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # API Gateway access logs (layer 10 writes one JSON line per request here).
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/observability/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+      FieldIndexPolicies:
+        - Fields: [requestId, ip, path, status]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # Where the data protection audit findings go (which identifier matched, in which log stream).
+  # A findings log group cannot itself carry a data protection policy.
+  DataProtectionAuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/observability/data-protection-audit'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Firehose writes its own delivery errors here (S3 access denied, KMS errors, malformed records).
+  FirehoseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/observability/firehose'
+      RetentionInDays: 30
+      KmsKeyId: !GetAtt KmsKey.Arn
+  FirehoseLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref FirehoseLogGroup
+      LogStreamName: s3-delivery
+
+  # ---------------------------------------------------------------------------
+  # Long-term archive: S3. CloudWatch Logs storage costs USD 0.03/GB-month; S3 Standard 0.023,
+  # Glacier Flexible Retrieval 0.0036. Keep 30-365 days hot in CloudWatch for Logs Insights and
+  # everything else here for audits (query with Athena when needed).
+  # ---------------------------------------------------------------------------
+  LogArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-logs-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true   # one data key per bucket instead of per object: ~99% fewer KMS calls
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: archive-then-expire
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER
+                TransitionInDays: !Ref ArchiveGlacierAfterDays
+            # Regulated industries often need 7 years (2557 days) of log retention in prod.
+            ExpirationInDays: !If [IsProd, 2557, 400]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+        - { Key: ManagedBy, Value: cloudformation }
+  LogArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogArchiveBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt LogArchiveBucket.Arn
+              - !Sub '${LogArchiveBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Amazon Data Firehose: receives the subscription-filter stream, decompresses the CloudWatch
+  # Logs envelope, extracts the raw log messages (message extraction), appends a newline after
+  # each record and writes GZIP files partitioned by hour. The result is newline-delimited JSON
+  # that Athena can query directly. No Lambda transformer needed.
+  # ---------------------------------------------------------------------------
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-log-firehose'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: firehose.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'sts:ExternalId': !Ref AWS::AccountId }   # Firehose passes the account id as external id
+      Policies:
+        - PolicyName: deliver-to-s3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteArchive
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !GetAtt LogArchiveBucket.Arn
+                  - !Sub '${LogArchiveBucket.Arn}/*'
+              - Sid: EncryptArchiveObjects
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+              - Sid: WriteDeliveryErrors
+                Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !GetAtt FirehoseLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  LogDeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub '${ProjectName}-${Environment}-log-archive'
+      DeliveryStreamType: DirectPut
+      # Encryption of the in-flight buffer inside Firehose. The archive objects in S3 use the
+      # pattern's CMK (see EncryptionConfiguration below); the transient buffer uses an AWS-owned key.
+      DeliveryStreamEncryptionConfigurationInput:
+        KeyType: AWS_OWNED_CMK
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt LogArchiveBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        # Hive-style partitions so Athena can prune by date: cloudwatch-logs/2025/01/31/14/...
+        Prefix: 'cloudwatch-logs/!{timestamp:yyyy/MM/dd/HH}/'
+        ErrorOutputPrefix: 'errors/!{firehose:error-output-type}/!{timestamp:yyyy/MM/dd}/'
+        CompressionFormat: GZIP
+        BufferingHints:
+          IntervalInSeconds: !Ref FirehoseBufferSeconds
+          SizeInMBs: 64
+        EncryptionConfiguration:
+          KMSEncryptionConfig:
+            AWSKMSKeyARN: !GetAtt KmsKey.Arn
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            # 1. CloudWatch Logs sends gzip-compressed batches: decompress them.
+            - Type: Decompression
+              Parameters:
+                - { ParameterName: CompressionFormat, ParameterValue: GZIP }
+            # 2. Drop the envelope (owner, logGroup, logStream, subscriptionFilters) and keep only
+            #    the message of each log event: our application JSON objects.
+            - Type: CloudWatchLogProcessing
+              Parameters:
+                - { ParameterName: DataMessageExtraction, ParameterValue: 'true' }
+            # 3. One JSON object per line (newline-delimited JSON), the format Athena expects.
+            - Type: AppendDelimiterToRecord
+              Parameters:
+                - { ParameterName: Delimiter, ParameterValue: '\n' }
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: !Ref FirehoseLogGroup
+          LogStreamName: !Ref FirehoseLogStream
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # CloudWatch Logs assumes this role to put records into the delivery stream.
+  SubscriptionFilterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-log-subscription'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+      Policies:
+        - PolicyName: put-to-firehose
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [firehose:PutRecord, firehose:PutRecordBatch]
+                Resource: !GetAtt LogDeliveryStream.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Empty filter pattern = every event. Narrow it (for example '{ $.level = "ERROR" }') if you only
+  # want a subset archived. A log group can have at most two subscription filters.
+  AppLogSubscription:
+    Type: AWS::Logs::SubscriptionFilter
+    Properties:
+      LogGroupName: !Ref AppLogGroup
+      FilterName: archive-to-s3
+      FilterPattern: ''
+      DestinationArn: !GetAtt LogDeliveryStream.Arn
+      RoleArn: !GetAtt SubscriptionFilterRole.Arn
+  ApiAccessLogSubscription:
+    Type: AWS::Logs::SubscriptionFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterName: archive-to-s3
+      FilterPattern: ''
+      DestinationArn: !GetAtt LogDeliveryStream.Arn
+      RoleArn: !GetAtt SubscriptionFilterRole.Arn
+
+  # ---------------------------------------------------------------------------
+  # Metric filters: logs become metrics without any code change and without PutMetricData calls.
+  # Each unique dimension value creates a separate metric (USD 0.30/month each), so dimensions use
+  # the route *family* (/checkout, /inventory), never ids or user names. That is the cardinality rule.
+  # ---------------------------------------------------------------------------
+  ErrorCountMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AppLogGroup
+      FilterName: error-count
+      FilterPattern: '{ $.level = "ERROR" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: LogErrorCount
+          MetricValue: '1'
+          DefaultValue: 0   # publish 0 when nothing matches so the alarm sees data instead of INSUFFICIENT_DATA
+          Unit: Count
+  # Value extraction: the metric value is read from the JSON field $.ms of every request event.
+  RequestLatencyMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AppLogGroup
+      FilterName: request-latency-by-route
+      FilterPattern: '{ $.event = "request" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: LogRequestLatency
+          MetricValue: '$.ms'
+          Unit: Milliseconds
+          Dimensions:
+            - { Key: Route, Value: '$.route' }
+  # From the API access log: server errors as seen by API Gateway (includes errors the function
+  # never saw, such as integration timeouts).
+  Api5xxMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterName: api-5xx
+      FilterPattern: '{ $.status >= 500 }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: AccessLog5xx
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------------------------------------------------------------------------
+  # Saved Logs Insights queries: the questions on-call asks at 3 a.m., pre-written and reviewed
+  # in daylight. They appear under "Saved queries" in the console (folder = ProjectName/Environment).
+  # ---------------------------------------------------------------------------
+  TopErrorsQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/top-errors'
+      LogGroupNames: [!Ref AppLogGroup]
+      QueryString: |
+        fields @timestamp, message, route, correlationId
+        | filter level = "ERROR"
+        | stats count() as errors, latest(correlationId) as example by message, route
+        | sort errors desc
+        | limit 25
+  LatencyByRouteQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/p99-latency-by-route'
+      LogGroupNames: [!Ref AppLogGroup]
+      QueryString: |
+        filter event = "request"
+        | stats count() as requests, avg(ms) as avg_ms, pct(ms, 50) as p50_ms, pct(ms, 99) as p99_ms,
+                sum(status >= 500) as errors by route
+        | sort p99_ms desc
+  RequestsByUserQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/requests-by-user'
+      LogGroupNames: [!Ref AppLogGroup]
+      QueryString: |
+        filter event = "request"
+        | stats count() as requests, sum(status >= 500) as errors, pct(ms, 95) as p95_ms by user
+        | sort requests desc
+        | limit 50
+  # The one query that ties everything together: paste a correlation id and see every log line the
+  # request produced, across log groups and services.
+  TraceRequestQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/trace-one-request'
+      LogGroupNames: [!Ref AppLogGroup, !Ref ApiAccessLogGroup]
+      QueryString: |
+        fields @timestamp, @logStream, level, message, status, ms, traceId
+        | filter correlationId = "REPLACE-WITH-CORRELATION-ID" or requestId = "REPLACE-WITH-REQUEST-ID"
+        | sort @timestamp asc
+  SlowRequestsFromAccessLogQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/api-slow-and-failed-requests'
+      LogGroupNames: [!Ref ApiAccessLogGroup]
+      QueryString: |
+        fields @timestamp, method, path, status, latency, integrationLatency, ip, requestId
+        | filter status >= 500 or latency > 1000
+        | sort @timestamp desc
+        | limit 100
+  IngestionByLogStreamQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/log-volume-by-stream'
+      LogGroupNames: [!Ref AppLogGroup]
+      QueryString: |
+        stats sum(strlen(@message)) / 1048576 as approx_mb, count() as events by bin(1h), @logStream
+        | sort approx_mb desc
+        | limit 50
+
+  # ---------------------------------------------------------------------------
+  # Log anomaly detection: CloudWatch learns the recurring patterns in the log group and flags
+  # events that do not fit (a new stack trace, a message that suddenly appears 100x more often).
+  # Anomalies show up in the console and can be surfaced as alarms via the Logs anomaly metric.
+  # ---------------------------------------------------------------------------
+  AppLogAnomalyDetector:
+    Type: AWS::Logs::LogAnomalyDetector
+    Condition: AnomalyDetection
+    Properties:
+      DetectorName: !Sub '${ProjectName}-${Environment}-app-log-anomalies'
+      # Plain log group ARN (without the ":*" suffix that Fn::GetAtt returns).
+      LogGroupArnList:
+        - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AppLogGroup}'
+      EvaluationFrequency: FIFTEEN_MIN
+      AnomalyVisibilityTime: 14   # days an anomaly stays listed before it is considered normal
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AppLogGroupName:
+    Description: Application log group (structured JSON, one object per line)
+    Value: !Ref AppLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppLogGroupName'
+  AppLogGroupArn:
+    Value: !GetAtt AppLogGroup.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppLogGroupArn'
+  ApiAccessLogGroupName:
+    Description: API Gateway access log group
+    Value: !Ref ApiAccessLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiAccessLogGroupName'
+  ApiAccessLogGroupArn:
+    Value: !GetAtt ApiAccessLogGroup.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiAccessLogGroupArn'
+  LogArchiveBucketName:
+    Description: S3 bucket holding the GZIP JSON log archive (cloudwatch-logs/yyyy/MM/dd/HH/)
+    Value: !Ref LogArchiveBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LogArchiveBucketName'
+  LogDeliveryStreamArn:
+    Description: Firehose delivery stream to subscribe additional log groups to
+    Value: !GetAtt LogDeliveryStream.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LogDeliveryStreamArn'
+  SubscriptionFilterRoleArn:
+    Description: Role CloudWatch Logs uses to write into the delivery stream (reuse for more log groups)
+    Value: !GetAtt SubscriptionFilterRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LogSubscriptionRoleArn'
+  MetricNamespace:
+    Description: Namespace of the custom metrics (metric filters here, EMF in layer 10)
+    Value: !Sub '${ProjectName}/${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MetricNamespace'

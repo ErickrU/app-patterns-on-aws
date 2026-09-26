@@ -1,0 +1,265 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 11 Saga orchestration and CQRS | Layer 20 - CQRS projection.
+  DynamoDB Streams on the Orders table feed a Python 3.12 / arm64 projector Lambda that maintains
+  the OrderSummary read model (denormalised row per order with a status timeline), with
+  version-based idempotency, bisect-on-error batching, partial batch responses and an encrypted
+  dead-letter queue for records that still fail after retries.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Projection }
+        Parameters: [BatchSize, MaximumBatchingWindowSeconds, ParallelizationFactor, PoisonCustomerId]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  BatchSize:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 10000
+    Description: Stream records per projector invocation. Bigger batches cost less per record; smaller ones reduce read-model lag.
+  MaximumBatchingWindowSeconds:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 300
+    Description: Wait up to this long to fill a batch. 0-2 s keeps the read model near real time.
+  ParallelizationFactor:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: Concurrent invocations per shard. 1 preserves per-order ordering; the projector's version check makes higher values safe.
+  PoisonCustomerId:
+    Type: String
+    Default: cust-poison
+    Description: Orders of this customer make the projector fail on purpose (failure injection for the DLQ path).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  ProjectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/order-projector'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # Records that still fail after the event source mapping's retries land here with shard and
+  # sequence metadata, so they can be replayed once the projector is fixed. Alarmed in layer 30.
+  ProjectorDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-order-projector-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+
+  ProjectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-order-projector'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: order-projector
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ProjectorLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: ReadOrdersStream
+                Effect: Allow
+                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator, dynamodb:ListStreams]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableStreamArn'
+              - Sid: WriteReadModel
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderSummaryTableArn'
+              - Sid: SendToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt ProjectorDeadLetterQueue.Arn
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The projector: turns every change of an order (write model) into an upsert of its summary
+  # (read model). Idempotent and order-safe through the version number the saga increments on each
+  # transition: a replayed or late record with an older version is skipped by the condition.
+  # ---------------------------------------------------------------------------
+  ProjectorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-order-projector'
+      Description: DynamoDB Streams consumer building the OrderSummary read model - app-patterns-on-aws 11
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt ProjectorRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ProjectorLogGroup
+      Environment:
+        Variables:
+          READ_MODEL_TABLE:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderSummaryTableName'
+          POISON_CUSTOMER: !Ref PoisonCustomerId
+      Code:
+        ZipFile: |
+          import logging, os
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ddb = boto3.client("dynamodb")
+          TABLE = os.environ["READ_MODEL_TABLE"]
+          POISON = os.environ.get("POISON_CUSTOMER", "cust-poison")
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def project(record):
+              new = record["dynamodb"].get("NewImage")
+              if not new:
+                  return   # REMOVE events are filtered out by the event source mapping anyway
+              order_id = new["orderId"]["S"]
+              customer = new.get("customerId", {"S": "unknown"})
+              if customer["S"] == POISON:
+                  raise RuntimeError(f"poison order {order_id} (failure injection)")
+              status = new["status"]["S"]
+              updated = new["updatedAt"]["S"]
+              version = new.get("version", {"N": "0"})["N"]
+              # Denormalise: everything the UI shows in one row, plus the timeline the write model never keeps.
+              expr = ("SET customerId = :c, #s = :s, total = :t, itemCount = :n, updatedAt = :u, version = :v, "
+                      "createdAt = if_not_exists(createdAt, :created), "
+                      "timeline = list_append(if_not_exists(timeline, :empty), :step)")
+              values = {":c": customer, ":s": {"S": status}, ":t": new.get("total", {"N": "0"}),
+                        ":n": new.get("itemCount", {"N": "0"}), ":u": {"S": updated}, ":v": {"N": version},
+                        ":created": new.get("createdAt", {"S": updated}), ":empty": {"L": []},
+                        ":step": {"L": [{"M": {"status": {"S": status}, "at": {"S": updated}}}]}}
+              for attr, placeholder in (("paymentId", ":p"), ("shipmentId", ":sh"), ("reason", ":r")):
+                  if attr in new:
+                      expr += f", {attr} = {placeholder}"
+                      values[placeholder] = new[attr]
+              try:
+                  ddb.update_item(TableName=TABLE, Key={"orderId": {"S": order_id}},
+                                  UpdateExpression=expr,
+                                  # Only apply strictly newer versions: replays and out-of-order reads become no-ops.
+                                  ConditionExpression="attribute_not_exists(version) OR version < :v",
+                                  ExpressionAttributeNames={"#s": "status"},
+                                  ExpressionAttributeValues=values)
+                  log.info({"event": "projected", "orderId": order_id, "status": status, "version": version})
+              except ClientError as e:
+                  if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                      raise
+                  log.info({"event": "stale-skipped", "orderId": order_id, "version": version})
+
+
+          def handler(event, context):
+              failures = []
+              for record in event.get("Records", []):
+                  try:
+                      project(record)
+                  except Exception as exc:   # report the record, keep the rest of the batch
+                      seq = record["dynamodb"]["SequenceNumber"]
+                      log.error({"event": "projection-failed", "sequence": seq, "error": str(exc)})
+                      failures.append({"itemIdentifier": seq})
+              # Partial batch response: only the failed records are retried (then bisected, then dead-lettered).
+              return {"batchItemFailures": failures}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  OrdersStreamMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableStreamArn'
+      FunctionName: !Ref ProjectorFunction
+      Enabled: true
+      StartingPosition: TRIM_HORIZON   # project everything already in the stream (24 h) on first deploy
+      BatchSize: !Ref BatchSize
+      MaximumBatchingWindowInSeconds: !Ref MaximumBatchingWindowSeconds
+      ParallelizationFactor: !Ref ParallelizationFactor
+      BisectBatchOnFunctionError: true       # split a failing batch to isolate the poison record
+      MaximumRetryAttempts: 3
+      MaximumRecordAgeInSeconds: 3600        # give up on records older than 1 h rather than block the shard
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt ProjectorDeadLetterQueue.Arn
+      # Only inserts and updates carry a NewImage worth projecting.
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName": ["INSERT", "MODIFY"]}'
+
+Outputs:
+  ProjectorFunctionName:
+    Value: !Ref ProjectorFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProjectorFunctionName'
+  ProjectorDeadLetterQueueName:
+    Value: !GetAtt ProjectorDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProjectorDlqName'
+  ProjectorDeadLetterQueueUrl:
+    Value: !Ref ProjectorDeadLetterQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProjectorDlqUrl'
+  ProjectorLogGroupName:
+    Value: !Ref ProjectorLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProjectorLogGroupName'
+  EventSourceMappingId:
+    Value: !Ref OrdersStreamMapping

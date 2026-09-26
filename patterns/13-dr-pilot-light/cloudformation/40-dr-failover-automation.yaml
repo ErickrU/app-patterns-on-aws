@@ -1,0 +1,758 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 13 DR pilot light | Layer 40 - DR Region failover automation.
+  Deployed in the DR REGION. Route 53 health check on the primary ALB and optional failover
+  records (PRIMARY -> primary ALB, SECONDARY -> DR ALB), an SSM Automation runbook that promotes
+  the Aurora secondary (planned switchover, managed failover or detach), switches the pilot light
+  compute on, flips DNS and notifies, plus a switchback mode for failback; replication lag alarm,
+  automation status notifications and a "DR readiness" dashboard.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Primary Region (outputs of layer 10) }
+        Parameters: [PrimaryRegion, GlobalClusterIdentifier, PrimaryClusterArn, PrimaryAlbDnsName, PrimaryAlbHostedZoneId, PrimaryAlbFullName]
+      - Label: { default: DNS (optional) }
+        Parameters: [HostedZoneId, DomainName, HealthCheckPath]
+      - Label: { default: Thresholds }
+        Parameters: [ReplicationLagThresholdMs]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+    Description: Region of the primary application; the planned switchover API is called there.
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    ConstraintDescription: an AWS Region code such as us-east-1
+  GlobalClusterIdentifier:
+    Type: String
+    Default: ''
+    Description: Aurora global database identifier (output GlobalClusterIdentifier of layer 10).
+  PrimaryClusterArn:
+    Type: String
+    Default: ''
+    Description: ARN of the primary Aurora cluster (output DbClusterArn of layer 10); switchback target.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:rds:[a-z0-9-]+:\d{12}:cluster:[A-Za-z0-9-]+$'
+    ConstraintDescription: empty or an Aurora DB cluster ARN
+  PrimaryAlbDnsName:
+    Type: String
+    Default: ''
+    Description: >-
+      DNS name of the primary ALB (output AlbDnsName of layer 10). Target of the Route 53 health
+      check and of the PRIMARY failover record. Leave empty to skip both.
+  PrimaryAlbHostedZoneId:
+    Type: String
+    Default: ''
+    Description: Canonical hosted zone id of the primary ALB (output AlbCanonicalHostedZoneId of layer 10).
+  PrimaryAlbFullName:
+    Type: String
+    Default: ''
+    Description: LoadBalancerFullName of the primary ALB (output AlbFullName of layer 10) for the dashboard.
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional Route 53 public hosted zone that owns DomainName. When set together with DomainName,
+      failover records are created. The health check is created regardless, so the pattern works
+      without a real domain.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional record name for the application, for example app.example.com.
+  HealthCheckPath:
+    Type: String
+    Default: /health
+    Description: >-
+      Path probed on the primary ALB by Route 53 (HTTP, port 80). Make it reflect the whole stack
+      (database reachable) if you want automatic DNS failover on partial outages.
+  ReplicationLagThresholdMs:
+    Type: Number
+    Default: 1000
+    Description: >-
+      AuroraGlobalDBReplicationLag (milliseconds) above which the DR readiness alarm fires. Normal
+      lag is well under one second; sustained seconds mean the RPO is slipping.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasPrimaryAlb: !Not [!Equals [!Ref PrimaryAlbDnsName, '']]
+  HasPrimaryClusterArn: !Not [!Equals [!Ref PrimaryClusterArn, '']]
+  HasDomain: !And
+    - !Condition HasPrimaryAlb
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref DomainName, '']]
+  # Route 53 health check metrics only exist in us-east-1, so the status alarm can only be created
+  # when the DR Region is us-east-1. Elsewhere the dashboard widget shows the metric cross-Region.
+  HealthCheckAlarmPossible: !And
+    - !Condition HasPrimaryAlb
+    - !Equals [!Ref AWS::Region, us-east-1]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Route 53 health check on the primary ALB. Checkers in several AWS Regions probe every 10 s;
+  # three consecutive failures (about 30 s) mark the endpoint unhealthy and the PRIMARY record
+  # stops being returned. The health check exists even without a hosted zone so the dashboard and
+  # the automation can use it.
+  # ---------------------------------------------------------------------------
+  PrimaryHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Condition: HasPrimaryAlb
+    Properties:
+      HealthCheckConfig:
+        Type: HTTP
+        FullyQualifiedDomainName: !Ref PrimaryAlbDnsName
+        Port: 80
+        ResourcePath: !Ref HealthCheckPath
+        RequestInterval: 10          # fast interval: ~30 s to detect, ~USD 1/month more than 30 s
+        FailureThreshold: 3
+        MeasureLatency: false
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-primary-alb' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 13-dr-pilot-light }
+
+  PrimaryHealthCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HealthCheckAlarmPossible
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-primary-health-check-failing'
+      AlarmDescription: Route 53 reports the primary ALB unhealthy - DNS is failing over (or would, if records exist)
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - Name: HealthCheckId
+          Value: !Ref PrimaryHealthCheck
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Failover routing: PRIMARY record returned while its health check passes, SECONDARY otherwise.
+  # The SECONDARY record has no health check on purpose: with the pilot light off, the DR ALB has
+  # no targets and would be "unhealthy" too, and Route 53 would then keep answering with the
+  # PRIMARY. Alias records inherit the ALB's 60 s TTL.
+  # ---------------------------------------------------------------------------
+  PrimaryRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      Failover: PRIMARY
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-primary'
+      HealthCheckId: !Ref PrimaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref PrimaryAlbDnsName
+        HostedZoneId: !Ref PrimaryAlbHostedZoneId
+        EvaluateTargetHealth: true
+  SecondaryRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      Failover: SECONDARY
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-secondary'
+      AliasTarget:
+        DNSName:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+        HostedZoneId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbHostedZoneId'
+        EvaluateTargetHealth: false
+
+  # ---------------------------------------------------------------------------
+  # IAM role assumed by Systems Manager Automation. Scoped to the two clusters, the global
+  # cluster, the DR Auto Scaling group, the health check and the DR topic. Describe calls have no
+  # resource-level permissions in these services.
+  # ---------------------------------------------------------------------------
+  AutomationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-dr-failover-automation'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ssm.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*' }
+      Policies:
+        - PolicyName: dr-failover
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PromoteAndSwitchBack
+                Effect: Allow
+                Action:
+                  - rds:SwitchoverGlobalCluster
+                  - rds:FailoverGlobalCluster
+                  - rds:RemoveFromGlobalCluster
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:rds::${AWS::AccountId}:global-cluster:${GlobalClusterIdentifier}'
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+                  - !If
+                    - HasPrimaryClusterArn
+                    - !Ref PrimaryClusterArn
+                    - !Sub 'arn:${AWS::Partition}:rds:${PrimaryRegion}:${AWS::AccountId}:cluster:${ProjectName}-${Environment}-aurora-primary'
+              - Sid: DescribeDatabases
+                Effect: Allow
+                Action:
+                  - rds:DescribeDBClusters
+                  - rds:DescribeGlobalClusters
+                Resource: '*'
+              - Sid: ScaleDrFleet
+                Effect: Allow
+                Action: autoscaling:UpdateAutoScalingGroup
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AsgName}'
+                  - AsgName:
+                      Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+              - Sid: DescribeFleetAndTargets
+                Effect: Allow
+                Action:
+                  - autoscaling:DescribeAutoScalingGroups
+                  - elasticloadbalancing:DescribeTargetHealth
+                Resource: '*'
+              - !If
+                - HasPrimaryAlb
+                - Sid: FlipDns
+                  Effect: Allow
+                  Action: route53:UpdateHealthCheck
+                  Resource: !Sub 'arn:${AWS::Partition}:route53:::healthcheck/${PrimaryHealthCheck}'
+                - !Ref AWS::NoValue
+              - Sid: Notify
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The failover runbook. Everything a human would do at 3 a.m., in order, with waits, and with
+  # nothing that depends on the primary Region being reachable (except Mode=planned, which by
+  # definition happens while it is healthy). Modes:
+  #   planned    - SwitchoverGlobalCluster: zero data loss, old primary becomes a secondary.
+  #   unplanned  - FailoverGlobalCluster --allow-data-loss: managed failover; Aurora re-adds the old
+  #                primary as a secondary when its Region recovers. Recommended for real disasters.
+  #   detach     - RemoveFromGlobalCluster: last resort when managed failover is not possible; the
+  #                DR cluster becomes standalone and the global database must be recreated later.
+  #   switchback - failback: SwitchoverGlobalCluster to the original primary, restore the health
+  #                check, scale the DR fleet back to zero.
+  # ---------------------------------------------------------------------------
+  FailoverDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-failover'
+      DocumentType: Automation
+      DocumentFormat: YAML
+      UpdateMethod: NewVersion
+      TargetType: /
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 13-dr-pilot-light }
+      Content:
+        schemaVersion: '0.3'
+        description: >-
+          app-patterns-on-aws 13 DR pilot light: promote the Aurora secondary cluster in this Region,
+          switch the pilot light compute on, flip DNS and notify. Mode=switchback reverses it.
+        assumeRole: '{{ AutomationAssumeRole }}'
+        parameters:
+          AutomationAssumeRole:
+            type: String
+            description: IAM role the automation assumes.
+            default: !GetAtt AutomationRole.Arn
+          Mode:
+            type: String
+            description: planned (switchover, no data loss) | unplanned (managed failover) | detach (remove from global cluster) | switchback (failback).
+            allowedValues: [planned, unplanned, detach, switchback]
+            default: unplanned
+          GlobalClusterIdentifier:
+            type: String
+            default: !Ref GlobalClusterIdentifier
+          PrimaryRegion:
+            type: String
+            default: !Ref PrimaryRegion
+          DrRegion:
+            type: String
+            default: !Ref AWS::Region
+          DrClusterIdentifier:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+          DrClusterArn:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+          PrimaryClusterArn:
+            type: String
+            description: Switchback target (ARN of the original primary cluster).
+            default: !Ref PrimaryClusterArn
+          AutoScalingGroupName:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          DesiredCapacity:
+            type: Integer
+            description: Instances to run in the DR Region after failover (matches the primary fleet's baseline).
+            default: !If [IsProd, 3, 2]
+          TargetGroupArn:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupArn'
+          PrimaryHealthCheckId:
+            type: String
+            description: Route 53 health check of the primary ALB; empty skips the DNS step.
+            default: !If [HasPrimaryAlb, !Ref PrimaryHealthCheck, '']
+          SnsTopicArn:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+        mainSteps:
+          - name: BranchOnMode
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: SwitchBackDatabase
+                  Variable: '{{ Mode }}'
+                  StringEquals: switchback
+              Default: PromoteDatabase
+
+          # ---- failover path --------------------------------------------------------
+          - name: PromoteDatabase
+            action: aws:executeScript
+            description: Promote the DR cluster with the API that matches the chosen mode.
+            timeoutSeconds: 300
+            onFailure: Abort
+            nextStep: WaitForDrClusterAvailable
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                Mode: '{{ Mode }}'
+                GlobalClusterIdentifier: '{{ GlobalClusterIdentifier }}'
+                DrClusterArn: '{{ DrClusterArn }}'
+                PrimaryRegion: '{{ PrimaryRegion }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    mode, gci, dr_arn = event['Mode'], event['GlobalClusterIdentifier'], event['DrClusterArn']
+                    if mode == 'planned':
+                        # Called in the Region of the CURRENT primary. Zero data loss; the old primary
+                        # becomes a secondary and replication reverses direction.
+                        rds = boto3.client('rds', region_name=event['PrimaryRegion'])
+                        rds.switchover_global_cluster(GlobalClusterIdentifier=gci, TargetDbClusterIdentifier=dr_arn)
+                        return {'message': 'switchover started (planned, no data loss)'}
+                    rds = boto3.client('rds', region_name=event['DrRegion'])
+                    if mode == 'unplanned':
+                        # Called in the DR Region; AllowDataLoss makes it a failover instead of a switchover.
+                        rds.failover_global_cluster(GlobalClusterIdentifier=gci, TargetDbClusterIdentifier=dr_arn, AllowDataLoss=True)
+                        return {'message': 'managed failover started (unplanned, possible data loss)'}
+                    if mode == 'detach':
+                        # Standalone cluster in about a minute; the global database is left behind.
+                        rds.remove_from_global_cluster(GlobalClusterIdentifier=gci, DbClusterIdentifier=dr_arn)
+                        return {'message': 'detached from the global cluster (manual failover)'}
+                    raise ValueError('unknown Mode ' + mode)
+            outputs:
+              - Name: Message
+                Selector: $.Payload.message
+                Type: String
+
+          - name: WaitForDrClusterAvailable
+            action: aws:waitForAwsResourceProperty
+            description: The cluster reboots into its new role; wait until it is available again.
+            timeoutSeconds: 1800
+            nextStep: VerifyDrClusterIsWriter
+            inputs:
+              Service: rds
+              Api: DescribeDBClusters
+              DBClusterIdentifier: '{{ DrClusterIdentifier }}'
+              PropertySelector: $.DBClusters[0].Status
+              DesiredValues: [available]
+
+          - name: VerifyDrClusterIsWriter
+            action: aws:executeScript
+            description: Confirm the DR cluster now has a writer instance (and is the global writer unless detached).
+            timeoutSeconds: 600
+            maxAttempts: 3
+            onFailure: Abort
+            nextStep: ScaleOutCompute
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                Mode: '{{ Mode }}'
+                GlobalClusterIdentifier: '{{ GlobalClusterIdentifier }}'
+                DrClusterIdentifier: '{{ DrClusterIdentifier }}'
+                DrClusterArn: '{{ DrClusterArn }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import time, boto3
+
+                def handler(event, context):
+                    rds = boto3.client('rds', region_name=event['DrRegion'])
+                    deadline = time.time() + 540   # executeScript steps are capped at 600 s; maxAttempts retries
+                    while time.time() < deadline:
+                        cluster = rds.describe_db_clusters(DBClusterIdentifier=event['DrClusterIdentifier'])['DBClusters'][0]
+                        writers = [m['DBInstanceIdentifier'] for m in cluster.get('DBClusterMembers', []) if m.get('IsClusterWriter')]
+                        global_writer = True
+                        if event['Mode'] != 'detach':
+                            g = rds.describe_global_clusters(GlobalClusterIdentifier=event['GlobalClusterIdentifier'])['GlobalClusters'][0]
+                            members = [m for m in g.get('GlobalClusterMembers', []) if m['DBClusterArn'] == event['DrClusterArn']]
+                            global_writer = bool(members) and members[0].get('IsWriter', False)
+                        if cluster['Status'] == 'available' and writers and global_writer:
+                            return {'endpoint': cluster['Endpoint'], 'writer': writers[0]}
+                        time.sleep(15)
+                    raise TimeoutError('DR cluster has no writer yet')
+            outputs:
+              - Name: WriterEndpoint
+                Selector: $.Payload.endpoint
+                Type: String
+
+          - name: ScaleOutCompute
+            action: aws:executeAwsApi
+            description: Switch the pilot light on - raise MinSize and DesiredCapacity of the DR fleet.
+            nextStep: WaitForHealthyTargets
+            inputs:
+              Service: autoscaling
+              Api: UpdateAutoScalingGroup
+              AutoScalingGroupName: '{{ AutoScalingGroupName }}'
+              MinSize: '{{ DesiredCapacity }}'
+              DesiredCapacity: '{{ DesiredCapacity }}'
+
+          - name: WaitForHealthyTargets
+            action: aws:executeScript
+            description: Wait until at least one instance passes the ALB health check (boot + user data takes 3-5 min).
+            timeoutSeconds: 600
+            maxAttempts: 2
+            onFailure: Continue
+            nextStep: CheckDnsStep
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                TargetGroupArn: '{{ TargetGroupArn }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import time, boto3
+
+                def handler(event, context):
+                    elb = boto3.client('elbv2', region_name=event['DrRegion'])
+                    deadline = time.time() + 540
+                    while time.time() < deadline:
+                        targets = elb.describe_target_health(TargetGroupArn=event['TargetGroupArn'])['TargetHealthDescriptions']
+                        healthy = [t for t in targets if t['TargetHealth']['State'] == 'healthy']
+                        if healthy:
+                            return {'healthy': len(healthy)}
+                        time.sleep(15)
+                    raise TimeoutError('no healthy targets yet')
+            outputs:
+              - Name: HealthyTargets
+                Selector: $.Payload.healthy
+                Type: Integer
+
+          # In an unplanned failover the primary health check is already failing and Route 53 has
+          # already switched to the SECONDARY record. In a planned failover the primary is healthy,
+          # so the health check is inverted to force the switch.
+          - name: CheckDnsStep
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: InvertPrimaryHealthCheck
+                  And:
+                    - Variable: '{{ Mode }}'
+                      StringEquals: planned
+                    - Not:
+                        Variable: '{{ PrimaryHealthCheckId }}'
+                        StringEquals: ''
+              Default: Notify
+
+          - name: InvertPrimaryHealthCheck
+            action: aws:executeAwsApi
+            description: Force the PRIMARY record out of DNS by inverting its (healthy) health check.
+            nextStep: Notify
+            inputs:
+              Service: route53
+              Api: UpdateHealthCheck
+              HealthCheckId: '{{ PrimaryHealthCheckId }}'
+              Inverted: true
+
+          # ---- failback path ---------------------------------------------------------
+          - name: SwitchBackDatabase
+            action: aws:executeScript
+            description: Switch the global database writer back to the original primary cluster (no data loss).
+            timeoutSeconds: 300
+            onFailure: Abort
+            nextStep: WaitForPrimaryClusterAvailable
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                GlobalClusterIdentifier: '{{ GlobalClusterIdentifier }}'
+                PrimaryClusterArn: '{{ PrimaryClusterArn }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    # The DR Region is the current primary, so the switchover is called here.
+                    rds = boto3.client('rds', region_name=event['DrRegion'])
+                    g = rds.describe_global_clusters(GlobalClusterIdentifier=event['GlobalClusterIdentifier'])['GlobalClusters'][0]
+                    target = [m for m in g['GlobalClusterMembers'] if m['DBClusterArn'] == event['PrimaryClusterArn']]
+                    if not target:
+                        raise RuntimeError('original primary is not a member of the global cluster; re-add it first (see README failback)')
+                    rds.switchover_global_cluster(GlobalClusterIdentifier=event['GlobalClusterIdentifier'],
+                                                  TargetDbClusterIdentifier=event['PrimaryClusterArn'])
+                    return {'message': 'switchback started'}
+            outputs:
+              - Name: Message
+                Selector: $.Payload.message
+                Type: String
+
+          - name: WaitForPrimaryClusterAvailable
+            action: aws:waitForAwsResourceProperty
+            timeoutSeconds: 1800
+            nextStep: CheckRestoreDnsStep
+            inputs:
+              Service: rds
+              Api: DescribeDBClusters
+              DBClusterIdentifier: '{{ DrClusterIdentifier }}'
+              PropertySelector: $.DBClusters[0].Status
+              DesiredValues: [available]
+
+          - name: CheckRestoreDnsStep
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: RestorePrimaryHealthCheck
+                  Not:
+                    Variable: '{{ PrimaryHealthCheckId }}'
+                    StringEquals: ''
+              Default: ScaleInCompute
+
+          - name: RestorePrimaryHealthCheck
+            action: aws:executeAwsApi
+            description: Health check back to normal; Route 53 returns the PRIMARY record again once it passes.
+            nextStep: ScaleInCompute
+            inputs:
+              Service: route53
+              Api: UpdateHealthCheck
+              HealthCheckId: '{{ PrimaryHealthCheckId }}'
+              Inverted: false
+
+          - name: ScaleInCompute
+            action: aws:executeAwsApi
+            description: Back to pilot light - zero instances in the DR Region.
+            nextStep: Notify
+            inputs:
+              Service: autoscaling
+              Api: UpdateAutoScalingGroup
+              AutoScalingGroupName: '{{ AutoScalingGroupName }}'
+              MinSize: 0
+              DesiredCapacity: 0
+
+          # ---- common end ------------------------------------------------------------
+          - name: Notify
+            action: aws:executeAwsApi
+            isEnd: true
+            inputs:
+              Service: sns
+              Api: Publish
+              TopicArn: '{{ SnsTopicArn }}'
+              Subject: 'DR automation finished: {{ Mode }}'
+              Message: >-
+                app-patterns-on-aws pilot light automation ({{ Mode }}) finished for global cluster
+                {{ GlobalClusterIdentifier }} in {{ DrRegion }}. Execution {{ automation:EXECUTION_ID }}.
+                Verify the application, then update stakeholders.
+
+  # Automation executions publish their final status; this catches failures the Notify step
+  # never reaches (for example an aborted promotion).
+  AutomationStatusRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-automation-status'
+      Description: Final status of every DR failover automation execution
+      State: ENABLED
+      EventPattern:
+        source: [aws.ssm]
+        detail-type: [EC2 Automation Execution Status-change Notification]
+        detail:
+          Definition: [!Ref FailoverDocument]
+          Status: [Success, Failed, TimedOut, Cancelled]
+      Targets:
+        - Id: sns
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              status: $.detail.Status
+              id: $.detail.ExecutionId
+              doc: $.detail.Definition
+            InputTemplate: |
+              "DR automation <doc> execution <id> ended with status <status>"
+
+  # ---------------------------------------------------------------------------
+  # DR readiness alarms
+  # ---------------------------------------------------------------------------
+  ReplicationLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-aurora-global-replication-lag'
+      AlarmDescription: Aurora Global Database replication lag above threshold for 5 minutes - the RPO is slipping (heavy writes, network, or the secondary is undersized)
+      Namespace: AWS/RDS
+      MetricName: AuroraGlobalDBReplicationLag
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !Ref ReplicationLagThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      # No lag metric means no replication: either the secondary is gone or it has been promoted.
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DrReaderCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-aurora-dr-cpu-high'
+      AlarmDescription: DR reader CPU above 80% - it is applying replicated writes and serving reads; it may be too small to become the writer
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DrNotReadyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-DR-NOT-READY'
+      AlarmDescription: The pilot light cannot be relied on right now - replication is behind or missing
+      AlarmRule: !If
+        - HealthCheckAlarmPossible
+        - !Sub 'ALARM("${ReplicationLagAlarm}") OR ALARM("${PrimaryHealthCheckAlarm}")'
+        - !Sub 'ALARM("${ReplicationLagAlarm}")'
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # DR readiness dashboard (lives in the DR Region so it is available during a primary outage).
+  # Widgets pull cross-Region metrics: Route 53 health checks from us-east-1, the primary ALB from
+  # the primary Region.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-dr-readiness'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - DR readiness (pilot light in ${AWS::Region}, primary in ${PrimaryRegion}). Runbook: SSM document ${FailoverDocument}." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Aurora global replication lag (ms) = live RPO", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "AuroraGlobalDBReplicationLag", "DBClusterIdentifier", "${DrClusterId}" ] ],
+                  "annotations": { "horizontal": [ { "label": "threshold", "value": ${ReplicationLagThresholdMs} } ] } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Primary ALB health check (1 = healthy, us-east-1 metric)", "region": "us-east-1", "view": "timeSeries", "stat": "Minimum", "period": 60,
+                  "metrics": [ [ "AWS/Route53", "HealthCheckStatus", "HealthCheckId", "${HealthCheckId}" ] ], "yAxis": { "left": { "min": 0, "max": 1 } } } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Replicated write I/O to the DR cluster", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "AuroraGlobalDBReplicatedWriteIO", "DBClusterIdentifier", "${DrClusterId}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Primary ALB requests and 5xx (${PrimaryRegion})", "region": "${PrimaryRegion}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${PrimaryAlbFullName}" ],
+                               [ ".", "HTTPCode_ELB_5XX_Count", ".", "." ],
+                               [ ".", "HTTPCode_Target_5XX_Count", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "DR fleet: desired vs in service (0 while idle)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/AutoScaling", "GroupDesiredCapacity", "AutoScalingGroupName", "${AsgName}" ],
+                               [ ".", "GroupInServiceInstances", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "DR ALB healthy / unhealthy targets", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${DrAlbFullName}", "TargetGroup", "${DrTgFullName}" ],
+                               [ ".", "UnHealthyHostCount", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "DR cluster CPU % and connections", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "CPUUtilization", "DBClusterIdentifier", "${DrClusterId}", { "stat": "Average" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+              { "type": "alarm", "x": 12, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "DR readiness alarms", "alarms": [ "${ReplicationLagAlarm.Arn}", "${DrReaderCpuAlarm.Arn}", "${DrNotReadyAlarm.Arn}" ] } }
+            ]
+          }
+        - DrClusterId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+          AsgName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          DrAlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          DrTgFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+          HealthCheckId: !If [HasPrimaryAlb, !Ref PrimaryHealthCheck, none]
+
+Outputs:
+  FailoverDocumentName:
+    Description: Start with aws ssm start-automation-execution --document-name ... --parameters Mode=...
+    Value: !Ref FailoverDocument
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DrFailoverDocumentName'
+  AutomationRoleArn:
+    Value: !GetAtt AutomationRole.Arn
+  PrimaryHealthCheckId:
+    Value: !If [HasPrimaryAlb, !Ref PrimaryHealthCheck, none]
+  ApplicationDnsName:
+    Description: The failover record (or none when no hosted zone was configured)
+    Value: !If [HasDomain, !Ref DomainName, none]
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Value: !Ref DrNotReadyAlarm

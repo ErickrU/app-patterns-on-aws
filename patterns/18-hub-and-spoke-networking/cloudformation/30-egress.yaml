@@ -1,0 +1,512 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 18 Hub-and-spoke networking | Layer 30 - centralised egress.
+  Internet gateway and one NAT gateway per AZ in the inspection VPC (egress is combined with
+  inspection), default routes from the firewall subnets to the NAT gateways, public route tables
+  that send return traffic back through the firewall endpoint of the same AZ, and centralised
+  interface endpoints (SSM, SSM Messages, EC2 Messages, CloudWatch Logs) shared with every spoke
+  through Route 53 private hosted zones.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Centralised endpoints }
+        Parameters: [CreateCentralEndpoints]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  CreateCentralEndpoints:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create the SSM / SSM Messages / EC2 Messages / CloudWatch Logs interface endpoints in the
+      inspection VPC and the private hosted zones that point every spoke at them. Roughly
+      USD 0.01 per endpoint per AZ per hour plus USD 0.01/GB. Set to false to let spokes reach
+      these APIs through the firewall and NAT instead.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  CentralEndpoints: !Equals [!Ref CreateCentralEndpoints, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Internet gateway for the inspection VPC. It is the ONLY internet gateway in the whole
+  # hub-and-spoke network; spokes have none.
+  # ---------------------------------------------------------------------------
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-igw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------------------------------------------------------------------------
+  # NAT gateways: one per AZ in EVERY environment (not only prod, unlike pattern 01).
+  # Reason: the firewall endpoint of AZ x hands inspected packets to "its" NAT gateway; the
+  # return packets from the internet enter through that same NAT and must reach the SAME
+  # firewall endpoint (the stateful engine that saw the request). A single shared NAT would
+  # send half of the return traffic to the wrong AZ's engine, which drops it as an unknown
+  # flow. Symmetry is not optional here.
+  # ---------------------------------------------------------------------------
+  NatEipA:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-egress-nat-a' }
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipA.AllocationId
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdA'
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-egress-nat-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatEipB:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-egress-nat-b' }
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipB.AllocationId
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdB'
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-egress-nat-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatEipC:
+    Type: AWS::EC2::EIP
+    Condition: IsProd
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-egress-nat-c' }
+  NatGatewayC:
+    Type: AWS::EC2::NatGateway
+    Condition: IsProd
+    Properties:
+      AllocationId: !GetAtt NatEipC.AllocationId
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdC'
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-egress-nat-c' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Public route tables, one per AZ: internet via IGW, private ranges back through the
+  # firewall endpoint of the same AZ (so responses are inspected by the engine holding the
+  # flow state) and then to the transit gateway.
+  # ---------------------------------------------------------------------------
+  PublicRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-public-rt-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicInternetRouteA:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicReturnToFirewallA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTableA
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      VpcEndpointId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallEndpointIdA'
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdA'
+      RouteTableId: !Ref PublicRouteTableA
+
+  PublicRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-public-rt-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicInternetRouteB:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicReturnToFirewallB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTableB
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      VpcEndpointId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallEndpointIdB'
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdB'
+      RouteTableId: !Ref PublicRouteTableB
+
+  PublicRouteTableC:
+    Type: AWS::EC2::RouteTable
+    Condition: IsProd
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-public-rt-c' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicInternetRouteC:
+    Type: AWS::EC2::Route
+    Condition: IsProd
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTableC
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicReturnToFirewallC:
+    Type: AWS::EC2::Route
+    Condition: IsProd
+    Properties:
+      RouteTableId: !Ref PublicRouteTableC
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      VpcEndpointId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallEndpointIdC'
+  PublicSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdC'
+      RouteTableId: !Ref PublicRouteTableC
+
+  # ---------------------------------------------------------------------------
+  # Firewall subnet default routes: inspected, internet-bound packets go to the NAT gateway
+  # of the same AZ. These routes are added to the route tables created in layer 20.
+  # ---------------------------------------------------------------------------
+  FirewallDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallRouteTableIdA'
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+  FirewallDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallRouteTableIdB'
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayB
+  FirewallDefaultRouteC:
+    Type: AWS::EC2::Route
+    Condition: IsProd
+    Properties:
+      RouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirewallRouteTableIdC'
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayC
+
+  # ---------------------------------------------------------------------------
+  # Centralised interface endpoints. One set of endpoints in the hub instead of one set per
+  # spoke: with N spokes the hourly endpoint cost is divided by N (break-even math in the
+  # README). The trick is DNS: PrivateDnsEnabled is OFF (that would create a hidden hosted
+  # zone visible to the hub only) and we create our own private hosted zone per service,
+  # named exactly like the public service name, associated with the hub AND every spoke.
+  # Spoke traffic to the endpoints crosses the TGW and the firewall like any other flow.
+  # ---------------------------------------------------------------------------
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CentralEndpoints
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-central-endpoints-sg'
+      GroupDescription: HTTPS to the centralised interface endpoints from every private range
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+          Description: HTTPS from spokes, hub and on-premises
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: Endpoints never initiate connections
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-central-endpoints-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CentralEndpoints
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssm'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIds'
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CentralEndpoints
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssmmessages'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIds'
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CentralEndpoints
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ec2messages'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIds'
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CentralEndpoints
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIds'
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  # Private hosted zones named after the service endpoints. DnsEntries[0] of an interface
+  # endpoint is "<hosted-zone-id>:<regional-dns-name>", which is exactly what an alias record
+  # needs. Add more spoke VPC ids to the VPCs list as the network grows (cross-account VPCs
+  # need create-vpc-association-authorization first, see the README).
+  SsmHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: CentralEndpoints
+    Properties:
+      Name: !Sub 'ssm.${AWS::Region}.${AWS::URLSuffix}'
+      HostedZoneConfig:
+        Comment: Centralised SSM endpoint shared with all spokes
+      VPCs:
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+          VPCRegion: !Ref AWS::Region
+      HostedZoneTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  SsmAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: CentralEndpoints
+    Properties:
+      HostedZoneId: !Ref SsmHostedZone
+      Name: !Sub 'ssm.${AWS::Region}.${AWS::URLSuffix}'
+      Type: A
+      AliasTarget:
+        HostedZoneId: !Select [0, !Split [':', !Select [0, !GetAtt SsmEndpoint.DnsEntries]]]
+        DNSName: !Select [1, !Split [':', !Select [0, !GetAtt SsmEndpoint.DnsEntries]]]
+        EvaluateTargetHealth: true
+
+  SsmMessagesHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: CentralEndpoints
+    Properties:
+      Name: !Sub 'ssmmessages.${AWS::Region}.${AWS::URLSuffix}'
+      HostedZoneConfig:
+        Comment: Centralised SSM Messages endpoint (Session Manager data channel)
+      VPCs:
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+          VPCRegion: !Ref AWS::Region
+      HostedZoneTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  SsmMessagesAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: CentralEndpoints
+    Properties:
+      HostedZoneId: !Ref SsmMessagesHostedZone
+      Name: !Sub 'ssmmessages.${AWS::Region}.${AWS::URLSuffix}'
+      Type: A
+      AliasTarget:
+        HostedZoneId: !Select [0, !Split [':', !Select [0, !GetAtt SsmMessagesEndpoint.DnsEntries]]]
+        DNSName: !Select [1, !Split [':', !Select [0, !GetAtt SsmMessagesEndpoint.DnsEntries]]]
+        EvaluateTargetHealth: true
+
+  Ec2MessagesHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: CentralEndpoints
+    Properties:
+      Name: !Sub 'ec2messages.${AWS::Region}.${AWS::URLSuffix}'
+      HostedZoneConfig:
+        Comment: Centralised EC2 Messages endpoint (SSM agent control channel)
+      VPCs:
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+          VPCRegion: !Ref AWS::Region
+      HostedZoneTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  Ec2MessagesAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: CentralEndpoints
+    Properties:
+      HostedZoneId: !Ref Ec2MessagesHostedZone
+      Name: !Sub 'ec2messages.${AWS::Region}.${AWS::URLSuffix}'
+      Type: A
+      AliasTarget:
+        HostedZoneId: !Select [0, !Split [':', !Select [0, !GetAtt Ec2MessagesEndpoint.DnsEntries]]]
+        DNSName: !Select [1, !Split [':', !Select [0, !GetAtt Ec2MessagesEndpoint.DnsEntries]]]
+        EvaluateTargetHealth: true
+
+  LogsHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: CentralEndpoints
+    Properties:
+      Name: !Sub 'logs.${AWS::Region}.${AWS::URLSuffix}'
+      HostedZoneConfig:
+        Comment: Centralised CloudWatch Logs endpoint
+      VPCs:
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+          VPCRegion: !Ref AWS::Region
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+          VPCRegion: !Ref AWS::Region
+      HostedZoneTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  LogsAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: CentralEndpoints
+    Properties:
+      HostedZoneId: !Ref LogsHostedZone
+      Name: !Sub 'logs.${AWS::Region}.${AWS::URLSuffix}'
+      Type: A
+      AliasTarget:
+        HostedZoneId: !Select [0, !Split [':', !Select [0, !GetAtt LogsEndpoint.DnsEntries]]]
+        DNSName: !Select [1, !Split [':', !Select [0, !GetAtt LogsEndpoint.DnsEntries]]]
+        EvaluateTargetHealth: true
+
+Outputs:
+  InternetGatewayId:
+    Value: !Ref InternetGateway
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionInternetGatewayId'
+  NatGatewayIdA:
+    Description: NAT gateway in AZ a (dimension for AWS/NATGateway metrics)
+    Value: !Ref NatGatewayA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NatGatewayIdA'
+  NatGatewayIdB:
+    Value: !Ref NatGatewayB
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NatGatewayIdB'
+  NatGatewayIdC:
+    Value: !If [IsProd, !Ref NatGatewayC, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NatGatewayIdC'
+  EgressPublicIps:
+    Description: Public IPs the internet sees for every spoke (allowlist these at partners)
+    Value: !If
+      - IsProd
+      - !Join [',', [!Ref NatEipA, !Ref NatEipB, !Ref NatEipC]]
+      - !Join [',', [!Ref NatEipA, !Ref NatEipB]]
+  CentralEndpointSecurityGroupId:
+    Description: Security group of the centralised interface endpoints ("none" when disabled)
+    Value: !If [CentralEndpoints, !Ref EndpointSecurityGroup, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CentralEndpointSecurityGroupId'
+  SsmEndpointId:
+    Value: !If [CentralEndpoints, !Ref SsmEndpoint, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CentralSsmEndpointId'

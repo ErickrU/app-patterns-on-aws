@@ -1,0 +1,862 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 18 Hub-and-spoke networking | Layer 20 - inspection VPC.
+  Central inspection VPC with AWS Network Firewall: firewall policy (strict order, default drop
+  with alerts), a domain allowlist for HTTPS/HTTP egress, Suricata rules for east-west traffic
+  and signature blocking, one firewall endpoint per AZ, alert and flow logs to CloudWatch Logs,
+  a transit gateway attachment in appliance mode, and the per-AZ route tables that keep every
+  flow symmetric. Public (NAT) and endpoint subnets are created here and used by layers 30/40.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Inspection VPC }
+        Parameters: [InspectionVpcCidr]
+      - Label: { default: Firewall policy }
+        Parameters: [AllowedEgressDomains]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  InspectionVpcCidr:
+    Type: String
+    Default: 10.100.0.0/16
+    Description: >-
+      /16 for the inspection (hub) VPC. Public/NAT subnets are 10.100.0-2.0/24, endpoint subnets
+      10.100.3-5.0/24, transit gateway subnets 10.100.255.0/28 .16 .32 and firewall subnets
+      10.100.255.64/28 .80 .96. Nothing else lives in this VPC.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/16$'
+    ConstraintDescription: must be a /16 (the subnet layout assumes it)
+  AllowedEgressDomains:
+    Type: CommaDelimitedList
+    Default: '.amazonaws.com,.amazon.com,.github.com,.githubusercontent.com,.amazonlinux.com'
+    Description: >-
+      Domains spokes may reach over HTTPS (TLS SNI) and HTTP (Host header). A leading dot
+      matches the domain and all sub-domains. Everything not listed is dropped and logged.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Inspection VPC. It hosts only infrastructure: firewall endpoints, the TGW attachment,
+  # NAT gateways (layer 30), centralised interface endpoints (layer 30) and Route 53 Resolver
+  # endpoints (layer 40). No application ever runs here.
+  # ---------------------------------------------------------------------------
+  InspectionVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref InspectionVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # --- Transit gateway subnets (/28): only the TGW attachment ENIs ---------------------------
+  TgwSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Select [255, !Cidr [!Ref InspectionVpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-tgw-a' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Select [255, !Cidr [!Ref InspectionVpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-tgw-b' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Select [255, !Cidr [!Ref InspectionVpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-tgw-c' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # --- Firewall subnets (/28): only the Network Firewall endpoints -----------------------------
+  FirewallSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [4, !Cidr [!Select [255, !Cidr [!Ref InspectionVpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-firewall-a' }
+        - { Key: Tier, Value: firewall }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FirewallSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [5, !Cidr [!Select [255, !Cidr [!Ref InspectionVpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-firewall-b' }
+        - { Key: Tier, Value: firewall }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FirewallSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [6, !Cidr [!Select [255, !Cidr [!Ref InspectionVpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-firewall-c' }
+        - { Key: Tier, Value: firewall }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # --- Public subnets (/24): NAT gateways and the internet gateway route (layer 30) ------------
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref InspectionVpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-public-a' }
+        - { Key: Tier, Value: public }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref InspectionVpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-public-b' }
+        - { Key: Tier, Value: public }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref InspectionVpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-public-c' }
+        - { Key: Tier, Value: public }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # --- Endpoint subnets (/24): centralised interface endpoints and Resolver endpoints ----------
+  EndpointSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [3, !Cidr [!Ref InspectionVpcCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-endpoints-a' }
+        - { Key: Tier, Value: endpoints }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EndpointSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [4, !Cidr [!Ref InspectionVpcCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-endpoints-b' }
+        - { Key: Tier, Value: endpoints }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EndpointSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [5, !Cidr [!Ref InspectionVpcCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-endpoints-c' }
+        - { Key: Tier, Value: endpoints }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Firewall logging: ALERT (rule matches, drops) and FLOW (every flow, netflow-style).
+  # Both are "vended logs" delivered by CloudWatch Logs, billed per GB ingested.
+  # ---------------------------------------------------------------------------
+  FirewallAlertLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/network-firewall/alert'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  FirewallFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/network-firewall/flow'
+      RetentionInDays: !If [IsProd, 90, 14]   # flow logs are voluminous; alerts are what you keep
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # Rule group 1 (priority 10): Suricata rules. Evaluated first in strict order.
+  #   - pass rules for approved east-west traffic between spokes (HTTPS, DNS, ICMP);
+  #   - drop + alert for a known-bad destination (signature example);
+  #   - drop + alert for clear-text/management protocols leaving the network.
+  # Anything that matches no rule here falls through to rule group 2 and then to the policy
+  # default action (drop established + alert).
+  # ---------------------------------------------------------------------------
+  SuricataRuleGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: !Sub '${ProjectName}-${Environment}-suricata'
+      Type: STATEFUL
+      Capacity: 100   # create-only; one unit per rule, leave headroom
+      Description: East-west allow rules and signature-based blocks
+      RuleGroup:
+        StatefulRuleOptions:
+          RuleOrder: STRICT_ORDER
+        RulesSource:
+          RulesString: !Sub
+            - |
+              # --- East-west: spokes may talk to each other only on these ports (SG rules still apply) ---
+              pass tcp ${Supernet} any -> ${Supernet} [443,8443] (msg:"East-west HTTPS between spokes"; flow:to_server; sid:1000001; rev:1;)
+              pass udp ${Supernet} any -> ${Supernet} 53 (msg:"East-west DNS (Resolver endpoints)"; sid:1000002; rev:1;)
+              pass tcp ${Supernet} any -> ${Supernet} 53 (msg:"East-west DNS over TCP"; flow:to_server; sid:1000003; rev:1;)
+              pass icmp ${Supernet} any -> ${Supernet} any (msg:"East-west ICMP for troubleshooting"; sid:1000004; rev:1;)
+              # --- Signature example: block requests to a harmless IDS test host, with an alert ---
+              drop http any any -> any any (msg:"Blocked HTTP request to IDS test domain testmyids.com"; http.host; content:"testmyids.com"; nocase; sid:1000010; rev:1;)
+              # --- Management and clear-text protocols never leave the private network ---
+              drop tcp ${Supernet} any -> !${Supernet} [21,22,23,3389] (msg:"Blocked outbound FTP/SSH/Telnet/RDP to the internet"; flow:to_server; sid:1000011; rev:1;)
+              # --- Alert (do not block) on DNS to anything except the VPC resolver / Resolver endpoints ---
+              alert udp ${Supernet} any -> !${Supernet} 53 (msg:"External DNS server used instead of Route 53 Resolver"; sid:1000012; rev:1;)
+            - Supernet:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  # ---------------------------------------------------------------------------
+  # Rule group 2 (priority 20): domain allowlist. Network Firewall generates pass rules for
+  # the listed domains (TLS SNI for HTTPS, Host header for HTTP) and a drop for every other
+  # HTTP/TLS flow. HOME_NET MUST be overridden: by default it is the inspection VPC CIDR, and
+  # the traffic we inspect comes from the spokes.
+  # ---------------------------------------------------------------------------
+  DomainAllowlistRuleGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: !Sub '${ProjectName}-${Environment}-egress-allowlist'
+      Type: STATEFUL
+      Capacity: 200   # roughly domains x target types; create-only
+      Description: Domains spokes may reach over HTTPS (SNI) and HTTP (Host)
+      RuleGroup:
+        StatefulRuleOptions:
+          RuleOrder: STRICT_ORDER
+        RuleVariables:
+          IPSets:
+            HOME_NET:
+              Definition:
+                - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+        RulesSource:
+          RulesSourceList:
+            GeneratedRulesType: ALLOWLIST
+            TargetTypes: [TLS_SNI, HTTP_HOST]
+            Targets: !Ref AllowedEgressDomains
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  # ---------------------------------------------------------------------------
+  # Firewall policy: stateless engine forwards everything to the stateful engine; stateful
+  # engine evaluates rule groups in strict priority order; unmatched established flows are
+  # dropped AND alerted ("default deny with evidence").
+  #
+  # Why drop_established and not drop_strict: the TCP handshake must complete before the
+  # firewall can see the TLS SNI / HTTP Host that the allowlist needs. drop_established lets
+  # the handshake through and drops the first data packet of an unapproved flow.
+  # ---------------------------------------------------------------------------
+  FirewallPolicy:
+    Type: AWS::NetworkFirewall::FirewallPolicy
+    Properties:
+      FirewallPolicyName: !Sub '${ProjectName}-${Environment}-inspection'
+      Description: Strict-order stateful inspection with default drop and alert
+      FirewallPolicy:
+        StatelessDefaultActions: ['aws:forward_to_sfe']
+        StatelessFragmentDefaultActions: ['aws:forward_to_sfe']
+        StatefulEngineOptions:
+          RuleOrder: STRICT_ORDER
+          # Flows the firewall did not see from the start (for example after a failover or an
+          # asymmetric route) are dropped. CONTINUE is more forgiving but lets unknown flows pass.
+          StreamExceptionPolicy: DROP
+        StatefulDefaultActions:
+          - 'aws:drop_established'
+          - 'aws:alert_established'
+        StatefulRuleGroupReferences:
+          - Priority: 10
+            ResourceArn: !Ref SuricataRuleGroup
+          - Priority: 20
+            ResourceArn: !Ref DomainAllowlistRuleGroup
+        PolicyVariables:
+          RuleVariables:
+            HOME_NET:
+              Definition:
+                - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  # ---------------------------------------------------------------------------
+  # The firewall: one endpoint (a Gateway Load Balancer-style VPC endpoint) per firewall
+  # subnet. Endpoints are the routing targets; the inspection engine behind them is managed.
+  # ---------------------------------------------------------------------------
+  Firewall:
+    Type: AWS::NetworkFirewall::Firewall
+    Properties:
+      FirewallName: !Sub '${ProjectName}-${Environment}-inspection'
+      Description: Central inspection firewall for every spoke
+      FirewallPolicyArn: !Ref FirewallPolicy
+      VpcId: !Ref InspectionVpc
+      SubnetMappings:
+        - SubnetId: !Ref FirewallSubnetA
+        - SubnetId: !Ref FirewallSubnetB
+        - !If [IsProd, { SubnetId: !Ref FirewallSubnetC }, !Ref AWS::NoValue]
+      # Protections stop console/API changes outside CloudFormation. Policy-change protection is
+      # left off so a stack update can swap the policy.
+      DeleteProtection: !If [IsProd, true, false]
+      SubnetChangeProtection: !If [IsProd, true, false]
+      FirewallPolicyChangeProtection: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  FirewallLogging:
+    Type: AWS::NetworkFirewall::LoggingConfiguration
+    Properties:
+      FirewallArn: !Ref Firewall
+      LoggingConfiguration:
+        LogDestinationConfigs:
+          - LogType: ALERT
+            LogDestinationType: CloudWatchLogs
+            LogDestination:
+              logGroup: !Ref FirewallAlertLogGroup
+          - LogType: FLOW
+            LogDestinationType: CloudWatchLogs
+            LogDestination:
+              logGroup: !Ref FirewallFlowLogGroup
+
+  # ---------------------------------------------------------------------------
+  # Endpoint lookup. AWS::NetworkFirewall::Firewall returns EndpointIds as an UNORDERED list
+  # of "<az>:<vpce-id>" strings, so a template cannot pick "the endpoint in AZ a" with
+  # Fn::Select. This small custom resource resolves the endpoint id per AZ so the route
+  # tables below can point at the endpoint of their own AZ (which is what keeps flows
+  # symmetric).
+  # ---------------------------------------------------------------------------
+  EndpointLookupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-${Environment}-nfw-endpoint-lookup'
+      RetentionInDays: 30
+  EndpointLookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: describe-firewall
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: network-firewall:DescribeFirewall
+                Resource: !Ref Firewall
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt EndpointLookupLogGroup.Arn
+  EndpointLookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-nfw-endpoint-lookup'
+      Description: Returns the Network Firewall endpoint id of each Availability Zone
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt EndpointLookupRole.Arn
+      Timeout: 600
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          import time
+          import boto3
+          import cfnresponse
+
+          nfw = boto3.client("network-firewall")
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              arn = props["FirewallArn"]
+              data = {}
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      azs = props["AvailabilityZones"]
+                      ids = {}
+                      # Endpoints appear shortly after the firewall reaches READY; poll up to ~8 min.
+                      for _ in range(48):
+                          states = nfw.describe_firewall(FirewallArn=arn)["FirewallStatus"]["SyncStates"]
+                          ids = {az: states.get(az, {}).get("Attachment", {}).get("EndpointId") for az in azs}
+                          if all(ids.values()):
+                              break
+                          time.sleep(10)
+                      missing = [az for az, i in ids.items() if not i]
+                      if missing:
+                          raise RuntimeError(f"no firewall endpoint yet in {missing}")
+                      for i, az in enumerate(azs):
+                          data["EndpointId" + "ABC"[i]] = ids[az]
+                      data["EndpointIds"] = ",".join(ids[az] for az in azs)
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, data, arn)
+              except Exception as exc:  # report the reason to CloudFormation instead of timing out
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(exc)}, arn)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FirewallEndpoints:
+    Type: Custom::FirewallEndpointLookup
+    DependsOn: EndpointLookupLogGroup
+    Properties:
+      ServiceToken: !GetAtt EndpointLookupFunction.Arn
+      FirewallArn: !Ref Firewall
+      AvailabilityZones: !If
+        - IsProd
+        - [!Select [0, !GetAZs ''], !Select [1, !GetAZs ''], !Select [2, !GetAZs '']]
+        - [!Select [0, !GetAZs ''], !Select [1, !GetAZs '']]
+
+  # ---------------------------------------------------------------------------
+  # Transit gateway attachment in APPLIANCE MODE. Without it the TGW picks the attachment ENI
+  # in the AZ of the *source* for each direction, so the forward and return packets of a
+  # spoke-A(az-a) -> spoke-B(az-b) flow would hit two different firewall endpoints, and the
+  # stateful engine in the second AZ would drop the "unknown" return packets. Appliance mode
+  # pins a flow to one AZ for its whole life (hashing on the 5-tuple).
+  # ---------------------------------------------------------------------------
+  InspectionAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      VpcId: !Ref InspectionVpc
+      SubnetIds:
+        - !Ref TgwSubnetA
+        - !Ref TgwSubnetB
+        - !If [IsProd, !Ref TgwSubnetC, !Ref AWS::NoValue]
+      Options:
+        ApplianceModeSupport: enable
+        DnsSupport: enable
+        SecurityGroupReferencingSupport: enable
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  InspectionAssociation:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref InspectionAttachment
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwInspectionRouteTableId'
+  # The one static route that makes the design: every spoke sends everything to inspection.
+  SpokeDefaultRouteToInspection:
+    Type: AWS::EC2::TransitGatewayRoute
+    Properties:
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwSpokeRouteTableId'
+      DestinationCidrBlock: 0.0.0.0/0
+      TransitGatewayAttachmentId: !Ref InspectionAttachment
+
+  # ---------------------------------------------------------------------------
+  # VPC routing, one route table per AZ per subnet role. The rule: a packet entering the
+  # inspection VPC in AZ x must reach the firewall endpoint of AZ x, and leave through the
+  # NAT gateway of AZ x. Layer 30 adds the NAT/IGW routes into the tables exported below.
+  #
+  #   TGW subnet RT (AZ x):       0.0.0.0/0        -> firewall endpoint x
+  #   Firewall subnet RT (AZ x):  <supernet>       -> transit gateway      (return to spokes)
+  #                               0.0.0.0/0        -> NAT gateway x        (layer 30)
+  #   Endpoint subnet RT (AZ x):  <supernet>       -> firewall endpoint x  (replies to spokes)
+  #   Public subnet RT (AZ x):    0.0.0.0/0        -> internet gateway     (layer 30)
+  #                               <supernet>       -> firewall endpoint x  (layer 30)
+  # ---------------------------------------------------------------------------
+  # --- AZ a ----------------------------------------------------------------------------------
+  TgwRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-tgw-rt-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref TgwRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !GetAtt FirewallEndpoints.EndpointIdA
+  TgwSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref TgwSubnetA
+      RouteTableId: !Ref TgwRouteTableA
+
+  FirewallRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-firewall-rt-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FirewallReturnRouteA:
+    Type: AWS::EC2::Route
+    DependsOn: InspectionAttachment
+    Properties:
+      RouteTableId: !Ref FirewallRouteTableA
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  FirewallSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref FirewallSubnetA
+      RouteTableId: !Ref FirewallRouteTableA
+
+  EndpointRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-endpoints-rt-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EndpointToSpokesRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref EndpointRouteTableA
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      VpcEndpointId: !GetAtt FirewallEndpoints.EndpointIdA
+  EndpointSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EndpointSubnetA
+      RouteTableId: !Ref EndpointRouteTableA
+
+  # --- AZ b ----------------------------------------------------------------------------------
+  TgwRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-tgw-rt-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref TgwRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !GetAtt FirewallEndpoints.EndpointIdB
+  TgwSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref TgwSubnetB
+      RouteTableId: !Ref TgwRouteTableB
+
+  FirewallRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-firewall-rt-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FirewallReturnRouteB:
+    Type: AWS::EC2::Route
+    DependsOn: InspectionAttachment
+    Properties:
+      RouteTableId: !Ref FirewallRouteTableB
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  FirewallSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref FirewallSubnetB
+      RouteTableId: !Ref FirewallRouteTableB
+
+  EndpointRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-endpoints-rt-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EndpointToSpokesRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref EndpointRouteTableB
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      VpcEndpointId: !GetAtt FirewallEndpoints.EndpointIdB
+  EndpointSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EndpointSubnetB
+      RouteTableId: !Ref EndpointRouteTableB
+
+  # --- AZ c (prod only) ----------------------------------------------------------------------
+  TgwRouteTableC:
+    Type: AWS::EC2::RouteTable
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-tgw-rt-c' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwDefaultRouteC:
+    Type: AWS::EC2::Route
+    Condition: IsProd
+    Properties:
+      RouteTableId: !Ref TgwRouteTableC
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !GetAtt FirewallEndpoints.EndpointIdC
+  TgwSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref TgwSubnetC
+      RouteTableId: !Ref TgwRouteTableC
+
+  FirewallRouteTableC:
+    Type: AWS::EC2::RouteTable
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-firewall-rt-c' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FirewallReturnRouteC:
+    Type: AWS::EC2::Route
+    Condition: IsProd
+    DependsOn: InspectionAttachment
+    Properties:
+      RouteTableId: !Ref FirewallRouteTableC
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  FirewallSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref FirewallSubnetC
+      RouteTableId: !Ref FirewallRouteTableC
+
+  EndpointRouteTableC:
+    Type: AWS::EC2::RouteTable
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref InspectionVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-endpoints-rt-c' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EndpointToSpokesRouteC:
+    Type: AWS::EC2::Route
+    Condition: IsProd
+    Properties:
+      RouteTableId: !Ref EndpointRouteTableC
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+      VpcEndpointId: !GetAtt FirewallEndpoints.EndpointIdC
+  EndpointSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref EndpointSubnetC
+      RouteTableId: !Ref EndpointRouteTableC
+
+  # ---------------------------------------------------------------------------
+  # Flow logs for the inspection VPC itself (SEC 4)
+  # ---------------------------------------------------------------------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/vpc/flow-logs/inspection'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt FlowLogGroup.Arn
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref InspectionVpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-inspection-flow-log' }
+
+Outputs:
+  InspectionVpcId:
+    Description: Inspection (hub) VPC id
+    Value: !Ref InspectionVpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionVpcId'
+  InspectionVpcCidr:
+    Value: !Ref InspectionVpcCidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionVpcCidr'
+  InspectionAttachmentId:
+    Description: Transit gateway attachment id of the inspection VPC
+    Value: !Ref InspectionAttachment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionAttachmentId'
+  FirewallArn:
+    Value: !Ref Firewall
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallArn'
+  FirewallName:
+    Description: Dimension value for AWS/NetworkFirewall metrics
+    Value: !Sub '${ProjectName}-${Environment}-inspection'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallName'
+  FirewallEndpointIdA:
+    Description: Firewall endpoint (VPC endpoint id) in AZ a
+    Value: !GetAtt FirewallEndpoints.EndpointIdA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallEndpointIdA'
+  FirewallEndpointIdB:
+    Value: !GetAtt FirewallEndpoints.EndpointIdB
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallEndpointIdB'
+  FirewallEndpointIdC:
+    Description: Firewall endpoint in AZ c (prod only, "none" otherwise)
+    Value: !If [IsProd, !GetAtt FirewallEndpoints.EndpointIdC, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallEndpointIdC'
+  FirewallRouteTableIdA:
+    Description: Route table of firewall subnet a (layer 30 adds the NAT default route)
+    Value: !Ref FirewallRouteTableA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallRouteTableIdA'
+  FirewallRouteTableIdB:
+    Value: !Ref FirewallRouteTableB
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallRouteTableIdB'
+  FirewallRouteTableIdC:
+    Value: !If [IsProd, !Ref FirewallRouteTableC, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallRouteTableIdC'
+  PublicSubnetIdA:
+    Description: Public subnet a (NAT gateway a in layer 30)
+    Value: !Ref PublicSubnetA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdA'
+  PublicSubnetIdB:
+    Value: !Ref PublicSubnetB
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdB'
+  PublicSubnetIdC:
+    Value: !If [IsProd, !Ref PublicSubnetC, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionPublicSubnetIdC'
+  EndpointSubnetIds:
+    Description: Comma-separated endpoint subnet ids (interface endpoints, Resolver endpoints)
+    Value: !If
+      - IsProd
+      - !Join [',', [!Ref EndpointSubnetA, !Ref EndpointSubnetB, !Ref EndpointSubnetC]]
+      - !Join [',', [!Ref EndpointSubnetA, !Ref EndpointSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIds'
+  EndpointSubnetIdA:
+    Value: !Ref EndpointSubnetA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdA'
+  EndpointSubnetIdB:
+    Value: !Ref EndpointSubnetB
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdB'
+  EndpointSubnetIdC:
+    Value: !If [IsProd, !Ref EndpointSubnetC, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InspectionEndpointSubnetIdC'
+  FirewallAlertLogGroupName:
+    Value: !Ref FirewallAlertLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirewallAlertLogGroupName'

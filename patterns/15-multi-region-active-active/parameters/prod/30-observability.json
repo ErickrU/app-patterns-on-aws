@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "Api5xxThreshold", "ParameterValue": "5" },
+  { "ParameterKey": "LatencyP99ThresholdMs", "ParameterValue": "1000" },
+  { "ParameterKey": "ReplicationLatencyThresholdMs", "ParameterValue": "3000" }
+]

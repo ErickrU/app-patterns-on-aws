@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "GlueDatabaseName", "ParameterValue": "app_patterns_lake" },
+  { "ParameterKey": "CrawlerSchedule", "ParameterValue": "" },
+  { "ParameterKey": "BackupSourceRecords", "ParameterValue": "false" }
+]

@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "NodeCpuThresholdPercent", "ParameterValue": "75" },
+  { "ParameterKey": "NodeMemoryThresholdPercent", "ParameterValue": "75" },
+  { "ParameterKey": "ApiLatencyThresholdSeconds", "ParameterValue": "0.5" }
+]

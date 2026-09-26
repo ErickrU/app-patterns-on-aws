@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "REPLACE-oncall@example.com" },
+  { "ParameterKey": "NotificationEmail", "ParameterValue": "REPLACE-reporting-team@example.com" },
+  { "ParameterKey": "MaxVcpusProd", "ParameterValue": "256" },
+  { "ParameterKey": "JobVcpu", "ParameterValue": "1" },
+  { "ParameterKey": "JobMemoryMb", "ParameterValue": "2048" },
+  { "ParameterKey": "JobTimeoutSeconds", "ParameterValue": "3600" },
+  { "ParameterKey": "JobAttempts", "ParameterValue": "3" }
+]

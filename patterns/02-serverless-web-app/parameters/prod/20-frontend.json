@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "DomainName", "ParameterValue": "app.example.com" },
+  { "ParameterKey": "HostedZoneId", "ParameterValue": "Z0123456789ABCDEFGHIJ" },
+  { "ParameterKey": "CloudFrontCertificateArn", "ParameterValue": "arn:aws:acm:us-east-1:123456789012:certificate/REPLACE-WITH-US-EAST-1-CERT" },
+  { "ParameterKey": "PriceClass", "ParameterValue": "PriceClass_All" }
+]

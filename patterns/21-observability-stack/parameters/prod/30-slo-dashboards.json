@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "AvailabilityGoalPercent", "ParameterValue": "99.9" },
+  { "ParameterKey": "LatencyGoalPercent", "ParameterValue": "99" },
+  { "ParameterKey": "LatencyThresholdMs", "ParameterValue": "800" },
+  { "ParameterKey": "EnableApplicationSignals", "ParameterValue": "true" },
+  { "ParameterKey": "FastBurnRateThreshold", "ParameterValue": "14.4" },
+  { "ParameterKey": "SlowBurnRateThreshold", "ParameterValue": "6" }
+]

@@ -1,0 +1,939 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 02 Serverless web app | Layer 10 - API.
+  Regional API Gateway REST API with a Cognito authorizer, request validation, throttling, a usage
+  plan, access logs, X-Ray tracing and an AWS WAF web ACL; Python 3.12 / arm64 Lambda functions
+  (synchronous API handler behind an alias with provisioned concurrency in prod, and an asynchronous
+  DynamoDB Streams processor with a dead-letter queue).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Lambda }
+        Parameters: [CodeRevision, MemorySizeMb, ProvisionedConcurrency, ReservedConcurrency, ItemTtlDays]
+      - Label: { default: API Gateway }
+        Parameters: [StageName, ThrottleRateLimit, ThrottleBurstLimit, RequireApiKey, AllowedOrigin, WafRateLimitPer5Minutes]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: >-
+      Bump this value every time you change the inline function code. It is written into the Lambda
+      version description, which forces CloudFormation to publish a new version and move the alias.
+  MemorySizeMb:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 10240
+    Description: Memory (and proportional CPU) for the API function. 512 MB on arm64 is the usual sweet spot for I/O bound handlers.
+  ProvisionedConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Pre-initialised execution environments kept warm on the alias in prod (removes cold starts for this many concurrent requests).
+  ReservedConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: >-
+      Optional cap on concurrent executions of the API function (0 = unreserved, shares the account
+      pool of 1,000). Reserve when a downstream dependency (database connections, third-party API)
+      cannot take unlimited concurrency. Must be greater than or equal to ProvisionedConcurrency.
+  ItemTtlDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Days after which items expire through DynamoDB TTL.
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: API stage name (becomes the first path segment of the invoke URL).
+  ThrottleRateLimit:
+    Type: Number
+    Default: 100
+    Description: Stage-level steady-state requests per second (account default is 10,000).
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 200
+    Description: Stage-level burst (token bucket size).
+  RequireApiKey:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Require an x-api-key header (usage plan) in addition to the Cognito token on /items routes.
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: >-
+      Value of Access-Control-Allow-Origin. Keep * for the lab (the SPA is served same-origin through
+      CloudFront in layer 20 anyway); set it to https://localhost:3000 or your domain otherwise.
+  WafRateLimitPer5Minutes:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+    Description: Requests per 5 minutes from a single IP before AWS WAF starts blocking it.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasReservedConcurrency: !Not [!Equals [!Ref ReservedConcurrency, 0]]
+  ApiKeyRequired: !Equals [!Ref RequireApiKey, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups are created explicitly so retention and encryption are under our control.
+  # Lambda writes to custom log group names via LoggingConfig (default would be /aws/lambda/<fn>,
+  # which the KMS key policy in layer 00 does not cover).
+  # ---------------------------------------------------------------------------
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/serverless/api-function'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ProcessorFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/serverless/stream-processor'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/serverless/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # Dead-letter queue for the asynchronous processor. Records that still fail after the retries
+  # configured on the event source mapping land here (with the shard/sequence metadata needed to
+  # replay them). Layer 30 alarms when the queue is not empty.
+  # ---------------------------------------------------------------------------
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-processor-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days (maximum): time to notice, fix and replay
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+
+  # ---------------------------------------------------------------------------
+  # IAM: one role per function, each scoped to exactly what that function touches.
+  # ---------------------------------------------------------------------------
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-api-function'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: api-function
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ApiFunctionLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: TableAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableArn'
+                  - !Sub
+                    - '${TableArn}/index/*'
+                    - TableArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableArn'
+              # DynamoDB encrypts with the pattern's CMK on behalf of the caller, so the caller needs
+              # to be allowed to use the key, but only through DynamoDB.
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  ProcessorFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-stream-processor'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: stream-processor
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ProcessorFunctionLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'
+              - Sid: ReadStream
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableStreamArn'
+              - Sid: SendToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DeadLetterQueue.Arn
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # API function: one handler for every route (a "Lambdalith" per bounded context keeps cold starts
+  # and deployment units manageable; split by route when teams or scaling profiles diverge).
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-api'
+      Description: REST API handler (items CRUD) - app-patterns-on-aws 02
+      Runtime: python3.12
+      Architectures: [arm64]           # Graviton: ~20% cheaper per GB-second, usually faster for Python
+      Handler: index.handler
+      MemorySize: !Ref MemorySizeMb
+      Timeout: 10                      # API Gateway caps integrations at 29s; fail fast well before that
+      Role: !GetAtt ApiFunctionRole.Arn
+      ReservedConcurrentExecutions: !If [HasReservedConcurrency, !Ref ReservedConcurrency, !Ref AWS::NoValue]
+      TracingConfig: { Mode: Active }  # X-Ray segments for API Gateway -> Lambda -> DynamoDB
+      # Structured JSON logs emitted by the runtime itself (timestamp, level, requestId, message).
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ApiFunctionLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+          ITEM_TTL_DAYS: !Ref ItemTtlDays
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+          POWERTOOLS_SERVICE_NAME: items-api   # picked up by Powertools if you add the layer later
+      Code:
+        # Inline for a self-contained pattern (4 KB limit). Real projects package code with SAM/CDK
+        # and add the AWS Lambda Powertools layer for Logger, Tracer, Metrics and Idempotency.
+        ZipFile: |
+          import json, logging, os, time, uuid
+          import boto3
+          from boto3.dynamodb.conditions import Key
+          from botocore.exceptions import ClientError
+
+          # Created once per execution environment and reused by every warm invocation.
+          TABLE = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          TTL_DAYS = int(os.environ.get("ITEM_TTL_DAYS", "30"))
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          CORS = {"Access-Control-Allow-Origin": os.environ.get("ALLOWED_ORIGIN", "*"),
+                  "Access-Control-Allow-Headers": "Content-Type,Authorization,Idempotency-Key,X-Api-Key",
+                  "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS"}
+
+
+          def reply(status, body=None):
+              return {"statusCode": status, "headers": {"Content-Type": "application/json", **CORS},
+                      "body": "" if body is None else json.dumps(body, default=str)}
+
+
+          def handler(event, context):
+              t0 = time.time()
+              rc = event.get("requestContext") or {}
+              user = ((rc.get("authorizer") or {}).get("claims") or {}).get("sub", "anonymous")
+              method, route = event.get("httpMethod"), event.get("resource")
+              item_id = (event.get("pathParameters") or {}).get("id")
+              pk = f"USER#{user}"
+              try:
+                  if route == "/health":
+                      out = reply(200, {"status": "ok", "version": os.environ.get("AWS_LAMBDA_FUNCTION_VERSION")})
+                  elif route == "/items" and method == "GET":
+                      r = TABLE.query(KeyConditionExpression=Key("pk").eq(pk) & Key("sk").begins_with("ITEM#"), Limit=50)
+                      out = reply(200, {"items": r["Items"], "count": r["Count"]})
+                  elif route == "/items" and method == "POST":
+                      body = json.loads(event.get("body") or "{}")
+                      # Idempotency: the client sends an Idempotency-Key and can retry safely. The
+                      # conditional write turns a retry into a no-op that returns the original item.
+                      key = (event.get("headers") or {}).get("Idempotency-Key") or str(uuid.uuid4())
+                      now = int(t0)
+                      item = {"pk": pk, "sk": f"ITEM#{key}", "id": key, "name": body["name"], "createdAt": now,
+                              "gsi1pk": "ITEM", "gsi1sk": f"{now:012d}#{key}", "expiresAt": now + TTL_DAYS * 86400}
+                      try:
+                          TABLE.put_item(Item=item, ConditionExpression="attribute_not_exists(pk)")
+                          out = reply(201, item)
+                      except ClientError as e:
+                          if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                              raise
+                          out = reply(200, TABLE.get_item(Key={"pk": pk, "sk": item["sk"]}).get("Item"))
+                  elif route == "/items/{id}" and method == "GET":
+                      r = TABLE.get_item(Key={"pk": pk, "sk": f"ITEM#{item_id}"})
+                      out = reply(200, r["Item"]) if "Item" in r else reply(404, {"message": "not found"})
+                  elif route == "/items/{id}" and method == "DELETE":
+                      TABLE.delete_item(Key={"pk": pk, "sk": f"ITEM#{item_id}"})
+                      out = reply(204)
+                  else:
+                      out = reply(404, {"message": "no route"})
+              except (KeyError, TypeError, ValueError) as e:
+                  out = reply(400, {"message": f"bad request: {e}"})
+              except Exception:
+                  log.exception("unhandled error")
+                  out = reply(500, {"message": "internal error"})
+              # One structured line per request; Logs Insights can filter and aggregate on any field.
+              log.info(json.dumps({"event": "request", "method": method, "route": route, "status": out["statusCode"],
+                                   "user": user, "ms": round((time.time() - t0) * 1000), "requestId": rc.get("requestId")}))
+              return out
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Versions are immutable snapshots of code + configuration. Every property of this resource
+  # requires replacement, so changing the description (via CodeRevision) publishes a new version.
+  ApiFunctionVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Description: !Sub 'revision ${CodeRevision}'
+
+  # The alias is the stable ARN API Gateway calls. Pointing it at a new version is the deployment;
+  # pointing it back is the rollback. Provisioned concurrency is attached here (prod only): those
+  # environments are initialised ahead of time, so requests served by them never see a cold start.
+  ApiFunctionAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref ApiFunction
+      FunctionVersion: !GetAtt ApiFunctionVersion.Version
+      Name: live
+      Description: Version API Gateway invokes
+      ProvisionedConcurrencyConfig: !If
+        - IsProd
+        - ProvisionedConcurrentExecutions: !Ref ProvisionedConcurrency
+        - !Ref AWS::NoValue
+
+  ApiFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunctionAlias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
+
+  # ---------------------------------------------------------------------------
+  # Asynchronous processor: reacts to table changes (change data capture) instead of being called
+  # by the API function. The API stays fast; side effects (metrics, notifications, projections)
+  # happen out of band and are retried independently.
+  # ---------------------------------------------------------------------------
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-stream-processor'
+      Description: DynamoDB Streams consumer publishing business metrics - app-patterns-on-aws 02
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt ProcessorFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      # Text format here on purpose: this function prints CloudWatch Embedded Metric Format lines,
+      # which must reach the log group unwrapped to be turned into metrics.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref ProcessorFunctionLogGroup
+      # Async invocations (Invoke with InvocationType=Event) that fail after two retries go to the
+      # DLQ. Stream invocations use the OnFailure destination on the event source mapping instead.
+      DeadLetterConfig:
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+      Environment:
+        Variables:
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+          POISON_NAME: poison
+      Code:
+        ZipFile: |
+          import json, os, time
+
+          FAIL_ON = os.environ.get("POISON_NAME", "poison")   # failure-injection hook used by the Validation section
+          NAMESPACE = os.environ["METRIC_NAMESPACE"]
+
+
+          def handler(event, context):
+              created = deleted = 0
+              records = event.get("Records", [])
+              for rec in records:
+                  change = rec["dynamodb"]
+                  if rec["eventName"] == "INSERT" and change["Keys"]["sk"]["S"].startswith("ITEM#"):
+                      created += 1
+                      if change.get("NewImage", {}).get("name", {}).get("S") == FAIL_ON:
+                          # Simulates a bug on one record. Lambda retries the batch, bisects it to isolate the
+                          # record, then sends its metadata to the SQS dead-letter queue.
+                          raise RuntimeError(f"poison record {change['Keys']}")
+                  elif rec["eventName"] == "REMOVE":
+                      deleted += 1
+              # Embedded Metric Format: this single log line becomes two custom metrics, no API call needed.
+              print(json.dumps({
+                  "_aws": {"Timestamp": int(time.time() * 1000),
+                           "CloudWatchMetrics": [{"Namespace": NAMESPACE, "Dimensions": [["Service"]],
+                                                  "Metrics": [{"Name": "ItemsCreated", "Unit": "Count"},
+                                                              {"Name": "ItemsDeleted", "Unit": "Count"}]}]},
+                  "Service": "items", "ItemsCreated": created, "ItemsDeleted": deleted,
+                  "records": len(records), "requestId": context.aws_request_id}))
+              return {"batchItemFailures": []}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  StreamEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableStreamArn'
+      FunctionName: !Ref ProcessorFunction
+      Enabled: true
+      StartingPosition: LATEST
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 5       # wait up to 5s to fill a batch: fewer, larger invocations
+      ParallelizationFactor: 1                # 1 keeps per-key ordering; raise to 2-10 for throughput
+      BisectBatchOnFunctionError: true        # split a failing batch to isolate the poison record
+      MaximumRetryAttempts: 3
+      MaximumRecordAgeInSeconds: 3600         # give up on records older than 1h rather than block the shard
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt DeadLetterQueue.Arn
+      # Only invoke for inserts and deletes; MODIFY events are filtered out before they cost anything.
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName": ["INSERT", "REMOVE"]}'
+
+  # ---------------------------------------------------------------------------
+  # API Gateway (REST, regional). REST rather than HTTP API because this pattern needs AWS WAF,
+  # usage plans/API keys and request validation, none of which HTTP APIs offer.
+  # ---------------------------------------------------------------------------
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api'
+      Description: Serverless web app API (app-patterns-on-aws 02)
+      EndpointConfiguration:
+        Types: [REGIONAL]   # CloudFront (layer 20) is the edge; an EDGE endpoint would add a second CDN hop
+      MinimumCompressionSize: 1024
+      ApiKeySourceType: HEADER
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Cognito authorizer: API Gateway verifies the JWT signature, expiry, issuer and scope, caches the
+  # result for 5 minutes, and rejects bad tokens with 401 before any Lambda is invoked.
+  CognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: cognito
+      RestApiId: !Ref RestApi
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-UserPoolArn'
+      AuthorizerResultTtlInSeconds: 300
+
+  # Request validation: malformed bodies are rejected with 400 by API Gateway, for free.
+  RequestValidator:
+    Type: AWS::ApiGateway::RequestValidator
+    Properties:
+      Name: validate-body-and-parameters
+      RestApiId: !Ref RestApi
+      ValidateRequestBody: true
+      ValidateRequestParameters: true
+  ItemModel:
+    Type: AWS::ApiGateway::Model
+    Properties:
+      RestApiId: !Ref RestApi
+      Name: Item
+      ContentType: application/json
+      Schema:
+        $schema: 'http://json-schema.org/draft-04/schema#'
+        title: Item
+        type: object
+        required: [name]
+        additionalProperties: false
+        properties:
+          name: { type: string, minLength: 1, maxLength: 100 }
+
+  # --- resources -------------------------------------------------------------
+  HealthResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: health
+  ItemsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: items
+  ItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref ItemsResource
+      PathPart: '{id}'
+
+  # --- methods ---------------------------------------------------------------
+  # GET /health: unauthenticated, used by the canary and by you.
+  HealthGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref HealthResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  ItemsGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      # Scopes make API Gateway validate the *access* token (not the id token), which is what an
+      # API should consume. Cognito adds this scope to every access token it issues.
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: !If [ApiKeyRequired, true, false]
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  ItemsPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: !If [ApiKeyRequired, true, false]
+      RequestValidatorId: !Ref RequestValidator
+      RequestModels:
+        application/json: !Ref ItemModel
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  ItemGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: !If [ApiKeyRequired, true, false]
+      RequestValidatorId: !Ref RequestValidator
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  ItemDelete:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: DELETE
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: !If [ApiKeyRequired, true, false]
+      RequestValidatorId: !Ref RequestValidator
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  # CORS pre-flight answered by API Gateway itself (MOCK): no Lambda invocation, no cost. Only
+  # needed when the SPA is served from another origin (local development); through CloudFront the
+  # API is same-origin under /api/*.
+  ItemsOptions:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: '200'
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,Idempotency-Key,X-Api-Key'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+              method.response.header.Access-Control-Max-Age: "'600'"
+      MethodResponses:
+        - StatusCode: '200'
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Max-Age: true
+  ItemOptions:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: '200'
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,Idempotency-Key,X-Api-Key'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Max-Age: "'600'"
+      MethodResponses:
+        - StatusCode: '200'
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Max-Age: true
+
+  # Errors generated by API Gateway itself (401 from the authorizer, 400 from the validator, 429
+  # throttling) need CORS headers too, or the browser hides the real status from the SPA.
+  GatewayResponse4xx:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: DEFAULT_4XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,Idempotency-Key,X-Api-Key'"
+  GatewayResponse5xx:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: DEFAULT_5XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,Idempotency-Key,X-Api-Key'"
+
+  # --- deployment and stage --------------------------------------------------
+  # A Deployment is a snapshot of the API. CloudFormation only creates a new one when the logical
+  # id changes, so after adding or changing methods rename this resource (ApiDeployment2, ...).
+  # SAM/CDK do this automatically by hashing the API definition.
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [HealthGet, ItemsGet, ItemsPost, ItemsOptions, ItemGet, ItemDelete, ItemOptions, GatewayResponse4xx, GatewayResponse5xx]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: !Sub 'revision ${CodeRevision}'
+
+  # API Gateway needs an account-level role to write logs to CloudWatch. This setting is a singleton
+  # per account and Region: if another stack already manages it, remove this resource and the
+  # DependsOn below.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      Description: !Sub '${Environment} stage'
+      TracingEnabled: true   # X-Ray: the API Gateway segment is the root of every trace
+      # Access logs: one JSON line per request, including who called (Cognito sub) and how long the
+      # integration took. This is the request log you grep at 3 a.m.
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","user":"$context.authorizer.claims.sub",
+          "requestTime":"$context.requestTime","method":"$context.httpMethod","path":"$context.path",
+          "status":"$context.status","responseLength":"$context.responseLength","latency":"$context.responseLatency",
+          "integrationLatency":"$context.integrationLatency","integrationStatus":"$context.integrationStatus",
+          "error":"$context.error.message","wafStatus":"$context.wafResponseCode","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true                        # per-method CloudWatch metrics
+          LoggingLevel: !If [IsProd, ERROR, INFO]     # execution logs: verbose in dev, errors only in prod
+          DataTraceEnabled: false                     # never log full request/response bodies (PII)
+          ThrottlingRateLimit: !Ref ThrottleRateLimit
+          ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+          CachingEnabled: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 02-serverless-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Usage plan: per-client quotas and throttles, keyed by an API key. API keys identify a *client
+  # application* (a partner, a tier), never a user; user identity is the Cognito token.
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: !Sub '${ProjectName}-${Environment}-standard'
+      Description: Standard tier - 50 rps sustained, 1M requests per month
+      ApiStages:
+        - ApiId: !Ref RestApi
+          Stage: !Ref StageName
+      Throttle:
+        RateLimit: 50
+        BurstLimit: 100
+      Quota:
+        Limit: 1000000
+        Period: MONTH
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  StandardApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    DependsOn: ApiStage
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-standard-client'
+      Description: Example client key for the standard usage plan (read the value with get-api-key --include-value)
+      Enabled: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  StandardUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref StandardApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+  # ---------------------------------------------------------------------------
+  # AWS WAF (regional) in front of the stage. Count mode in dev so you can see what would be
+  # blocked; block mode in prod.
+  # ---------------------------------------------------------------------------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api-acl'
+      Description: Managed rules + rate limiting for the serverless API
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-api-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimitPer5Minutes
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSet
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 3
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: KnownBadInputs
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RestApi}/stages/${ApiStage}'
+      WebACLArn: !GetAtt WebAcl.Arn
+  # WAF logs go to CloudWatch Logs. The log group name MUST start with aws-waf-logs-.
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub 'aws-waf-logs-${ProjectName}-${Environment}'
+      RetentionInDays: !If [IsProd, 365, 30]
+  WafLoggingConfiguration:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs:
+        - !GetAtt WafLogGroup.Arn
+      RedactedFields:
+        - SingleHeader: { Name: authorization }
+        - SingleHeader: { Name: x-api-key }
+
+Outputs:
+  ApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiId'
+  ApiStageName:
+    Value: !Ref StageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiStageName'
+  ApiDomainName:
+    Description: Regional API Gateway hostname (origin for CloudFront in layer 20)
+    Value: !Sub '${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiDomainName'
+  ApiUrl:
+    Description: Invoke URL of the stage
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiUrl'
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+  ApiFunctionAliasArn:
+    Value: !Ref ApiFunctionAlias
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionAliasArn'
+  ProcessorFunctionName:
+    Value: !Ref ProcessorFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProcessorFunctionName'
+  DeadLetterQueueName:
+    Value: !GetAtt DeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DlqName'
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DlqUrl'
+  WebAclArn:
+    Value: !GetAtt WebAcl.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-WebAclArn'
+  ApiKeyId:
+    Description: Id of the example API key (aws apigateway get-api-key --api-key <id> --include-value)
+    Value: !Ref StandardApiKey

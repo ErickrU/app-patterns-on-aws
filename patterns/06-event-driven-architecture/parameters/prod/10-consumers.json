@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "IdempotencyTtlDays", "ParameterValue": "14" },
+  { "ParameterKey": "NotificationsMaxConcurrency", "ParameterValue": "50" },
+  { "ParameterKey": "WebhookUrl", "ParameterValue": "https://REPLACE-WITH-YOUR-WEBHOOK.example.com/fraud-cases" }
+]

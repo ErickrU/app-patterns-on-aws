@@ -1,0 +1,14 @@
+# app-patterns-on-aws | 05 Containers on EKS | PodDisruptionBudget for the sample application.
+# Voluntary disruptions (node drains during upgrades, Karpenter consolidation, kubectl drain) may
+# evict at most one pod at a time, so a roll of every node in the cluster never removes more than
+# one replica of this app. Involuntary failures (a node dying) are not governed by PDBs.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sample-app
+  namespace: app
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app

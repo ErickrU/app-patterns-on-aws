@@ -1,0 +1,231 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 19 Hybrid connectivity | Layer 20 - Direct Connect.
+  Direct Connect gateway (global, free) associated with the transit gateway with an explicit list
+  of prefixes advertised to on-premises, transit gateway route table association and propagation
+  for the Direct Connect attachment, and OPTIONAL physical resources: a dedicated Direct Connect
+  connection order (port at a location, billed hourly, needs a cross-connect) and a transit virtual
+  interface with BGP on an existing, available connection or LAG. Both are off by default because
+  they cannot be exercised in a lab; scripts/direct-connect-cli.sh shows the same steps with the CLI.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Direct Connect gateway }
+        Parameters: [DxGatewayAsn, AdvertisedPrefixes]
+      - Label: { default: 'Physical connection (optional, billable)' }
+        Parameters: [CreateDxConnection, DxLocation, DxBandwidth, DxRequestMacSec]
+      - Label: { default: 'Transit virtual interface (optional, needs an available connection)' }
+        Parameters: [DxConnectionId, DxVlan, OnPremBgpAsn, TransitVifMtu, EnableSiteLink]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DxGatewayAsn:
+    Type: String
+    Default: '64513'
+    Description: >-
+      Amazon-side BGP ASN of the Direct Connect gateway (64512-65534 private). MUST be different
+      from the transit gateway ASN (layer 00, default 64512): the association is rejected otherwise.
+    AllowedPattern: '^6(4(5(1[2-9]|[2-9][0-9])|[6-9][0-9]{2})|5[0-4][0-9]{2}|55[0-2][0-9]|553[0-4])$'
+    ConstraintDescription: private ASN between 64512 and 65534
+  AdvertisedPrefixes:
+    Type: CommaDelimitedList
+    Default: '10.20.0.0/16'
+    Description: >-
+      Prefixes advertised to on-premises over Direct Connect (the "allowed prefixes" of the
+      association, max 20). Usually the VPC CIDR(s) or a summary of all VPCs behind the transit
+      gateway (10.0.0.0/8 minus on-premises when combined with pattern 18).
+  CreateDxConnection:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Order a dedicated Direct Connect connection (port) at DxLocation. Port-hour billing starts
+      when the port is available (or 90 days after the LOA-CFA is issued). You then order a
+      cross-connect from the colocation provider using the LOA-CFA. Keep false in a lab.
+  DxLocation:
+    Type: String
+    Default: EqDC2
+    Description: Direct Connect location code (aws directconnect describe-locations). EqDC2 is Equinix DC2, Ashburn.
+  DxBandwidth:
+    Type: String
+    Default: 1Gbps
+    AllowedValues: [1Gbps, 10Gbps, 100Gbps, 400Gbps]
+    Description: Dedicated connection port speed. Hosted connections (50 Mbps - 25 Gbps) are ordered from a partner instead.
+  DxRequestMacSec:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Request a MACsec-capable port (10/100/400 Gbps only) for layer-2 encryption between your router and the AWS device.
+  DxConnectionId:
+    Type: String
+    Default: ''
+    Description: >-
+      Existing, AVAILABLE dedicated connection (dxcon-...) or LAG (dxlag-...) on which to create
+      the transit virtual interface. Leave empty until the cross-connect is live.
+    AllowedPattern: '^(dx(con|lag)-[a-zA-Z0-9]{8,21})?$'
+  DxVlan:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 4094
+    Description: 802.1Q VLAN tag of the transit VIF (unique per connection).
+  OnPremBgpAsn:
+    Type: String
+    Default: '65000'
+    Description: BGP ASN of your on-premises router for the transit VIF peering (private or public).
+    AllowedPattern: '^[1-9][0-9]{0,9}$'
+  TransitVifMtu:
+    Type: Number
+    Default: 8500
+    AllowedValues: [1500, 8500]
+    Description: 8500 enables jumbo frames end to end (transit VIF + transit gateway support 8500); the on-premises path must support it too.
+  EnableSiteLink:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Direct Connect SiteLink - route between your own sites through the AWS backbone, bypassing the Region (extra per-GB charge).
+
+Conditions:
+  # No IsProd switch here: Direct Connect gateways and associations have no cheap/resilient shape;
+  # resiliency comes from the number of connections and locations (see the README).
+  OrderConnection: !Equals [!Ref CreateDxConnection, 'true']
+  RequestMacSec: !Equals [!Ref DxRequestMacSec, 'true']
+  CreateTransitVif: !Not [!Equals [!Ref DxConnectionId, '']]
+  SiteLink: !Equals [!Ref EnableSiteLink, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Direct Connect gateway: a global object that connects transit virtual interfaces (any Region)
+  # to transit gateways (up to 6) or virtual private gateways. It is free and has no physical
+  # dependency, so it can be created on day one, long before the port is live.
+  # ---------------------------------------------------------------------------
+  DirectConnectGateway:
+    Type: AWS::DirectConnect::DirectConnectGateway
+    Properties:
+      DirectConnectGatewayName: !Sub '${ProjectName}-${Environment}-dxgw'
+      AmazonSideAsn: !Ref DxGatewayAsn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # The association creates the transit gateway attachment (type direct-connect-gateway) and
+  # defines which prefixes AWS advertises to on-premises over BGP. It takes 5-15 minutes.
+  DirectConnectGatewayAssociation:
+    Type: AWS::DirectConnect::DirectConnectGatewayAssociation
+    Properties:
+      DirectConnectGatewayId: !Ref DirectConnectGateway
+      AssociatedGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      AllowedPrefixesToDirectConnectGateway: !Ref AdvertisedPrefixes
+
+  # ---------------------------------------------------------------------------
+  # Route table plumbing for the Direct Connect attachment (same approach as the VPN in layer 10).
+  # With both DX and VPN propagating the same on-premises prefixes, the transit gateway prefers
+  # the Direct Connect gateway route; the VPN only carries traffic when DX withdraws its routes.
+  # ---------------------------------------------------------------------------
+  DxAttachment:
+    Type: Custom::TgwAttachmentLookup
+    DependsOn: DirectConnectGatewayAssociation
+    Properties:
+      ServiceToken:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwAttachmentLookupArn'
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      ResourceId: !Ref DirectConnectGateway
+  DxAssociation:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !GetAtt DxAttachment.AttachmentId
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwHybridRouteTableId'
+  DxPropagation:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayAttachmentId: !GetAtt DxAttachment.AttachmentId
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwHybridRouteTableId'
+
+  # ---------------------------------------------------------------------------
+  # OPTIONAL: order a dedicated connection. This is a real purchase order for a port in a
+  # colocation facility. After creation, download the LOA-CFA (describe-loa) and hand it to the
+  # facility to patch the cross-connect to your router or your partner's. Nothing else in this
+  # template depends on it, so the stack still deploys while the port is pending.
+  # ---------------------------------------------------------------------------
+  DedicatedConnection:
+    Type: AWS::DirectConnect::Connection
+    Condition: OrderConnection
+    DeletionPolicy: Retain          # never let a stack rollback delete a live circuit
+    UpdateReplacePolicy: Retain
+    Properties:
+      ConnectionName: !Sub '${ProjectName}-${Environment}-dx-${DxLocation}'
+      Location: !Ref DxLocation
+      Bandwidth: !Ref DxBandwidth
+      RequestMACSec: !If [RequestMacSec, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+
+  # ---------------------------------------------------------------------------
+  # OPTIONAL: transit virtual interface on an existing, available connection or LAG. One VLAN,
+  # one BGP session (AWS assigns the /30 peer addresses and generates the BGP MD5 key when they
+  # are omitted, so no secret lives here). MTU 8500 for jumbo frames.
+  # ---------------------------------------------------------------------------
+  TransitVirtualInterface:
+    Type: AWS::DirectConnect::TransitVirtualInterface
+    Condition: CreateTransitVif
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ConnectionId: !Ref DxConnectionId
+      DirectConnectGatewayId: !Ref DirectConnectGateway
+      VirtualInterfaceName: !Sub '${ProjectName}-${Environment}-transit-vif'
+      Vlan: !Ref DxVlan
+      Mtu: !Ref TransitVifMtu
+      EnableSiteLink: !If [SiteLink, true, false]
+      BgpPeers:
+        - AddressFamily: ipv4
+          Asn: !Ref OnPremBgpAsn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+
+Outputs:
+  DirectConnectGatewayId:
+    Description: Direct Connect gateway id (target of transit virtual interfaces in any Region)
+    Value: !Ref DirectConnectGateway
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DirectConnectGatewayId'
+  DirectConnectGatewayAssociationId:
+    Value: !GetAtt DirectConnectGatewayAssociation.AssociationId
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DxGatewayAssociationId'
+  DxAttachmentId:
+    Description: TGW attachment id of the Direct Connect gateway (dimension for AWS/TransitGateway metrics)
+    Value: !GetAtt DxAttachment.AttachmentId
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DxAttachmentId'
+  DedicatedConnectionId:
+    Description: Ordered connection id ("none" unless CreateDxConnection=true); run describe-loa on it
+    Value: !If [OrderConnection, !Ref DedicatedConnection, 'none']
+  TransitVirtualInterfaceId:
+    Description: Transit VIF id ("none" unless DxConnectionId is set)
+    Value: !If [CreateTransitVif, !Ref TransitVirtualInterface, 'none']
+  PrefixesAdvertisedToOnPrem:
+    Value: !Join [',', !Ref AdvertisedPrefixes]

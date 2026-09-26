@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "LatencyP99ThresholdSeconds", "ParameterValue": "0.5" },
+  { "ParameterKey": "DbMaxCapacityAcu", "ParameterValue": "16" }
+]

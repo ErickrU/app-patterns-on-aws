@@ -1,0 +1,1159 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 25 Multi-tenant SaaS | Layer 20 - onboarding, feature flags, metering.
+  Custom EventBridge bus for tenant lifecycle events, a Step Functions workflow that onboards a
+  tenant (registry record, Cognito admin user, API key on the tier's usage plan), a stream consumer
+  that moves the API key when a tenant changes tier, AWS AppConfig feature flags gated by tier and a
+  daily metering job that turns the per-tenant EMF metrics of layer 10 into billable usage records.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Metering }
+        Parameters: [MeteringSchedule]
+      - Label: { default: Deployment }
+        Parameters: [CodeRevision]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  MeteringSchedule:
+    Type: String
+    Default: cron(15 0 * * ? *)
+    Description: >-
+      EventBridge Scheduler expression (UTC) for the daily metering run. 00:15 leaves CloudWatch
+      time to finalise the last datapoints of the previous day before they are aggregated.
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: >-
+      Bump on every inline-code change. It is written into the function descriptions so a redeploy
+      of the same template still updates the functions; the value itself is irrelevant.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Event bus. Every tenant lifecycle fact is published here: TenantOnboarded,
+  # TenantOnboardingFailed, TenantTierChanged, MeteringCompleted. Billing, CRM sync, welcome e-mails
+  # and analytics subscribe with their own rules instead of being wired into the workflow.
+  # Encryption at rest uses the AWS-owned key: a CMK on the bus (KmsKeyIdentifier) needs
+  # kms:DescribeKey for events.amazonaws.com in the layer 00 key policy, which only grants
+  # Decrypt/GenerateDataKey (enough for encrypted SQS/SNS targets).
+  # ---------------------------------------------------------------------------
+  EventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-saas-events'
+      Description: !Sub 'Tenant lifecycle and metering events of ${ProjectName} (${Environment})'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Only principals of this account may publish, and only with the pattern's own source prefix, so
+  # a misconfigured producer cannot impersonate the platform (events:source is what rules match on).
+  EventBusPolicy:
+    Type: AWS::Events::EventBusPolicy
+    Properties:
+      EventBusName: !Ref EventBus
+      StatementId: AllowAccountPublishers
+      Statement:
+        Effect: Allow
+        Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+        Action: events:PutEvents
+        Resource: !GetAtt EventBus.Arn
+        Condition:
+          StringLike: { 'events:source': !Sub '${ProjectName}.*' }
+
+  # Archive for replay (aws events start-replay): rebuild a billing projection, feed a consumer
+  # added later, or reproduce an onboarding incident in staging. Replayed copies carry a
+  # replay-name and are excluded so a replay never re-archives itself.
+  EventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      ArchiveName: !Sub '${ProjectName}-${Environment}-saas-events'
+      SourceArn: !GetAtt EventBus.Arn
+      Description: !Sub 'Tenant lifecycle events of ${ProjectName}-${Environment}, for replay'
+      RetentionDays: !If [IsProd, 365, 30]
+      EventPattern:
+        source:
+          - prefix: !Sub '${ProjectName}.'
+        replay-name:
+          - exists: false
+
+  # ---------------------------------------------------------------------------
+  # Onboarding function: one small function, one action per workflow step (action=create-record |
+  # create-admin | create-api-key | fail). Step Functions owns ordering, retries and compensation;
+  # the function owns the API calls. Every step is idempotent so a retried step is safe:
+  # the registry write is conditional, an existing Cognito user is tolerated, an API key is only
+  # created once per execution.
+  # ---------------------------------------------------------------------------
+  OnboardingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/onboarding'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  OnboardingFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-onboard-tenant'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: onboard-tenant
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt OnboardingLogGroup.Arn
+              - Sid: TenantRegistry
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:GetItem]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableArn'
+              # AdminSetUserPassword is not called by the inline code; it covers the documented
+              # "set a permanent password for a demo tenant" runbook step against the same pool.
+              - Sid: CreateTenantAdmin
+                Effect: Allow
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminSetUserPassword
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-UserPoolArn'
+              # API Gateway control plane: IAM resources are REST paths, not key ids, so the key
+              # collection and the usage-plan key collections are the narrowest possible scope.
+              # PUT /tags/* is what tagging the key at creation time is authorised against.
+              - Sid: CreateApiKeyOnUsagePlan
+                Effect: Allow
+                Action: apigateway:POST
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apikeys'
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/usageplans/*/keys'
+              - Sid: TagApiKey
+                Effect: Allow
+                Action: apigateway:PUT
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*'
+              # GET reveals the key value to the platform admin (get-api-key --include-value);
+              # DELETE is the offboarding path. Neither is used by the inline code.
+              - Sid: ReadOrRevokeApiKey
+                Effect: Allow
+                Action: [apigateway:GET, apigateway:DELETE]
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apikeys/*'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  OnboardingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-onboard-tenant'
+      Description: !Sub 'Tenant onboarding steps for the Step Functions workflow - app-patterns-on-aws 25 (rev ${CodeRevision})'
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt OnboardingFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref OnboardingLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableName'
+          USER_POOL_ID:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-UserPoolId'
+          BASIC_PLAN_ID:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BasicUsagePlanId'
+          PREMIUM_PLAN_ID:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PremiumUsagePlanId'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+      Code:
+        ZipFile: |
+          import json, os, re, time, boto3
+
+          ddb = boto3.client('dynamodb')
+          idp = boto3.client('cognito-idp')
+          apigw = boto3.client('apigateway')
+          TABLE, POOL = os.environ['TABLE_NAME'], os.environ['USER_POOL_ID']
+          PLANS = {'basic': os.environ['BASIC_PLAN_ID'], 'premium': os.environ['PREMIUM_PLAN_ID']}
+          TID = re.compile(r'^[a-z0-9][a-z0-9-]{1,62}$')   # lower-case: it is also the RoleSessionName
+
+
+          def _now():
+              return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+          def _update(tid, expr, vals):
+              ddb.update_item(TableName=TABLE, Key={'tenantId': {'S': tid}}, UpdateExpression=expr,
+                              ExpressionAttributeNames={'#s': 'status'}, ExpressionAttributeValues=vals)
+
+
+          def create_record(e):
+              tid, tier = e.get('tenantId', ''), e.get('tier', '')
+              if not TID.match(tid) or tier not in PLANS or not e.get('adminEmail'):
+                  raise ValueError('tenantId (^[a-z0-9][a-z0-9-]{1,62}$), tier (basic|premium) and adminEmail are required')
+              # New tenant, or a previous onboarding that failed and is being retried. An active or
+              # suspended tenant is never overwritten (ConditionalCheckFailedException -> TenantAlreadyExists).
+              ddb.put_item(TableName=TABLE, ConditionExpression='attribute_not_exists(tenantId) OR #s = :f',
+                  ExpressionAttributeNames={'#s': 'status'}, ExpressionAttributeValues={':f': {'S': 'failed'}},
+                  Item={'tenantId': {'S': tid}, 'name': {'S': e.get('name') or tid}, 'tier': {'S': tier},
+                        'status': {'S': 'onboarding'}, 'adminEmail': {'S': e['adminEmail']}, 'createdAt': {'S': _now()}})
+              return {'tenantId': tid, 'tier': tier}
+
+
+          def create_admin(e):
+              # E-mail is the Cognito username (unique across all tenants). custom:tenantId is immutable,
+              # so it can only be set here. resend=true re-invites an admin whose temporary password expired.
+              attrs = [{'Name': 'email', 'Value': e['adminEmail']}, {'Name': 'email_verified', 'Value': 'true'},
+                       {'Name': 'custom:tenantId', 'Value': e['tenantId']}, {'Name': 'custom:tier', 'Value': e['tier']}]
+              kw = {'MessageAction': 'RESEND'} if e.get('resend') else {}
+              try:
+                  idp.admin_create_user(UserPoolId=POOL, Username=e['adminEmail'], UserAttributes=attrs,
+                                        DesiredDeliveryMediums=['EMAIL'], **kw)
+              except idp.exceptions.UsernameExistsException:
+                  pass   # retry after a partial failure: the user exists, make sure the group does too
+              idp.admin_add_user_to_group(UserPoolId=POOL, Username=e['adminEmail'], GroupName='tenant-admin')
+              return {'adminUsername': e['adminEmail'], 'group': 'tenant-admin'}
+
+
+          def create_api_key(e):
+              tid, plan = e['tenantId'], PLANS[e['tier']]
+              k = apigw.create_api_key(name=tid, description='tenant ' + tid, enabled=True,
+                                       tags={'tenantId': tid, 'tier': e['tier']})
+              apigw.create_usage_plan_key(usagePlanId=plan, keyId=k['id'], keyType='API_KEY')
+              _update(tid, 'SET #s = :s, apiKeyId = :k, usagePlanId = :p, activatedAt = :t',
+                      {':s': {'S': 'active'}, ':k': {'S': k['id']}, ':p': {'S': plan}, ':t': {'S': _now()}})
+              return {'apiKeyId': k['id'], 'usagePlanId': plan}   # never the key value: admins fetch it with get-api-key
+
+
+          def fail(e):
+              err = e.get('error') or {}
+              reason = str(err.get('Cause') or err.get('Error') or 'unknown')[:500]
+              if TID.match(e.get('tenantId', '')):
+                  _update(e['tenantId'], 'SET #s = :s, failureReason = :r, failedAt = :t',
+                          {':s': {'S': 'failed'}, ':r': {'S': reason}, ':t': {'S': _now()}})
+              return {'status': 'failed', 'reason': reason}
+
+
+          ACTIONS = {'create-record': create_record, 'create-admin': create_admin, 'create-api-key': create_api_key, 'fail': fail}
+
+
+          def handler(event, context):
+              action, e = event.get('action'), event.get('tenant') or {}
+              print(json.dumps({'event': 'onboarding-step', 'action': action, 'tenantId': e.get('tenantId')}))
+              return ACTIONS[action](e)
+
+  # ---------------------------------------------------------------------------
+  # Onboarding workflow (Standard: minutes long, full history, exactly-once execution names).
+  #
+  #   ValidateInput -> CreateTenantRecord -> CreateAdminUser -> CreateApiKey
+  #     -> PublishTenantOnboarded -> TenantOnboarded
+  #   any step failing after retries -> MarkFailed (status=failed + reason on the registry record)
+  #     -> PublishTenantOnboardingFailed -> OnboardingFailed
+  #
+  # Start it with name=tenantId so a double click on "create tenant" is rejected by Step Functions
+  # itself for 90 days; the conditional registry write covers direct API callers.
+  # ---------------------------------------------------------------------------
+  OnboardingStateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/onboarding-workflow'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  OnboardingStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-tenant-onboarding'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:*' }
+      Policies:
+        - PolicyName: tenant-onboarding
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeSteps
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt OnboardingFunction.Arn
+              - Sid: PublishLifecycleEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt EventBus.Arn
+              - Sid: ExecutionLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'   # log deliveries have no resource-level permissions
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: '*'   # X-Ray has no resource-level permissions
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  OnboardingStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-${Environment}-tenant-onboarding'
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt OnboardingStateMachineRole.Arn
+      TracingConfiguration:
+        Enabled: true
+      LoggingConfiguration:
+        Level: !If [IsProd, ERROR, ALL]
+        IncludeExecutionData: !If [IsProd, false, true]   # payloads carry admin e-mail addresses
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt OnboardingStateMachineLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+      DefinitionString: !Sub
+        - |
+          {
+            "Comment": "Tenant onboarding: registry record, Cognito admin user, API key on the tier's usage plan, TenantOnboarded event. Any failure marks the record failed and publishes TenantOnboardingFailed.",
+            "StartAt": "ValidateInput",
+            "TimeoutSeconds": 300,
+            "States": {
+              "ValidateInput": {
+                "Type": "Choice",
+                "Comment": "Shape check only; the function re-validates the tenantId pattern and the tier.",
+                "Choices": [
+                  {
+                    "And": [
+                      { "Variable": "$.tenantId", "IsPresent": true },
+                      { "Variable": "$.tenantId", "IsString": true },
+                      { "Variable": "$.adminEmail", "IsPresent": true },
+                      { "Variable": "$.adminEmail", "IsString": true },
+                      { "Or": [
+                        { "Variable": "$.tier", "StringEquals": "basic" },
+                        { "Variable": "$.tier", "StringEquals": "premium" }
+                      ] }
+                    ],
+                    "Next": "CreateTenantRecord"
+                  }
+                ],
+                "Default": "InvalidInput"
+              },
+              "InvalidInput": {
+                "Type": "Fail",
+                "Error": "InvalidInput",
+                "Cause": "tenantId (string), adminEmail (string) and tier (basic|premium) are required."
+              },
+              "CreateTenantRecord": {
+                "Type": "Task",
+                "Comment": "Conditional PutItem: status=onboarding. A duplicate tenant fails fast without touching the existing record.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${OnboardingFunctionArn}",
+                  "Payload": { "action": "create-record", "tenant.$": "$" }
+                },
+                "ResultSelector": { "tenantId.$": "$.Payload.tenantId", "tier.$": "$.Payload.tier" },
+                "ResultPath": "$.record",
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 4, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["ConditionalCheckFailedException"], "ResultPath": "$.error", "Next": "TenantAlreadyExists" },
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }
+                ],
+                "Next": "CreateAdminUser"
+              },
+              "TenantAlreadyExists": {
+                "Type": "Fail",
+                "Error": "TenantAlreadyExists",
+                "Cause": "A tenant with this tenantId is already active or suspended; offboard it first or pick another id."
+              },
+              "CreateAdminUser": {
+                "Type": "Task",
+                "Comment": "AdminCreateUser with custom:tenantId/custom:tier + group tenant-admin; Cognito e-mails the temporary password.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${OnboardingFunctionArn}",
+                  "Payload": { "action": "create-admin", "tenant.$": "$" }
+                },
+                "ResultSelector": { "adminUsername.$": "$.Payload.adminUsername" },
+                "ResultPath": "$.admin",
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 4, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }
+                ],
+                "Next": "CreateApiKey"
+              },
+              "CreateApiKey": {
+                "Type": "Task",
+                "Comment": "API key named after the tenant, attached to the usage plan of its tier; the record becomes active.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${OnboardingFunctionArn}",
+                  "Payload": { "action": "create-api-key", "tenant.$": "$" }
+                },
+                "ResultSelector": { "apiKeyId.$": "$.Payload.apiKeyId", "usagePlanId.$": "$.Payload.usagePlanId" },
+                "ResultPath": "$.apiKey",
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException", "TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 4, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }
+                ],
+                "Next": "PublishTenantOnboarded"
+              },
+              "PublishTenantOnboarded": {
+                "Type": "Task",
+                "Comment": "Domain event for billing, CRM and welcome e-mail consumers. Only the key id travels in the event, never the key value.",
+                "Resource": "arn:${AWS::Partition}:states:::events:putEvents",
+                "Parameters": {
+                  "Entries": [
+                    {
+                      "EventBusName": "${EventBusName}",
+                      "Source": "${ProjectName}.saas",
+                      "DetailType": "TenantOnboarded",
+                      "Detail": {
+                        "tenantId.$": "$.tenantId",
+                        "tier.$": "$.tier",
+                        "adminUsername.$": "$.admin.adminUsername",
+                        "apiKeyId.$": "$.apiKey.apiKeyId",
+                        "usagePlanId.$": "$.apiKey.usagePlanId",
+                        "executionArn.$": "$$.Execution.Id"
+                      }
+                    }
+                  ]
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "EventPublishFailed" }
+                ],
+                "Next": "TenantOnboarded"
+              },
+              "TenantOnboarded": {
+                "Type": "Succeed"
+              },
+              "EventPublishFailed": {
+                "Type": "Fail",
+                "Error": "EventPublishFailed",
+                "Cause": "The tenant is active but TenantOnboarded could not be published; replay it from the execution output."
+              },
+              "MarkFailed": {
+                "Type": "Task",
+                "Comment": "Compensation: status=failed with the error cause so the record can be inspected and the onboarding retried.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${OnboardingFunctionArn}",
+                  "Payload": { "action": "fail", "tenant.$": "$" }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 4, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.markFailedError", "Next": "PublishTenantOnboardingFailed" }
+                ],
+                "Next": "PublishTenantOnboardingFailed"
+              },
+              "PublishTenantOnboardingFailed": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::events:putEvents",
+                "Parameters": {
+                  "Entries": [
+                    {
+                      "EventBusName": "${EventBusName}",
+                      "Source": "${ProjectName}.saas",
+                      "DetailType": "TenantOnboardingFailed",
+                      "Detail": {
+                        "tenantId.$": "$.tenantId",
+                        "tier.$": "$.tier",
+                        "error.$": "$.error.Error",
+                        "cause.$": "$.error.Cause",
+                        "executionArn.$": "$$.Execution.Id"
+                      }
+                    }
+                  ]
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.publishError", "Next": "OnboardingFailed" }
+                ],
+                "Next": "OnboardingFailed"
+              },
+              "OnboardingFailed": {
+                "Type": "Fail",
+                "Error": "OnboardingFailed",
+                "Cause": "A step failed after retries; see the registry record (status=failed, failureReason) and the execution history."
+              }
+            }
+          }
+        - OnboardingFunctionArn: !GetAtt OnboardingFunction.Arn
+          EventBusName: !Ref EventBus
+
+  # ---------------------------------------------------------------------------
+  # Tier change. An upgrade/downgrade is a write of "tier" on the registry record (admin app or
+  # billing system). The stream consumer moves the tenant's API key from the old tier's usage plan
+  # to the new one and publishes TenantTierChanged. Cognito users are NOT touched here: the admin
+  # app updates custom:tier on the tenant's users (it already owns user management), and the new
+  # tier claim appears at the next token refresh (TokenValidityMinutes in layer 00).
+  # Stream filters cannot compare NEW and OLD images, so the mapping filters on MODIFY records
+  # carrying a tier in both images and the code skips records where the tier did not change.
+  # ---------------------------------------------------------------------------
+  TierChangeDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-tier-change-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days to investigate and redrive
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  TierChangeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/tier-change'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  TierChangeFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-tier-change'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: tier-change
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt TierChangeLogGroup.Arn
+              - Sid: ReadRegistryStream
+                Effect: Allow
+                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator, dynamodb:ListStreams]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableStreamArn'
+              - Sid: RecordNewUsagePlan
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableArn'
+              - Sid: MoveApiKeyBetweenPlans
+                Effect: Allow
+                Action: [apigateway:POST, apigateway:DELETE]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/usageplans/*/keys'
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/usageplans/*/keys/*'
+              - Sid: PublishLifecycleEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt EventBus.Arn
+              - Sid: DeadLetter
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt TierChangeDeadLetterQueue.Arn
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  TierChangeFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-tier-change'
+      Description: !Sub 'Moves a tenant API key to the usage plan of its new tier - app-patterns-on-aws 25 (rev ${CodeRevision})'
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt TierChangeFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref TierChangeLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableName'
+          BASIC_PLAN_ID:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BasicUsagePlanId'
+          PREMIUM_PLAN_ID:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PremiumUsagePlanId'
+          EVENT_BUS_NAME: !Ref EventBus
+          EVENT_SOURCE: !Sub '${ProjectName}.saas'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+      Code:
+        ZipFile: |
+          import json, os, boto3
+
+          apigw = boto3.client('apigateway')
+          ddb = boto3.client('dynamodb')
+          events = boto3.client('events')
+          TABLE = os.environ['TABLE_NAME']
+          PLANS = {'basic': os.environ['BASIC_PLAN_ID'], 'premium': os.environ['PREMIUM_PLAN_ID']}
+          BUS, SOURCE = os.environ['EVENT_BUS_NAME'], os.environ['EVENT_SOURCE']
+
+
+          def move_key(tid, key, old, new):
+              # Both calls tolerate a replay: the key may already be detached from the old plan or
+              # attached to the new one if a previous attempt failed half-way.
+              try:
+                  apigw.delete_usage_plan_key(usagePlanId=PLANS[old], keyId=key)
+              except apigw.exceptions.NotFoundException:
+                  pass
+              try:
+                  apigw.create_usage_plan_key(usagePlanId=PLANS[new], keyId=key, keyType='API_KEY')
+              except apigw.exceptions.ConflictException:
+                  pass
+              ddb.update_item(TableName=TABLE, Key={'tenantId': {'S': tid}}, UpdateExpression='SET usagePlanId = :p',
+                              ExpressionAttributeValues={':p': {'S': PLANS[new]}})
+
+
+          def handle(r):
+              new, old = r['dynamodb']['NewImage'], r['dynamodb']['OldImage']
+              tid, tier, prev = new['tenantId']['S'], new['tier']['S'], old['tier']['S']
+              if tier == prev or tier not in PLANS or prev not in PLANS:
+                  return   # any other attribute changed (including our own usagePlanId write)
+              key = new.get('apiKeyId', {}).get('S')
+              if key:
+                  move_key(tid, key, prev, tier)
+              events.put_events(Entries=[{'EventBusName': BUS, 'Source': SOURCE, 'DetailType': 'TenantTierChanged',
+                  'Detail': json.dumps({'tenantId': tid, 'previousTier': prev, 'tier': tier, 'apiKeyId': key,
+                                        'usagePlanId': PLANS[tier]})}])
+              print(json.dumps({'event': 'tier-changed', 'tenantId': tid, 'from': prev, 'to': tier}))
+
+
+          def handler(event, context):
+              failures = []
+              for r in event.get('Records', []):
+                  try:
+                      handle(r)
+                  except Exception as e:   # report the record, keep the rest of the batch
+                      seq = r['dynamodb']['SequenceNumber']
+                      print(json.dumps({'event': 'tier-change-failed', 'sequence': seq, 'error': str(e)[:300]}))
+                      failures.append({'itemIdentifier': seq})
+              return {'batchItemFailures': failures}
+  TierChangeStreamMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableStreamArn'
+      FunctionName: !Ref TierChangeFunction
+      Enabled: true
+      StartingPosition: LATEST
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+      BisectBatchOnFunctionError: true       # isolate a poison record
+      MaximumRetryAttempts: 5
+      MaximumRecordAgeInSeconds: 3600        # give up after 1 h rather than block the shard
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt TierChangeDeadLetterQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName": ["MODIFY"], "dynamodb": {"NewImage": {"tier": {"S": [{"exists": true}]}}, "OldImage": {"tier": {"S": [{"exists": true}]}}}}'
+
+  # ---------------------------------------------------------------------------
+  # Feature flags (AWS AppConfig). Flags carry attributes, so "which tiers get this feature" is
+  # configuration, not code: the API function (layer 10) can read the flags through the AppConfig
+  # Lambda extension (local cache, polls every 45 s) or the GetLatestConfiguration API and gate a
+  # route with `flag.enabled and tier in flag.allowedTiers`. Rollout is gradual (20 % of hosts
+  # every 2 minutes, 5 minute bake) so a bad flag value never reaches every tenant at once.
+  # ---------------------------------------------------------------------------
+  AppConfigApplication:
+    Type: AWS::AppConfig::Application
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-saas'
+      Description: Tier-gated feature flags of the multi-tenant SaaS pattern
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  # Monitors (alarm-based automatic rollback) are not wired because the alarms live in layer 30,
+  # which deploys after this stack; add the composite alarm ARN here once both exist.
+  AppConfigEnvironment:
+    Type: AWS::AppConfig::Environment
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      Name: !Ref Environment
+      Description: !Sub 'Flags served to the ${Environment} API'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  AppConfigFeatureFlagsProfile:
+    Type: AWS::AppConfig::ConfigurationProfile
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      Name: feature-flags
+      LocationUri: hosted
+      Type: AWS.AppConfig.FeatureFlags   # AppConfig validates the document against the flag schema
+      Description: Feature flags with tier attributes
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  # Editing Content creates a new hosted version and the Deployment below rolls it out.
+  AppConfigFeatureFlagsVersion:
+    Type: AWS::AppConfig::HostedConfigurationVersion
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      ConfigurationProfileId: !Ref AppConfigFeatureFlagsProfile
+      ContentType: application/json
+      Description: !Sub 'Feature flags rev ${CodeRevision}'
+      Content: |
+        {
+          "version": "1",
+          "flags": {
+            "advanced-reports": {
+              "name": "advanced-reports",
+              "description": "Scheduled and cross-period reports; premium only",
+              "attributes": {
+                "allowedTiers": { "constraints": { "type": "array", "elements": { "type": "string", "enum": ["basic", "premium"] } } }
+              }
+            },
+            "bulk-export": {
+              "name": "bulk-export",
+              "description": "Async export of a tenant's items to S3 (dark launch: disabled for everyone)",
+              "attributes": {
+                "allowedTiers": { "constraints": { "type": "array", "elements": { "type": "string", "enum": ["basic", "premium"] } } },
+                "maxRows": { "constraints": { "type": "number", "minimum": 1, "maximum": 1000000 } }
+              }
+            }
+          },
+          "values": {
+            "advanced-reports": { "enabled": true, "allowedTiers": ["premium"] },
+            "bulk-export": { "enabled": false, "allowedTiers": ["premium"], "maxRows": 50000 }
+          }
+        }
+  AppConfigDeploymentStrategy:
+    Type: AWS::AppConfig::DeploymentStrategy
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-linear-20pct-2min'
+      Description: 20 % of targets every 2 minutes, then a 5 minute bake before the deployment is final
+      DeploymentDurationInMinutes: 10
+      GrowthFactor: 20
+      GrowthType: LINEAR
+      FinalBakeTimeInMinutes: 5
+      ReplicateTo: NONE
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  # CloudFormation waits for the deployment to complete (about 15 minutes with this strategy), so
+  # the first create/update of this stack is slow by design.
+  AppConfigDeployment:
+    Type: AWS::AppConfig::Deployment
+    Properties:
+      ApplicationId: !Ref AppConfigApplication
+      EnvironmentId: !Ref AppConfigEnvironment
+      ConfigurationProfileId: !Ref AppConfigFeatureFlagsProfile
+      ConfigurationVersion: !Ref AppConfigFeatureFlagsVersion
+      DeploymentStrategyId: !Ref AppConfigDeploymentStrategy
+      Description: !Sub 'Feature flags rev ${CodeRevision}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Metering. The API function emits Requests/Errors/LatencyMs/DataWrittenBytes per Tenant (EMF,
+  # layer 10). Once a day this job pulls the previous UTC day for every tenant with ONE
+  # GetMetricData SEARCH per metric, joins the tier from the registry and writes one usage record
+  # per tenant per day. Billing reads the table (or subscribes to MeteringCompleted); CloudWatch is
+  # never queried at invoice time. The table is on-demand (one write burst per day) and rows expire
+  # after 400 days (13 months of history for year-over-year comparisons).
+  # ---------------------------------------------------------------------------
+  MeteringTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-metering'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      AttributeDefinitions:
+        - { AttributeName: tenantId, AttributeType: S }
+        - { AttributeName: date, AttributeType: S }
+      KeySchema:
+        - { AttributeName: tenantId, KeyType: HASH }
+        - { AttributeName: date, KeyType: RANGE }     # YYYY-MM-DD: "usage of tenant X in March" is one Query
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: !If [IsProd, 35, 7]
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  MeteringLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/metering'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  MeteringFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-metering'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: metering
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt MeteringLogGroup.Arn
+              - Sid: ReadTenantMetrics
+                Effect: Allow
+                Action: cloudwatch:GetMetricData
+                Resource: '*'   # GetMetricData has no resource-level permissions
+              - Sid: WriteUsageRecords
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt MeteringTable.Arn
+              # Scan is acceptable here: the registry holds one small item per tenant (hundreds to a
+              # few thousand) and is read once a day to map tenantId -> tier.
+              - Sid: ReadTenantRegistry
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Scan]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableArn'
+              - Sid: PublishLifecycleEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt EventBus.Arn
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  MeteringFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-metering'
+      Description: !Sub 'Daily per-tenant usage aggregation from EMF metrics - app-patterns-on-aws 25 (rev ${CodeRevision})'
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 300                     # thousands of tenants = many GetMetricData pages
+      Role: !GetAtt MeteringFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref MeteringLogGroup
+      Environment:
+        Variables:
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+          METERING_TABLE: !Ref MeteringTable
+          TENANTS_TABLE:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TenantsTableName'
+          EVENT_BUS_NAME: !Ref EventBus
+          EVENT_SOURCE: !Sub '${ProjectName}.saas'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+      Code:
+        ZipFile: |
+          import json, os, datetime as dt, boto3
+
+          cw = boto3.client('cloudwatch')
+          ddb = boto3.client('dynamodb')
+          events = boto3.client('events')
+          NS, TABLE, TENANTS = os.environ['METRIC_NAMESPACE'], os.environ['METERING_TABLE'], os.environ['TENANTS_TABLE']
+          BUS, SOURCE = os.environ['EVENT_BUS_NAME'], os.environ['EVENT_SOURCE']
+          TTL_DAYS = 400
+
+
+          def search(metric, start, end):
+              """Daily Sum per tenant. The schema {namespace,Tenant} selects the per-tenant series (not Tenant+Tier);
+              the dynamic label makes each result carry its tenant id."""
+              expr = "SEARCH('{\"%s\",Tenant} MetricName=\"%s\"', 'Sum', 86400)" % (NS, metric)
+              q = {'Id': 'q', 'Expression': expr, 'Period': 86400, 'Label': "${PROP('Dim.Tenant')}"}
+              out, kw = {}, {}
+              while True:
+                  r = cw.get_metric_data(MetricDataQueries=[q], StartTime=start, EndTime=end, **kw)
+                  for m in r['MetricDataResults']:
+                      out[m['Label']] = out.get(m['Label'], 0) + sum(m['Values'])
+                  if not r.get('NextToken'):
+                      return out
+                  kw = {'NextToken': r['NextToken']}
+
+
+          def tiers():
+              out, kw = {}, {}
+              while True:
+                  r = ddb.scan(TableName=TENANTS, ProjectionExpression='tenantId, tier', **kw)
+                  out.update({i['tenantId']['S']: i.get('tier', {}).get('S', 'unknown') for i in r['Items']})
+                  if 'LastEvaluatedKey' not in r:
+                      return out
+                  kw = {'ExclusiveStartKey': r['LastEvaluatedKey']}
+
+
+          def handler(event, context):
+              # Default: the previous UTC day. {"date": "YYYY-MM-DD"} re-runs (backfills) a specific day.
+              day = dt.date.fromisoformat(event['date']) if event.get('date') else dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)
+              start = dt.datetime.combine(day, dt.time.min, dt.timezone.utc)
+              end = start + dt.timedelta(days=1)
+              req, wb, tier = search('Requests', start, end), search('DataWrittenBytes', start, end), tiers()
+              ttl = int(end.timestamp()) + TTL_DAYS * 86400
+              for tid in set(req) | set(wb):
+                  ddb.put_item(TableName=TABLE, Item={'tenantId': {'S': tid}, 'date': {'S': day.isoformat()},
+                      'requests': {'N': str(int(req.get(tid, 0)))}, 'dataWrittenBytes': {'N': str(int(wb.get(tid, 0)))},
+                      'tier': {'S': tier.get(tid, 'unknown')}, 'expiresAt': {'N': str(ttl)},
+                      'meteredAt': {'S': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}})
+              summary = {'date': day.isoformat(), 'tenants': len(set(req) | set(wb)),
+                         'requests': int(sum(req.values())), 'dataWrittenBytes': int(sum(wb.values()))}
+              events.put_events(Entries=[{'EventBusName': BUS, 'Source': SOURCE, 'DetailType': 'MeteringCompleted',
+                                          'Detail': json.dumps(summary)}])
+              print(json.dumps({'event': 'metering-completed', **summary}))
+              return summary
+
+  # EventBridge Scheduler (not a cron rule): time zone aware, its own retry policy and DLQ, and the
+  # target is invoked through a role we control.
+  MeteringScheduleDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-metering-schedule-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  MeteringSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-metering-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }   # confused-deputy protection
+      Policies:
+        - PolicyName: invoke-metering
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeMetering
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt MeteringFunction.Arn
+              # Scheduler writes to the DLQ with the execution role, not a queue policy.
+              - Sid: DeadLetter
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt MeteringScheduleDeadLetterQueue.Arn
+              - Sid: UseKeyViaSqs
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  MeteringDailySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-metering-daily'
+      Description: Aggregates the previous UTC day of per-tenant usage
+      ScheduleExpression: !Ref MeteringSchedule
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: FLEXIBLE
+        MaximumWindowInMinutes: 15   # anywhere in the next 15 minutes: the day is closed either way
+      State: ENABLED
+      Target:
+        Arn: !GetAtt MeteringFunction.Arn
+        RoleArn: !GetAtt MeteringSchedulerRole.Arn
+        Input: '{}'
+        RetryPolicy:
+          MaximumRetryAttempts: 3
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !GetAtt MeteringScheduleDeadLetterQueue.Arn
+
+Outputs:
+  EventBusName:
+    Value: !Ref EventBus
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventBusName'
+  EventBusArn:
+    Value: !GetAtt EventBus.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventBusArn'
+  OnboardingStateMachineArn:
+    Description: Start an execution with {"tenantId","tier","adminEmail"[,"name"]} to onboard a tenant
+    Value: !Ref OnboardingStateMachine
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OnboardingStateMachineArn'
+  OnboardingFunctionName:
+    Value: !Ref OnboardingFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OnboardingFunctionName'
+  TierChangeFunctionName:
+    Value: !Ref TierChangeFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TierChangeFunctionName'
+  TierChangeDlqName:
+    Description: Dead-letter queue of the tier-change stream consumer (alarm target in layer 30)
+    Value: !GetAtt TierChangeDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TierChangeDlqName'
+  MeteringFunctionName:
+    Value: !Ref MeteringFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MeteringFunctionName'
+  MeteringTableName:
+    Value: !Ref MeteringTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MeteringTableName'
+  AppConfigApplicationId:
+    Value: !Ref AppConfigApplication
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppConfigApplicationId'
+  AppConfigEnvironmentId:
+    Value: !Ref AppConfigEnvironment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppConfigEnvironmentId'
+  AppConfigProfileId:
+    Value: !Ref AppConfigFeatureFlagsProfile
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppConfigProfileId'

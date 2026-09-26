@@ -1,0 +1,20 @@
+# app-patterns-on-aws | 05 Containers on EKS | default StorageClass backed by the EBS CSI driver.
+# gp3 (3,000 IOPS / 125 MiB/s baseline regardless of size), encrypted with the pattern's KMS key,
+# created only when a pod is scheduled (so the volume lands in the pod's AZ), expandable online.
+# Replace the key ARN with the KmsKeyArn output of layer 10 (aws cloudformation describe-stacks ...).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-encrypted
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+  kmsKeyId: arn:aws:kms:us-east-1:123456789012:key/REPLACE-WITH-KMS-KEY-ID
+  tagSpecification_1: "Project=app-patterns"
+  tagSpecification_2: "Pattern=05-containers-eks"
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete

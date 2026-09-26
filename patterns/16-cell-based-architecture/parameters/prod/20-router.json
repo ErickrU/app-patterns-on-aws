@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "ProvisionedConcurrency", "ParameterValue": "10" },
+  { "ParameterKey": "RouterRateLimit", "ParameterValue": "5000" },
+  { "ParameterKey": "RouterBurstLimit", "ParameterValue": "10000" },
+  { "ParameterKey": "MappingCacheSeconds", "ParameterValue": "120" },
+  { "ParameterKey": "WafRateLimitPer5Minutes", "ParameterValue": "5000" }
+]

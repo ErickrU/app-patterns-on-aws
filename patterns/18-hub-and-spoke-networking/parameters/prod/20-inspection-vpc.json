@@ -1,0 +1,3 @@
+[
+  { "ParameterKey": "AllowedEgressDomains", "ParameterValue": ".amazonaws.com,.amazon.com,.amazonlinux.com,.github.com,.githubusercontent.com,.docker.io,.docker.com,.pypi.org,.pythonhosted.org,.npmjs.org" }
+]

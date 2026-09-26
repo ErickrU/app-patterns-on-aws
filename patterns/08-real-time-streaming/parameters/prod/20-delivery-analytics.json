@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "BufferIntervalSecondsProd", "ParameterValue": "300" },
+  { "ParameterKey": "BufferSizeMb", "ParameterValue": "128" }
+]

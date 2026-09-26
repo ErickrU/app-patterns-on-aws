@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "NatGbPerDayThreshold", "ParameterValue": "200" },
+  { "ParameterKey": "MonthlyWasteUsdThreshold", "ParameterValue": "50" },
+  { "ParameterKey": "IdleDatabaseDays", "ParameterValue": "7" }
+]

@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "MaxVcpusDev", "ParameterValue": "8" },
+  { "ParameterKey": "JobVcpu", "ParameterValue": "0.5" },
+  { "ParameterKey": "JobMemoryMb", "ParameterValue": "1024" },
+  { "ParameterKey": "JobTimeoutSeconds", "ParameterValue": "900" }
+]

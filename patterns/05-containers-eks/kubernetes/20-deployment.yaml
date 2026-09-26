@@ -1,0 +1,153 @@
+# app-patterns-on-aws | 05 Containers on EKS | sample application Deployment.
+# The image is the public, non-root nginx used by the other patterns, configured at start-up to act
+# as a tiny JSON API. Everything around it is what a production Deployment should carry:
+# requests and limits, three probes, spread across zones and nodes, a hardened securityContext,
+# a service account bound to an IAM role through EKS Pod Identity, and graceful shutdown.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sample-app            # bound to the SampleAppRole by the PodIdentityAssociation in layer 30
+  namespace: app
+  labels:
+    app.kubernetes.io/name: sample-app
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sample-app-nginx
+  namespace: app
+data:
+  nginx.conf: |
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 1024; }
+    http {
+      client_body_temp_path /tmp/client_temp; proxy_temp_path /tmp/proxy_temp;
+      fastcgi_temp_path /tmp/fastcgi_temp; uwsgi_temp_path /tmp/uwsgi_temp; scgi_temp_path /tmp/scgi_temp;
+      log_format json escape=json '{"time":"$time_iso8601","method":"$request_method","uri":"$request_uri","status":$status,"bytes":$body_bytes_sent,"duration":$request_time,"pod":"$hostname"}';
+      access_log /dev/stdout json;
+      default_type application/json;
+      server {
+        listen 8080;
+        location = /healthz { access_log off; return 200 '{"status":"ok"}'; }
+        location = /readyz  { access_log off; return 200 '{"ready":true}'; }
+        location / { return 200 '{"service":"sample-app","path":"$request_uri","pod":"$hostname"}'; }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  namespace: app
+  labels:
+    app.kubernetes.io/name: sample-app
+    app.kubernetes.io/part-of: app-patterns-05
+spec:
+  replicas: 3                  # the HPA takes over from here (min 3)
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0        # never drop below the current capacity during a roll-out
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sample-app
+        app.kubernetes.io/part-of: app-patterns-05
+    spec:
+      serviceAccountName: sample-app
+      automountServiceAccountToken: true   # Pod Identity exchanges the projected token for IAM credentials
+      terminationGracePeriodSeconds: 30
+      # Spread replicas across zones first (hard), then across nodes (soft); with anti-affinity as a
+      # second opinion for schedulers that ignore spread constraints.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: sample-app
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: sample-app
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: sample-app
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - { key: kubernetes.io/arch, operator: In, values: [arm64] }   # Graviton only (multi-arch image)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101           # nginx user in the unprivileged image
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: public.ecr.aws/nginx/nginx-unprivileged:1.28-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["nginx", "-c", "/etc/nginx-app/nginx.conf", "-g", "daemon off;"]
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+          env:
+            - name: AWS_REGION
+              value: us-east-1                # replace with your Region (or inject from a ConfigMap)
+            - name: APP_DATA_BUCKET
+              value: REPLACE-WITH-AppDataBucketName-OUTPUT
+          # Requests decide scheduling and Karpenter's node sizing; limits protect neighbours.
+          # Memory limit == request avoids OOM surprises; CPU limit above request allows bursts.
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 128Mi }
+          # Startup: give a slow JVM/framework time before liveness kicks in. Readiness: remove from the
+          # Service/ALB when not ready. Liveness: restart when the process is wedged.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30       # up to 60 s to start
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          # Sleep before SIGTERM so the ALB has finished deregistering the pod IP; then nginx drains.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 10 && nginx -s quit"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: config, mountPath: /etc/nginx-app, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: config
+          configMap:
+            name: sample-app-nginx
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

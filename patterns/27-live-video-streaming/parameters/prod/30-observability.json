@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "MaxEventDurationHours", "ParameterValue": "8" },
+  { "ParameterKey": "Cdn5xxRateThresholdPercent", "ParameterValue": "0.5" },
+  { "ParameterKey": "OriginLatencyP99ThresholdMs", "ParameterValue": "800" },
+  { "ParameterKey": "CacheHitRateMinimumPercent", "ParameterValue": "90" },
+  { "ParameterKey": "ScheduleDlqAlarm", "ParameterValue": "true" }
+]

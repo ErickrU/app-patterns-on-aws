@@ -1,0 +1,19 @@
+# app-patterns-on-aws | 05 Containers on EKS | Service in front of the sample application.
+# ClusterIP is enough: the ALB created by the Ingress registers pod IPs directly (target-type: ip),
+# so there is no NodePort hop and no kube-proxy involvement on the request path.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app
+  namespace: app
+  labels:
+    app.kubernetes.io/name: sample-app
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sample-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

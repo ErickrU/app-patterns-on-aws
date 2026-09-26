@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "ApiCanarySchedule", "ParameterValue": "rate(10 minutes)" },
+  { "ParameterKey": "LinksCanarySchedule", "ParameterValue": "rate(6 hours)" }
+]

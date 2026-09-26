@@ -1,0 +1,637 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 03 Microservices on ECS Fargate | Layer 40 - observability.
+  CloudWatch alarms per service (ALB 5xx and p99 latency per target group, unhealthy targets,
+  running vs desired tasks, CPU and memory), for the data stores (Aurora ACU utilisation and
+  connections, DynamoDB throttles), a composite "platform unhealthy" alarm and a dashboard that
+  shows every service side by side.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [LatencyP99ThresholdSeconds, Target5xxThreshold, DbMaxCapacityAcu]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LatencyP99ThresholdSeconds:
+    Type: Number
+    Default: 1
+    Description: p99 target response time (seconds) above which a service's latency alarm fires.
+  Target5xxThreshold:
+    Type: Number
+    Default: 10
+    Description: 5xx responses per minute from a service's tasks that trigger its error alarm.
+  DbMaxCapacityAcu:
+    Type: Number
+    Default: 4
+    Description: Must match layer 20; the ACU alarm fires at 90% of it.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Load balancer level
+  # ---------------------------------------------------------------------------
+  AlbElb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-alb-elb-5xx'
+      AlarmDescription: The ALB itself is generating 5xx (no healthy targets in a target group, target timeouts). Check UnHealthyHostCount per service.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Target5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Orders service
+  # ---------------------------------------------------------------------------
+  Orders5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-5xx'
+      AlarmDescription: Orders tasks return 5xx - application error or a failing dependency (DynamoDB, catalog). Check the orders log group.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Target5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  OrdersLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-latency-p99'
+      AlarmDescription: Orders p99 latency above the SLO. Compare with the catalog latency - a slow dependency shows up here first.
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  OrdersUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-unhealthy-targets'
+      AlarmDescription: An orders task fails ALB health checks for 3 minutes (ECS should be replacing it; if it repeats, the container is crash-looping - check stopped tasks).
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  # Container Insights publishes running and desired task counts per service. A gap that lasts
+  # 10 minutes means tasks cannot start: image pull failure, no Spot capacity, failing health checks.
+  OrdersTaskGapAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-tasks-below-desired'
+      AlarmDescription: Fewer orders tasks running than desired for 10 minutes - look at the service events (image pull, capacity, health checks).
+      Metrics:
+        - Id: desired
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: DesiredTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+                - Name: ServiceName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersServiceName'
+            Period: 60
+            Stat: Maximum
+        - Id: running
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: RunningTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+                - Name: ServiceName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersServiceName'
+            Period: 60
+            Stat: Minimum
+        - Id: gap
+          Label: desired minus running
+          Expression: desired - running
+          ReturnData: true
+      EvaluationPeriods: 10
+      DatapointsToAlarm: 10
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  OrdersCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-cpu-high'
+      AlarmDescription: Orders CPU above 85% for 10 minutes despite target tracking - check the auto scaling maximum and Fargate vCPU quota.
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+        - Name: ServiceName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersServiceName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  OrdersMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-memory-high'
+      AlarmDescription: Orders memory above 85% of the task size - a leak or an undersized task (Fargate kills the container at 100%).
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+        - Name: ServiceName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersServiceName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Catalog service (same set)
+  # ---------------------------------------------------------------------------
+  Catalog5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-5xx'
+      AlarmDescription: Catalog tasks return 5xx - application error or database trouble (connections, failover in progress). Check the catalog log group.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogTargetGroupFullName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Target5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CatalogLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-latency-p99'
+      AlarmDescription: Catalog p99 latency above the SLO. Look at Aurora ACU utilisation and slow query logs first.
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogTargetGroupFullName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CatalogUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-unhealthy-targets'
+      AlarmDescription: A catalog task fails ALB health checks for 3 minutes.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CatalogTaskGapAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-tasks-below-desired'
+      AlarmDescription: Fewer catalog tasks running than desired for 10 minutes - look at the service events.
+      Metrics:
+        - Id: desired
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: DesiredTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+                - Name: ServiceName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogServiceName'
+            Period: 60
+            Stat: Maximum
+        - Id: running
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: RunningTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+                - Name: ServiceName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogServiceName'
+            Period: 60
+            Stat: Minimum
+        - Id: gap
+          Label: desired minus running
+          Expression: desired - running
+          ReturnData: true
+      EvaluationPeriods: 10
+      DatapointsToAlarm: 10
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CatalogCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-cpu-high'
+      AlarmDescription: Catalog CPU above 85% for 10 minutes despite target tracking.
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+        - Name: ServiceName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogServiceName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CatalogMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-memory-high'
+      AlarmDescription: Catalog memory above 85% of the task size.
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+        - Name: ServiceName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogServiceName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Data stores
+  # ---------------------------------------------------------------------------
+  # Aurora Serverless v2 reports ACUUtilization (0-100% of MaxCapacity). Sustained > 90% means
+  # the ceiling is too low or a query needs an index; the database cannot scale further.
+  DbAcuUtilizationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-db-acu-high'
+      AlarmDescription: !Sub 'Aurora is using more than 90% of its ${DbMaxCapacityAcu} ACU ceiling for 15 minutes - raise DbMaxCapacityAcu or fix the query (Performance Insights in prod).'
+      Namespace: AWS/RDS
+      MetricName: ACUUtilization
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  DbConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-db-connections-high'
+      AlarmDescription: More database connections than expected for the task count - connection leak or a missing pool. Aurora Serverless v2 allows roughly 1,000 connections per 2 ACU.
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !If [IsProd, 800, 200]
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-catalog-db-cpu-high'
+      AlarmDescription: Aurora CPU above 80% for 15 minutes at the current ACU - usually a missing index or a runaway query.
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  OrdersTableThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-table-throttles'
+      AlarmDescription: DynamoDB throttled orders reads or writes - hot partition key (one customer?) or a burst beyond twice the previous peak.
+      Metrics:
+        - Id: reads
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+            Period: 60
+            Stat: Sum
+        - Id: writes
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+            Period: 60
+            Stat: Sum
+        - Id: total
+          Label: throttled requests
+          Expression: FILL(reads, 0) + FILL(writes, 0)
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on
+  # ---------------------------------------------------------------------------
+  PlatformUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-PLATFORM-UNHEALTHY'
+      AlarmDescription: Customer-facing impact detected on at least one service (5xx, latency, unhealthy targets or missing tasks)
+      AlarmRule: !Sub >-
+        ALARM("${AlbElb5xxAlarm}") OR
+        ALARM("${Orders5xxAlarm}") OR ALARM("${OrdersLatencyAlarm}") OR ALARM("${OrdersUnhealthyAlarm}") OR ALARM("${OrdersTaskGapAlarm}") OR
+        ALARM("${Catalog5xxAlarm}") OR ALARM("${CatalogLatencyAlarm}") OR ALARM("${CatalogUnhealthyAlarm}") OR ALARM("${CatalogTaskGapAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: one row per service, then the data stores.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-microservices'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - microservices on ECS Fargate. Rows: load balancer, orders, catalog, data stores." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "ALB requests per service", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${OrdersTg}", { "label": "orders" } ],
+                               [ "...", "${CatalogTg}", { "label": "catalog" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "5xx per service (and ALB-generated)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${OrdersTg}", { "label": "orders" } ],
+                               [ "...", "${CatalogTg}", { "label": "catalog" } ],
+                               [ "AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", "LoadBalancer", "${AlbFullName}", { "label": "ALB" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "p99 latency per service (s)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "p99", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${OrdersTg}", { "label": "orders" } ],
+                               [ "...", "${CatalogTg}", { "label": "catalog" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "orders: running vs desired tasks", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "ECS/ContainerInsights", "RunningTaskCount", "ClusterName", "${ClusterName}", "ServiceName", "${OrdersService}" ],
+                               [ ".", "DesiredTaskCount", ".", ".", ".", "." ],
+                               [ ".", "PendingTaskCount", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "orders: CPU and memory %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/ECS", "CPUUtilization", "ClusterName", "${ClusterName}", "ServiceName", "${OrdersService}" ],
+                               [ ".", "MemoryUtilization", ".", ".", ".", "." ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "orders: healthy / unhealthy targets", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${OrdersTg}" ],
+                               [ ".", "UnHealthyHostCount", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "catalog: running vs desired tasks", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "ECS/ContainerInsights", "RunningTaskCount", "ClusterName", "${ClusterName}", "ServiceName", "${CatalogService}" ],
+                               [ ".", "DesiredTaskCount", ".", ".", ".", "." ],
+                               [ ".", "PendingTaskCount", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "catalog: CPU and memory %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/ECS", "CPUUtilization", "ClusterName", "${ClusterName}", "ServiceName", "${CatalogService}" ],
+                               [ ".", "MemoryUtilization", ".", ".", ".", "." ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "catalog: healthy / unhealthy targets", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${CatalogTg}" ],
+                               [ ".", "UnHealthyHostCount", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Aurora: ACU used and utilisation %", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "ServerlessDatabaseCapacity", "DBClusterIdentifier", "${DbCluster}", { "stat": "Average" } ],
+                               [ ".", "ACUUtilization", ".", ".", { "stat": "Average", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Aurora: connections and commit latency (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "DatabaseConnections", "DBClusterIdentifier", "${DbCluster}", { "stat": "Maximum" } ],
+                               [ ".", "CommitLatency", ".", ".", { "stat": "Average", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "DynamoDB orders: consumed capacity and throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${OrdersTable}" ],
+                               [ ".", "ConsumedWriteCapacityUnits", ".", "." ],
+                               [ ".", "ReadThrottleEvents", ".", ".", { "yAxis": "right" } ],
+                               [ ".", "WriteThrottleEvents", ".", ".", { "yAxis": "right" } ] ] } }
+            ]
+          }
+        - AlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          OrdersTg:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+          CatalogTg:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogTargetGroupFullName'
+          ClusterName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+          OrdersService:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersServiceName'
+          CatalogService:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogServiceName'
+          DbCluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+          OrdersTable:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref PlatformUnhealthyAlarm

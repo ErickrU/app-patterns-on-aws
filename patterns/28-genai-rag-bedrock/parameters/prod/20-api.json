@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "FoundationModelId", "ParameterValue": "anthropic.claude-haiku-4-5-20251001-v1:0" },
+  { "ParameterKey": "InferenceProfilePrefix", "ParameterValue": "us." },
+  { "ParameterKey": "MaxOutputTokens", "ParameterValue": "768" },
+  { "ParameterKey": "NumberOfRetrievedChunks", "ParameterValue": "8" },
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "50" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "100" },
+  { "ParameterKey": "AllowedOrigin", "ParameterValue": "https://assistant.example.com" },
+  { "ParameterKey": "WafRateLimitPer5Minutes", "ParameterValue": "600" }
+]

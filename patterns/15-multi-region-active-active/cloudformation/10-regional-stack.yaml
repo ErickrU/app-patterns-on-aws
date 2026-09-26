@@ -1,0 +1,811 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 15 Multi-Region active-active | Layer 10 - regional stack.
+  One complete, independent copy of the application per Region: regional API Gateway REST API
+  (WAF, access logs, throttling, X-Ray), Python 3.12 / arm64 Lambda handler behind an alias
+  (provisioned concurrency in prod), per-Region KMS key, SNS alarm topic, Parameter Store
+  configuration (Region role and drain switch), Secrets Manager secret replicated from the primary
+  Region, and an optional regional custom domain for Route 53 latency routing (layer 20).
+  Deploy this template in BOTH Regions with the same parameters.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Regions and data }
+        Parameters: [PrimaryRegion, SecondaryRegion, TableName]
+      - Label: { default: Lambda }
+        Parameters: [CodeRevision, MemorySizeMb, ProvisionedConcurrency]
+      - Label: { default: API Gateway }
+        Parameters: [StageName, ThrottleRateLimit, ThrottleBurstLimit, WafRateLimitPer5Minutes]
+      - Label: { default: 'Custom domain (optional, required for Route 53 routing records)' }
+        Parameters: [ApiDomainName, CertificateArn]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    Description: >-
+      Region where layer 00 (global table) and layer 20 (routing) are deployed. The stack compares
+      it with AWS::Region to decide whether it is the primary copy (which owns the replicated secret).
+  SecondaryRegion:
+    Type: String
+    Default: us-west-2
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    Description: The other Region. Used as the replica target of the application secret.
+  TableName:
+    Type: String
+    Default: ''
+    Description: >-
+      Name of the DynamoDB global table created by layer 00. Leave empty to use the convention
+      <ProjectName>-<Environment>-items. Exports do not cross Regions, so the name is passed, not imported.
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: >-
+      Bump this value every time you change the inline function code. It is written into the Lambda
+      version description, which forces CloudFormation to publish a new version and move the alias.
+      Deploy the same revision to both Regions: versions must move in lockstep.
+  MemorySizeMb:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 10240
+    Description: Memory (and proportional CPU) for the API function.
+  ProvisionedConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Pre-initialised execution environments kept warm on the alias in prod (no cold starts for this many concurrent requests).
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: API stage name (first path segment of the invoke URL). Must be identical in both Regions.
+  ThrottleRateLimit:
+    Type: Number
+    Default: 100
+    Description: Stage-level steady-state requests per second (per Region).
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 200
+    Description: Stage-level burst (token bucket size).
+  WafRateLimitPer5Minutes:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+    Description: Requests per 5 minutes from a single IP before AWS WAF starts blocking it.
+  ApiDomainName:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional custom hostname for the API, identical in both Regions (for example api.example.com).
+      Layer 20 creates the latency or failover records for it. Requires CertificateArn.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate for ApiDomainName issued in THIS Region (regional API endpoints need a regional certificate).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to this Region's alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  # The primary copy owns the resources that exist once and are replicated: the application secret.
+  IsPrimaryRegion: !Equals [!Ref AWS::Region, !Ref PrimaryRegion]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  UseDefaultTableName: !Equals [!Ref TableName, '']
+  HasCustomDomain: !And
+    - !Not [!Equals [!Ref ApiDomainName, '']]
+    - !Not [!Equals [!Ref CertificateArn, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key per Region (keys never leave their Region). It encrypts this
+  # Region's log groups, SNS topic and the primary copy of the application secret.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} regional key (${AWS::Region})'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn':
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:aws-waf-logs-${ProjectName}-${Environment}*'
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service: [sns.amazonaws.com, cloudwatch.amazonaws.com]
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-regional'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic: one per Region, so alerting keeps working when the other Region is down.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms (${AWS::Region})'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Parameter Store: per-Region configuration the application reads at runtime.
+  #   role  - primary/secondary, informational (which copy am I?)
+  #   mode  - active/draining: the drain switch. Set it to "draining" and /health returns 503, so
+  #           Route 53 (layer 20) pulls this Region out of DNS while requests already in flight
+  #           finish normally. No deployment, no code change, reversible in one CLI call.
+  # These are regional resources: the same names exist in both Regions with independent values.
+  # ---------------------------------------------------------------------------
+  RegionRoleParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/region/role'
+      Type: String
+      Value: !If [IsPrimaryRegion, primary, secondary]
+      Description: Role of this Region in the active-active pair
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+  RegionModeParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/region/mode'
+      Type: String
+      Value: active
+      AllowedPattern: '^(active|draining)$'
+      Description: active = serve traffic; draining = fail the health check so DNS stops routing here
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+  TableNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/table-name'
+      Type: String
+      Value: !If [UseDefaultTableName, !Sub '${ProjectName}-${Environment}-items', !Ref TableName]
+      Description: DynamoDB global table used by this Region's application
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # Secrets Manager: application secrets are created once in the primary Region and replicated
+  # to the secondary Region. A replica has the same name and the same value, so the code reads
+  # the secret by name from its local Region and never calls across Regions. The primary copy is
+  # encrypted with this Region's key; the replica uses the AWS managed key aws/secretsmanager in
+  # the secondary Region (a key ARN from another Region cannot be referenced from this stack).
+  # ---------------------------------------------------------------------------
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: IsPrimaryRegion
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/app-secret'
+      Description: Example application secret (signing key) replicated to the secondary Region
+      KmsKeyId: !Ref KmsKey
+      GenerateSecretString:
+        SecretStringTemplate: '{"purpose": "api-signing-key"}'
+        GenerateStringKey: value
+        PasswordLength: 48
+        ExcludePunctuation: true
+      ReplicaRegions:
+        - Region: !Ref SecondaryRegion
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Log groups are created explicitly (retention, encryption) and given to Lambda and API Gateway.
+  # ---------------------------------------------------------------------------
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/active-active/api-function'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/active-active/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  # ---------------------------------------------------------------------------
+  # IAM for the function: its local replica of the table, its Region's parameters and secret,
+  # its log group. Nothing in the other Region: a Region must be able to run on its own.
+  # ---------------------------------------------------------------------------
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-api-fn-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: api-function
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ApiFunctionLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: LocalReplicaAccess
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                # The table ARN is built from the naming convention: the same template works in
+                # both Regions and the replica is always the local one.
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Table}'
+                  - Table: !GetAtt TableNameParameter.Value
+              - Sid: ReadRegionConfiguration
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/${Environment}/*'
+              - Sid: ReadReplicatedSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectName}/${Environment}/app-secret-*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # API function. Same code in both Regions; behaviour differs only through Parameter Store.
+  # What the code demonstrates (see README, "consistency models"):
+  #   /health      real round trip to the local replica + the drain switch
+  #   POST /items  idempotent create (Idempotency-Key header + conditional put)
+  #   PUT  /items  optimistic locking with a version attribute inside a Region; across Regions
+  #                DynamoDB resolves concurrent writes last-writer-wins
+  #   X-Tenant-Id  per-entity partitioning: one tenant = one partition key = one home Region
+  # Responses carry X-Served-Region so you can see which Region answered.
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-api'
+      Description: Regional API handler - app-patterns-on-aws 15
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: !Ref MemorySizeMb
+      Timeout: 10                      # API Gateway caps integrations at 29s; fail fast well before that
+      Role: !GetAtt ApiFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ApiFunctionLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !GetAtt TableNameParameter.Value
+          MODE_PARAM: !Ref RegionModeParameter
+      Code:
+        # Inline for a self-contained pattern (4 KB limit). Real projects package code with SAM/CDK
+        # and add Lambda Powertools (Logger, Tracer, Metrics, Idempotency utility).
+        ZipFile: |
+          import json, logging, os, time, uuid
+          import boto3
+          from boto3.dynamodb.conditions import Key
+          from botocore.exceptions import ClientError
+
+          REGION = os.environ["AWS_REGION"]
+          TABLE = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          SSM = boto3.client("ssm")
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          HDR = {"Content-Type": "application/json", "X-Served-Region": REGION}
+          _mode = {"v": "active", "t": 0.0}
+
+
+          def mode():  # Region mode from Parameter Store, cached 30s
+              if time.time() - _mode["t"] > 30:
+                  try:
+                      _mode["v"] = SSM.get_parameter(Name=os.environ["MODE_PARAM"])["Parameter"]["Value"]
+                  except Exception:
+                      log.exception("ssm read failed")
+                  _mode["t"] = time.time()
+              return _mode["v"]
+
+
+          def reply(status, body=None):
+              return {"statusCode": status, "headers": HDR, "body": "" if body is None else json.dumps(body, default=str)}
+
+
+          def conflict(e):
+              return e.response["Error"]["Code"] == "ConditionalCheckFailedException"
+
+
+          def handler(event, context):
+              t0 = time.time()
+              method, route = event.get("httpMethod"), event.get("resource")
+              hdr = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+              pk = f"TENANT#{hdr.get('x-tenant-id', 'demo')}"  # one tenant = one partition = one home Region
+              sk = f"ITEM#{(event.get('pathParameters') or {}).get('id')}"
+              now = int(t0 * 1000)
+              try:
+                  body = json.loads(event.get("body") or "{}")
+                  if route == "/health":
+                      if mode() != "active":
+                          out = reply(503, {"status": mode(), "region": REGION})
+                      else:  # real round trip to the local replica
+                          TABLE.get_item(Key={"pk": "HEALTH", "sk": "PROBE"}, ConsistentRead=True)
+                          out = reply(200, {"status": "ok", "region": REGION})
+                  elif route == "/items" and method == "GET":
+                      out = reply(200, {"items": TABLE.query(KeyConditionExpression=Key("pk").eq(pk))["Items"], "region": REGION})
+                  elif route == "/items" and method == "POST":  # idempotent create
+                      key = hdr.get("idempotency-key") or str(uuid.uuid4())
+                      item = {"pk": pk, "sk": f"ITEM#{key}", "id": key, "name": body["name"], "version": 1, "updatedAt": now, "writtenIn": REGION}
+                      try:
+                          TABLE.put_item(Item=item, ConditionExpression="attribute_not_exists(pk)")
+                          out = reply(201, item)
+                      except ClientError as e:
+                          if not conflict(e):
+                              raise
+                          out = reply(200, TABLE.get_item(Key={"pk": pk, "sk": item["sk"]}).get("Item"))
+                  elif route == "/items/{id}" and method == "GET":
+                      r = TABLE.get_item(Key={"pk": pk, "sk": sk})
+                      out = reply(200, r["Item"]) if "Item" in r else reply(404, {"message": "not found"})
+                  elif route == "/items/{id}" and method == "PUT":  # optimistic locking in-Region, LWW across Regions
+                      try:
+                          r = TABLE.update_item(
+                              Key={"pk": pk, "sk": sk}, ConditionExpression="version = :v", ReturnValues="ALL_NEW",
+                              UpdateExpression="SET #n = :n, version = version + :o, updatedAt = :t, writtenIn = :r",
+                              ExpressionAttributeNames={"#n": "name"},
+                              ExpressionAttributeValues={":n": body["name"], ":v": int(body["version"]), ":o": 1, ":t": now, ":r": REGION})
+                          out = reply(200, r["Attributes"])
+                      except ClientError as e:
+                          if not conflict(e):
+                              raise
+                          out = reply(409, {"message": "version conflict"})
+                  else:
+                      out = reply(404, {"message": "no route"})
+              except (KeyError, TypeError, ValueError) as e:
+                  out = reply(400, {"message": f"bad request: {e}"})
+              except Exception:
+                  log.exception("unhandled error")
+                  out = reply(500, {"message": "internal error", "region": REGION})
+              log.info(json.dumps({"region": REGION, "method": method, "route": route, "status": out["statusCode"], "ms": round((time.time() - t0) * 1000)}))
+              return out
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Versions are immutable snapshots; changing CodeRevision publishes a new one and moves the alias.
+  ApiFunctionVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Description: !Sub 'revision ${CodeRevision}'
+  # The alias is the stable ARN API Gateway calls. Provisioned concurrency (prod) removes cold
+  # starts, which matters twice here: the Route 53 health checkers probe every 10-30 seconds and a
+  # failover doubles the traffic of the surviving Region in a few seconds.
+  ApiFunctionAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref ApiFunction
+      FunctionVersion: !GetAtt ApiFunctionVersion.Version
+      Name: live
+      ProvisionedConcurrencyConfig: !If
+        - IsProd
+        - ProvisionedConcurrentExecutions: !Ref ProvisionedConcurrency
+        - !Ref AWS::NoValue
+  ApiFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunctionAlias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
+
+  # ---------------------------------------------------------------------------
+  # API Gateway REST API, REGIONAL endpoint. Regional (not edge-optimised) because the routing
+  # layer decides which Region a client reaches: Route 53 latency records, or CloudFront with
+  # origin failover, both in layer 20. An edge-optimised endpoint would add its own CloudFront
+  # distribution per Region and hide the Region from the health checks.
+  # ---------------------------------------------------------------------------
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api'
+      Description: !Sub 'Active-active regional API (${AWS::Region}) - app-patterns-on-aws 15'
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      MinimumCompressionSize: 1024
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  HealthResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: health
+  ItemsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: items
+  ItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref ItemsResource
+      PathPart: '{id}'
+
+  # GET /health: unauthenticated on purpose. Route 53 health checkers and the observability canary
+  # call it; it must answer 200 only when this Region can really serve (see the function code).
+  HealthGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref HealthResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+  # The /items routes are the demonstration data API. They are open like the lab API in pattern 02
+  # before Cognito is added: put a Cognito or IAM authoriser in front before real use (README,
+  # Security controls).
+  ItemsGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+  ItemsPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+  ItemGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+  ItemPut:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: PUT
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  # A Deployment is a snapshot of the API. CloudFormation only creates a new one when the logical
+  # id changes, so after adding or changing methods rename this resource (ApiDeployment2, ...).
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [HealthGet, ItemsGet, ItemsPost, ItemGet, ItemPut]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: !Sub 'revision ${CodeRevision}'
+
+  # API Gateway needs an account-level role to write logs to CloudWatch. This setting is a singleton
+  # per account and Region: if another stack already manages it, remove this resource and the
+  # DependsOn below.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      Description: !Sub '${Environment} stage in ${AWS::Region}'
+      TracingEnabled: true
+      # One JSON line per request. The Region is implicit (the log group is regional) but the
+      # line carries the integration latency, which is the number to compare between Regions.
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime",
+          "method":"$context.httpMethod","path":"$context.path","status":"$context.status",
+          "latency":"$context.responseLatency","integrationLatency":"$context.integrationLatency",
+          "integrationStatus":"$context.integrationStatus","error":"$context.error.message",
+          "wafStatus":"$context.wafResponseCode","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true
+          LoggingLevel: !If [IsProd, ERROR, INFO]
+          DataTraceEnabled: false                     # never log full request/response bodies
+          ThrottlingRateLimit: !Ref ThrottleRateLimit
+          ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Optional custom domain. API Gateway regional custom domains are per Region: the SAME hostname
+  # is configured in both Regions, each with a certificate from its own Region, and Route 53
+  # (layer 20) decides which Region a resolver is sent to. Without it the API is reachable on the
+  # execute-api hostname of each Region, which is enough for the health checks and the lab.
+  # ---------------------------------------------------------------------------
+  ApiCustomDomain:
+    Type: AWS::ApiGateway::DomainName
+    Condition: HasCustomDomain
+    Properties:
+      DomainName: !Ref ApiDomainName
+      RegionalCertificateArn: !Ref CertificateArn
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      SecurityPolicy: TLS_1_2
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ApiBasePathMapping:
+    Type: AWS::ApiGateway::BasePathMapping
+    Condition: HasCustomDomain
+    Properties:
+      DomainName: !Ref ApiCustomDomain
+      RestApiId: !Ref RestApi
+      Stage: !Ref ApiStage
+
+  # ---------------------------------------------------------------------------
+  # AWS WAF (regional) in front of the stage: rate limit per IP and the IP reputation list.
+  # Count mode in dev so you can see what would be blocked; block mode in prod.
+  # ---------------------------------------------------------------------------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-api-acl'
+      Description: Rate limiting and IP reputation for the regional API
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-api-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimitPer5Minutes
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSet
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RestApi}/stages/${ApiStage}'
+      WebACLArn: !GetAtt WebAcl.Arn
+  # WAF logs go to CloudWatch Logs. The log group name MUST start with aws-waf-logs-.
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub 'aws-waf-logs-${ProjectName}-${Environment}'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  WafLoggingConfiguration:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs:
+        - !GetAtt WafLogGroup.Arn
+      RedactedFields:
+        - SingleHeader: { Name: authorization }
+
+Outputs:
+  RegionRole:
+    Description: primary or secondary
+    Value: !If [IsPrimaryRegion, primary, secondary]
+  ApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiId'
+  ApiStageName:
+    Value: !Ref StageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiStageName'
+  ApiDomainName:
+    Description: Regional execute-api hostname (target of the Route 53 health check for this Region)
+    Value: !Sub '${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiDomainName'
+  ApiUrl:
+    Description: Invoke URL of the stage in this Region
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiUrl'
+  HealthUrl:
+    Description: Health endpoint of this Region
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}/health'
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+  ApiFunctionAliasArn:
+    Value: !Ref ApiFunctionAlias
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionAliasArn'
+  TableNameInUse:
+    Value: !GetAtt TableNameParameter.Value
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableNameInUse'
+  RegionModeParameterName:
+    Description: Set to "draining" to fail this Region's health check (aws ssm put-parameter --overwrite)
+    Value: !Ref RegionModeParameter
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RegionModeParameterName'
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  WebAclArn:
+    Value: !GetAtt WebAcl.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-WebAclArn'
+  CustomDomainRegionalDomainName:
+    Description: Alias target for Route 53 records (empty when no custom domain)
+    Value: !If [HasCustomDomain, !GetAtt ApiCustomDomain.RegionalDomainName, 'none']
+  CustomDomainRegionalHostedZoneId:
+    Description: Alias hosted zone id for Route 53 records (empty when no custom domain)
+    Value: !If [HasCustomDomain, !GetAtt ApiCustomDomain.RegionalHostedZoneId, 'none']

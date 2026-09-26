@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "FindingsEmail", "ParameterValue": "security-oncall@example.com" },
+  { "ParameterKey": "GuardDutySeverityThreshold", "ParameterValue": "7" },
+  { "ParameterKey": "EnableAutoIsolation", "ParameterValue": "true" },
+  { "ParameterKey": "EnableMacie", "ParameterValue": "true" }
+]

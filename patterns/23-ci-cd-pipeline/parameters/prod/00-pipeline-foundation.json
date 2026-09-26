@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "SourceProviderType", "ParameterValue": "GitHub" },
+  { "ParameterKey": "NotificationEmail", "ParameterValue": "release-managers@example.com" },
+  { "ParameterKey": "EnforceBoundaryOnCreatedRoles", "ParameterValue": "true" },
+  { "ParameterKey": "GitHubRepository", "ParameterValue": "REPLACE-WITH-ORG/app-patterns-on-aws" }
+]

@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "ProvisionedConcurrency", "ParameterValue": "5" },
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "1000" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "2000" },
+  { "ParameterKey": "WafRateLimitPer5Minutes", "ParameterValue": "5000" },
+  { "ParameterKey": "ApiDomainName", "ParameterValue": "api.example.com" }
+]

@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "UserPoolTier", "ParameterValue": "PLUS" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" }
+]

@@ -1,0 +1,793 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 22 Cost optimization | Layer 00 - governance and visibility.
+  FinOps SNS topic and KMS key, AWS Budgets (monthly cost budget with 80% / 100% / forecast
+  alerts, an environment budget, a usage budget) with an optional budget action that attaches a
+  deny policy to the developer role when the dev budget is exhausted, Cost Anomaly Detection
+  (per-service monitor + immediate SNS alerts), a Cost Category that maps tags to teams, AWS Config
+  recorder and rules that enforce cost-allocation tags, the classic EstimatedCharges billing alarm
+  (us-east-1) and an optional CUR 2.0 data export to S3 for Athena-based chargeback.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Budgets }
+        Parameters: [MonthlyBudgetUsd, EnvironmentBudgetUsd, Ec2RunningHoursBudget, FinOpsEmail, EnableBudgetAction]
+      - Label: { default: Anomaly detection }
+        Parameters: [AnomalyAbsoluteThresholdUsd, AnomalyPercentThreshold]
+      - Label: { default: AWS Config }
+        Parameters: [ConfigSetup]
+      - Label: { default: Cost and usage data export (optional) }
+        Parameters: [CreateCostExport]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 500
+    MinValue: 1
+    Description: Monthly cost budget for the whole account (USD). Alerts at 80% actual, 100% actual and 100% forecasted.
+  EnvironmentBudgetUsd:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    Description: >-
+      Monthly cost budget (USD) for resources tagged Environment=<Environment>. Requires the
+      Environment tag to be activated as a cost allocation tag (see README). The optional budget
+      action fires on this budget.
+  Ec2RunningHoursBudget:
+    Type: Number
+    Default: 1500
+    MinValue: 1
+    Description: Usage budget example - EC2 running hours per month (2 instances x 730 h = 1,460 h).
+  FinOpsEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the FinOps topic (budgets, anomalies, billing alarm). Leave empty to skip.
+  EnableBudgetAction:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      When true, exceeding 100% of the environment budget attaches a deny-expensive-resources policy
+      to the sample developer role (automatic approval). Off by default so a lab deployment never
+      locks anyone out; turn it on in non-prod accounts.
+  AnomalyAbsoluteThresholdUsd:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: Minimum total impact (USD) of a cost anomaly before an alert is sent.
+  AnomalyPercentThreshold:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Minimum impact of an anomaly as a percentage of the expected spend before an alert is sent (combined with the absolute threshold using OR).
+  ConfigSetup:
+    Type: String
+    Default: recorder-and-rules
+    AllowedValues: [none, rules, recorder-and-rules]
+    Description: >-
+      recorder-and-rules creates an AWS Config recorder limited to cost-relevant resource types plus
+      the rules (fresh account). Choose rules if the account already records configuration (Control
+      Tower, pattern 20). Choose none to skip AWS Config entirely.
+  CreateCostExport:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create an S3 bucket and a CUR 2.0 data export (hourly, resource ids, Parquet) for Athena and
+      QuickSight chargeback. Only created when deploying in us-east-1 (the export service lives there).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+  HasFinOpsEmail: !Not [!Equals [!Ref FinOpsEmail, '']]
+  BudgetAction: !Equals [!Ref EnableBudgetAction, 'true']
+  CreateRecorder: !Equals [!Ref ConfigSetup, recorder-and-rules]
+  CreateRules: !Not [!Equals [!Ref ConfigSetup, none]]
+  CostExport: !And [!Condition IsUsEast1, !Equals [!Ref CreateCostExport, 'true']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS key and FinOps topic. Budgets, Cost Anomaly Detection, CloudWatch alarms and EventBridge
+  # all publish to the same topic; the e-mail (or chat / ticketing) subscription lives once.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} cost optimization key (topics, exports, database)'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # Services that publish to the encrypted topic need to generate data keys.
+          - Sid: AllowTopicPublishers
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - budgets.amazonaws.com
+                - costalerts.amazonaws.com   # Cost Anomaly Detection
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-cost'
+      TargetKeyId: !Ref KmsKey
+
+  FinOpsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-finops'
+      DisplayName: !Sub '${ProjectName} ${Environment} FinOps'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+  FinOpsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref FinOpsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowBudgets
+            Effect: Allow
+            Principal: { Service: budgets.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref FinOpsTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:budgets::${AWS::AccountId}:*' }
+          - Sid: AllowCostAnomalyDetection
+            Effect: Allow
+            Principal: { Service: costalerts.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref FinOpsTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          - Sid: AllowCloudWatchAndEventBridge
+            Effect: Allow
+            Principal:
+              Service: [cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref FinOpsTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  FinOpsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasFinOpsEmail
+    Properties:
+      TopicArn: !Ref FinOpsTopic
+      Protocol: email
+      Endpoint: !Ref FinOpsEmail
+
+  # ---------------------------------------------------------------------------
+  # AWS Budgets. A budget is a threshold with notifications; three of them show the three shapes:
+  #   1. account-wide cost budget: 80% actual (heads-up), 100% actual (over), 100% forecast (early)
+  #   2. environment cost budget filtered by tag: the one an action can enforce
+  #   3. usage budget: hours, not dollars, so it keeps working when prices or discounts change
+  # ---------------------------------------------------------------------------
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${ProjectName}-${Environment}-monthly-cost'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+        CostTypes:
+          IncludeCredit: false      # credits hide real spend; budget the gross number
+          IncludeRefund: false
+          IncludeDiscount: true
+          UseAmortized: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref FinOpsTopic }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref FinOpsTopic }
+        - Notification:
+            # Forecasts need about 5 weeks of history; until then this notification stays quiet.
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref FinOpsTopic }
+
+  EnvironmentCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${ProjectName}-${Environment}-environment-cost'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref EnvironmentBudgetUsd
+          Unit: USD
+        # Tag filters use the "user:" prefix. The tag must be activated as a cost allocation tag
+        # first (aws ce update-cost-allocation-tags-status), otherwise the filter matches nothing.
+        CostFilters:
+          TagKeyValue:
+            - !Sub 'user:Environment$${Environment}'
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref FinOpsTopic }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref FinOpsTopic }
+
+  Ec2UsageBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${ProjectName}-${Environment}-ec2-running-hours'
+        BudgetType: USAGE
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref Ec2RunningHoursBudget
+          Unit: Hrs
+        CostFilters:
+          UsageTypeGroup:
+            - 'EC2: Running Hours'
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 90
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref FinOpsTopic }
+
+  # ---------------------------------------------------------------------------
+  # Budget action (optional). When the environment budget passes 100%, Budgets attaches a deny
+  # policy to the developer role: existing resources keep running, but nothing new and expensive
+  # can be created until the policy is detached (automatically at the start of the next period, or
+  # by hand). The developer role here is a stand-in for the role your engineers actually assume.
+  # ---------------------------------------------------------------------------
+  DeveloperRole:
+    Type: AWS::IAM::Role
+    Condition: BudgetAction
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-developer'
+      Description: Sample role engineers assume in this environment; target of the budget action
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: sts:AssumeRole
+            Condition:
+              Bool: { 'aws:MultiFactorAuthPresent': 'true' }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  DenyExpensiveResourcesPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: BudgetAction
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-budget-exceeded-deny'
+      Description: Attached by AWS Budgets when the environment budget is exhausted - blocks new spend, not running workloads
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyNewCompute
+            Effect: Deny
+            Action:
+              - ec2:RunInstances
+              - ec2:StartInstances
+              - ec2:CreateVolume
+              - ec2:AllocateAddress
+              - ec2:CreateNatGateway
+              - autoscaling:UpdateAutoScalingGroup
+              - rds:CreateDBInstance
+              - rds:CreateDBCluster
+              - rds:ModifyDBInstance
+              - rds:RestoreDBInstanceFromDBSnapshot
+              - redshift:CreateCluster
+              - elasticache:CreateCacheCluster
+              - elasticache:CreateReplicationGroup
+              - eks:CreateCluster
+              - eks:CreateNodegroup
+              - sagemaker:CreateNotebookInstance
+              - sagemaker:CreateEndpoint
+            Resource: '*'   # a deny must cover every resource to be effective
+  BudgetActionRole:
+    Type: AWS::IAM::Role
+    Condition: BudgetAction
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-budget-action'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: budgets.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: attach-deny-policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
+                Resource: !GetAtt DeveloperRole.Arn
+                Condition:
+                  ArnEquals: { 'iam:PolicyARN': !Ref DenyExpensiveResourcesPolicy }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EnvironmentBudgetAction:
+    Type: AWS::Budgets::BudgetsAction
+    Condition: BudgetAction
+    Properties:
+      BudgetName: !Sub '${ProjectName}-${Environment}-environment-cost'
+      ActionType: APPLY_IAM_POLICY
+      NotificationType: ACTUAL
+      ApprovalModel: AUTOMATIC   # MANUAL sends an approval request instead; use it in shared accounts
+      ActionThreshold:
+        Type: PERCENTAGE
+        Value: 100
+      ExecutionRoleArn: !GetAtt BudgetActionRole.Arn
+      Definition:
+        IamActionDefinition:
+          PolicyArn: !Ref DenyExpensiveResourcesPolicy
+          Roles: [!Ref DeveloperRole]
+      Subscribers:
+        - { Type: SNS, Address: !Ref FinOpsTopic }
+    DependsOn: EnvironmentCostBudget
+
+  # ---------------------------------------------------------------------------
+  # Cost Anomaly Detection: machine learning on the daily spend of every service. A budget tells
+  # you when you pass a line; anomaly detection tells you when spend *changes shape* (a forgotten
+  # load test, a NAT gateway suddenly moving terabytes) days before the budget would.
+  # ---------------------------------------------------------------------------
+  ServiceAnomalyMonitor:
+    Type: AWS::CE::AnomalyMonitor
+    Properties:
+      MonitorName: !Sub '${ProjectName}-${Environment}-services'
+      MonitorType: DIMENSIONAL
+      MonitorDimension: SERVICE   # one model per AWS service; TAG / COST_CATEGORY monitors are the per-team variant
+      ResourceTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AnomalySubscription:
+    Type: AWS::CE::AnomalySubscription
+    Properties:
+      SubscriptionName: !Sub '${ProjectName}-${Environment}-anomalies'
+      MonitorArnList: [!Ref ServiceAnomalyMonitor]
+      Frequency: IMMEDIATE   # IMMEDIATE requires SNS; DAILY / WEEKLY digests require e-mail
+      # Alert when the anomaly costs at least X USD OR is at least Y% above the expected spend.
+      ThresholdExpression: !Sub |
+        {"Or": [
+          {"Dimensions": {"Key": "ANOMALY_TOTAL_IMPACT_ABSOLUTE", "MatchOptions": ["GREATER_THAN_OR_EQUAL"], "Values": ["${AnomalyAbsoluteThresholdUsd}"]}},
+          {"Dimensions": {"Key": "ANOMALY_TOTAL_IMPACT_PERCENTAGE", "MatchOptions": ["GREATER_THAN_OR_EQUAL"], "Values": ["${AnomalyPercentThreshold}"]}}
+        ]}
+      Subscribers:
+        - { Type: SNS, Address: !Ref FinOpsTopic }
+      ResourceTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Cost Category: a billing-side grouping that Cost Explorer, Budgets and the CUR all understand.
+  # Rules map tags (or accounts, services) to a team; anything unmatched lands in "unallocated",
+  # which is the number the FinOps review tries to drive to zero.
+  # ---------------------------------------------------------------------------
+  TeamCostCategory:
+    Type: AWS::CE::CostCategory
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-team'
+      RuleVersion: CostCategoryExpression.v1
+      DefaultValue: unallocated
+      Rules: !Sub |
+        [
+          {"Value": "platform", "Rule": {"Tags": {"Key": "Owner", "Values": ["platform", "sre"], "MatchOptions": ["EQUALS"]}}},
+          {"Value": "data", "Rule": {"Tags": {"Key": "Owner", "Values": ["data", "analytics"], "MatchOptions": ["EQUALS"]}}},
+          {"Value": "product", "Rule": {"Tags": {"Key": "Owner", "Values": ["product"], "MatchOptions": ["EQUALS"]}}},
+          {"Value": "shared-services", "Rule": {"Dimensions": {"Key": "SERVICE", "Values": ["AWS Config", "AWS CloudTrail", "AWS Key Management Service", "Amazon GuardDuty", "AWS Security Hub"], "MatchOptions": ["EQUALS"]}}},
+          {"Value": "${ProjectName}", "Rule": {"Tags": {"Key": "Project", "Values": ["${ProjectName}"], "MatchOptions": ["EQUALS"]}}}
+        ]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # AWS Config: records configuration items and evaluates rules. Recording is limited to the
+  # resource types the cost rules look at (Config bills USD 0.003 per configuration item recorded,
+  # so "record everything" in a busy account is itself a cost problem). The required-tags rule is
+  # what makes cost allocation possible at all: no tags, no chargeback.
+  # ---------------------------------------------------------------------------
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateRecorder
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-config-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-history
+            Status: Enabled
+            ExpirationInDays: !If [IsProd, 730, 365]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateRecorder
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowConfigBucketChecks
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: [s3:GetBucketAcl, s3:ListBucket]
+            Resource: !GetAtt ConfigBucket.Arn
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          - Sid: AllowConfigWrite
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${ConfigBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+                's3:x-amz-acl': bucket-owner-full-control
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ConfigBucket.Arn, !Sub '${ConfigBucket.Arn}/*']
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRecorder
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-config-recorder'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWS_ConfigRole'
+      Policies:
+        - PolicyName: deliver-to-bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${ConfigBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+                Condition:
+                  StringEquals: { 's3:x-amz-acl': bucket-owner-full-control }
+              - Effect: Allow
+                Action: s3:GetBucketAcl
+                Resource: !GetAtt ConfigBucket.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: CreateRecorder
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-cost'
+      RoleARN: !GetAtt ConfigRole.Arn
+      RecordingGroup:
+        AllSupported: false
+        IncludeGlobalResourceTypes: false
+        ResourceTypes:
+          - AWS::EC2::Instance
+          - AWS::EC2::Volume
+          - AWS::EC2::EIP
+          - AWS::EC2::NatGateway
+          - AWS::RDS::DBInstance
+          - AWS::S3::Bucket
+          - AWS::DynamoDB::Table
+          - AWS::Lambda::Function
+          - AWS::ElasticLoadBalancingV2::LoadBalancer
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Condition: CreateRecorder
+    DependsOn: ConfigRecorder   # PutDeliveryChannel is rejected while no recorder exists
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-cost'
+      S3BucketName: !Ref ConfigBucket
+      ConfigSnapshotDeliveryProperties:
+        DeliveryFrequency: TwentyFour_Hours
+
+  # Rules only depend on the recorder when this template creates it; with ConfigSetup=rules the
+  # account's existing recorder evaluates them.
+  RequiredTagsRule:
+    Type: AWS::Config::ConfigRule
+    Condition: CreateRules
+    DependsOn: ConfigRecorderDependency
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-required-cost-tags'
+      Description: Resources must carry the four cost allocation tags (Project, Environment, Owner, CostCenter)
+      Source:
+        Owner: AWS
+        SourceIdentifier: REQUIRED_TAGS
+      InputParameters:
+        tag1Key: Project
+        tag2Key: Environment
+        tag2Value: dev,staging,prod
+        tag3Key: Owner
+        tag4Key: CostCenter
+      Scope:
+        ComplianceResourceTypes:
+          - AWS::EC2::Instance
+          - AWS::EC2::Volume
+          - AWS::RDS::DBInstance
+          - AWS::S3::Bucket
+          - AWS::DynamoDB::Table
+          - AWS::Lambda::Function
+          - AWS::ElasticLoadBalancingV2::LoadBalancer
+  UnattachedEipRule:
+    Type: AWS::Config::ConfigRule
+    Condition: CreateRules
+    DependsOn: ConfigRecorderDependency
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-eip-attached'
+      Description: Elastic IPs that are allocated but not attached cost money for nothing
+      Source:
+        Owner: AWS
+        SourceIdentifier: EIP_ATTACHED
+      Scope:
+        ComplianceResourceTypes: [AWS::EC2::EIP]
+
+  # A wait-condition handle is a free, no-op resource; it exists only so the rules can declare a
+  # DependsOn that resolves to the recorder when it is created here and to nothing otherwise.
+  ConfigRecorderDependency:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      RecorderCreatedHere: !If [CreateRecorder, !Ref ConfigRecorder, 'existing-recorder']
+      DeliveryChannel: !If [CreateRecorder, !Ref ConfigDeliveryChannel, 'existing-channel']
+
+  # ---------------------------------------------------------------------------
+  # The classic billing alarm. AWS/Billing EstimatedCharges exists only in us-east-1 (enable
+  # "receive billing alerts" in the Billing preferences once). Slower than Budgets (updates a few
+  # times a day) but it is a CloudWatch metric, so it works with composite alarms and dashboards.
+  # ---------------------------------------------------------------------------
+  EstimatedChargesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-estimated-charges'
+      AlarmDescription: Month-to-date estimated charges for the account passed the monthly budget
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions:
+        - { Name: Currency, Value: USD }
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: !Ref MonthlyBudgetUsd
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref FinOpsTopic]
+
+  # ---------------------------------------------------------------------------
+  # CUR 2.0 data export (optional, us-east-1). Hourly, resource-level cost and usage lines in
+  # Parquet: the raw material for chargeback in Athena / QuickSight (the Cloud Intelligence
+  # Dashboards build on exactly this).
+  # ---------------------------------------------------------------------------
+  CostExportBucket:
+    Type: AWS::S3::Bucket
+    Condition: CostExport
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-cur-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-old-reports
+            Status: Enabled
+            Transitions:
+              - { StorageClass: STANDARD_IA, TransitionInDays: 90 }
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+  CostExportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CostExport
+    Properties:
+      Bucket: !Ref CostExportBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowDataExportsDelivery
+            Effect: Allow
+            Principal:
+              Service: [billingreports.amazonaws.com, bcm-data-exports.amazonaws.com]
+            Action: [s3:PutObject, s3:GetBucketPolicy]
+            Resource: [!GetAtt CostExportBucket.Arn, !Sub '${CostExportBucket.Arn}/*']
+            Condition:
+              StringLike:
+                'aws:SourceAccount': !Ref AWS::AccountId
+                'aws:SourceArn':
+                  - !Sub 'arn:${AWS::Partition}:cur:us-east-1:${AWS::AccountId}:definition/*'
+                  - !Sub 'arn:${AWS::Partition}:bcm-data-exports:us-east-1:${AWS::AccountId}:export/*'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt CostExportBucket.Arn, !Sub '${CostExportBucket.Arn}/*']
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  CostAndUsageExport:
+    Type: AWS::BCMDataExports::Export
+    Condition: CostExport
+    DependsOn: CostExportBucketPolicy
+    Properties:
+      Export:
+        Name: !Sub '${ProjectName}-${Environment}-cur2'
+        Description: CUR 2.0 hourly with resource ids for chargeback (Athena / QuickSight)
+        DataQuery:
+          # Column names are case-sensitive; MAP columns (resource_tags, cost_category) are kept whole.
+          QueryStatement: >-
+            SELECT bill_billing_period_start_date, bill_payer_account_id, line_item_usage_account_id,
+            line_item_line_item_type, line_item_usage_start_date, line_item_product_code,
+            product_servicecode, product_region_code, product_product_family, line_item_usage_type,
+            line_item_operation, line_item_resource_id, line_item_usage_amount, pricing_unit,
+            pricing_term, line_item_unblended_cost, savings_plan_savings_plan_a_r_n,
+            reservation_reservation_a_r_n, resource_tags, cost_category
+            FROM COST_AND_USAGE_REPORT
+          TableConfigurations:
+            COST_AND_USAGE_REPORT:
+              TIME_GRANULARITY: HOURLY
+              INCLUDE_RESOURCES: 'TRUE'
+              INCLUDE_SPLIT_COST_ALLOCATION_DATA: 'FALSE'
+              INCLUDE_MANUAL_DISCOUNT_COMPATIBILITY: 'FALSE'
+        DestinationConfigurations:
+          S3Destination:
+            S3Bucket: !Ref CostExportBucket
+            S3Prefix: cur2
+            S3Region: !Ref AWS::Region
+            S3OutputConfigurations:
+              Format: PARQUET
+              Compression: PARQUET
+              OutputType: CUSTOM
+              Overwrite: OVERWRITE_REPORT   # one file set per billing period, refreshed in place
+        RefreshCadence:
+          Frequency: SYNCHRONOUS
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: FinOps topic (budgets, anomalies, billing and waste alarms)
+    Value: !Ref FinOpsTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MonthlyBudgetName:
+    Value: !Sub '${ProjectName}-${Environment}-monthly-cost'
+  AnomalyMonitorArn:
+    Value: !Ref ServiceAnomalyMonitor
+  CostCategoryArn:
+    Value: !GetAtt TeamCostCategory.Arn
+  ConfigRecorderName:
+    Value: !If [CreateRecorder, !Ref ConfigRecorder, 'not-created-here']
+  ConfigRulesEnabled:
+    Description: Layer 20 reads this to decide whether to create its own Config rules
+    Value: !If [CreateRules, 'true', 'false']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConfigRulesEnabled'
+  DeveloperRoleArn:
+    Description: Role the budget action locks down (only when EnableBudgetAction=true)
+    Value: !If [BudgetAction, !GetAtt DeveloperRole.Arn, 'disabled']
+  CostExportBucketName:
+    Value: !If [CostExport, !Ref CostExportBucket, 'disabled']

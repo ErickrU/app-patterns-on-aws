@@ -1,0 +1,456 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 22 Cost optimization | Layer 20 - storage and data.
+  S3 bucket with Intelligent-Tiering (archive tiers) and lifecycle rules by prefix and by tag,
+  S3 Storage Lens configuration (free metrics, optional advanced cost metrics to CloudWatch),
+  Amazon Data Lifecycle Manager policy for EBS snapshots with retention, AWS Config rules for waste
+  (unattached volumes, long-stopped instances, buckets without lifecycle), a CloudWatch log group in
+  the Infrequent Access class with retention, a DynamoDB table (on-demand in dev, provisioned with
+  auto scaling in prod) and a free DynamoDB gateway endpoint.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Storage }
+        Parameters: [StorageLensAdvancedMetrics, SnapshotRetentionDaysProd]
+      - Label: { default: Governance }
+        Parameters: [EnableConfigRules, StoppedInstanceAllowedDays]
+      - Label: { default: DynamoDB (prod provisioned capacity) }
+        Parameters: [TableMinReadCapacity, TableMaxReadCapacity, TableMinWriteCapacity, TableMaxWriteCapacity]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  StorageLensAdvancedMetrics:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Enable Storage Lens advanced metrics (activity, cost optimization, prefix-level) and publish
+      them to CloudWatch. Free metrics are always on. Advanced costs USD 0.20 per million objects
+      monitored per month; worth it above a few hundred million objects.
+  SnapshotRetentionDaysProd:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 1000
+    Description: Daily EBS snapshots kept in prod (dev keeps 7). Snapshots are incremental; retention drives most of the cost.
+  EnableConfigRules:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create the waste-detection AWS Config rules. Requires a configuration recorder (layer 00 creates one unless ConfigSetup=none there).
+  StoppedInstanceAllowedDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Days an EC2 instance may stay stopped before the Config rule flags it (stopped instances still pay for EBS and Elastic IPs).
+  TableMinReadCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 1
+  TableMaxReadCapacity:
+    Type: Number
+    Default: 100
+    MinValue: 1
+  TableMinWriteCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 1
+  TableMaxWriteCapacity:
+    Type: Number
+    Default: 100
+    MinValue: 1
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  AdvancedLens: !Equals [!Ref StorageLensAdvancedMetrics, 'true']
+  ConfigRules: !Equals [!Ref EnableConfigRules, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # S3 data bucket. Two mechanisms, two jobs:
+  #   * Intelligent-Tiering (a storage class): S3 watches each object and moves it between
+  #     frequent / infrequent / archive-instant tiers on its own; the *configuration* below adds
+  #     the opt-in Archive Access (90 d) and Deep Archive Access (180 d) tiers for data you can
+  #     wait hours to read back. Right when you cannot predict access patterns.
+  #   * Lifecycle rules (time-based transitions and expiry): right when you *can* predict them
+  #     (logs, exports, temporary files).
+  # ---------------------------------------------------------------------------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-data-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true   # S3 Bucket Keys: ~99% fewer KMS requests, which are billed per call
+      VersioningConfiguration:
+        Status: Enabled
+      IntelligentTieringConfigurations:
+        # Objects under datasets/ that are already in the INTELLIGENT_TIERING class (see the
+        # lifecycle rule below) may descend to the archive tiers after 90 / 180 days without access.
+        - Id: datasets-archive-tiers
+          Status: Enabled
+          Prefix: datasets/
+          Tierings:
+            - { AccessTier: ARCHIVE_ACCESS, Days: 90 }
+            - { AccessTier: DEEP_ARCHIVE_ACCESS, Days: 180 }
+      LifecycleConfiguration:
+        Rules:
+          # Unknown access pattern: hand the objects to Intelligent-Tiering on day 0. Objects
+          # smaller than 128 KB are excluded because Intelligent-Tiering does not tier them anyway.
+          - Id: datasets-to-intelligent-tiering
+            Status: Enabled
+            Prefix: datasets/
+            ObjectSizeGreaterThan: 131072
+            Transitions:
+              - { StorageClass: INTELLIGENT_TIERING, TransitionInDays: 0 }
+          # Known access pattern (logs and exports are read for a month, kept for a year):
+          # Standard -> Standard-IA at 30 d -> Glacier Flexible Retrieval at 90 d -> deleted at 365 d.
+          - Id: logs-tier-and-expire
+            Status: Enabled
+            Prefix: logs/
+            Transitions:
+              - { StorageClass: STANDARD_IA, TransitionInDays: 30 }
+              - { StorageClass: GLACIER, TransitionInDays: 90 }
+            ExpirationInDays: !If [IsProd, 730, 365]
+          # Tag-based rule: anything tagged Retention=short (scratch files, test fixtures) disappears
+          # after 14 days wherever it lives in the bucket.
+          - Id: short-retention-by-tag
+            Status: Enabled
+            TagFilters:
+              - { Key: Retention, Value: short }
+            ExpirationInDays: 14
+          # Housekeeping that applies to every object: old versions and abandoned multipart uploads
+          # are the two most common sources of "why is this bucket so big".
+          - Id: housekeeping
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+              NewerNoncurrentVersions: 3   # keep the last 3 versions regardless of age
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+            ExpiredObjectDeleteMarker: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Owner, Value: data }
+        - { Key: CostCenter, Value: CC-2000 }
+        - { Key: Pattern, Value: 22-cost-optimization }
+        - { Key: ManagedBy, Value: cloudformation }
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt DataBucket.Arn, !Sub '${DataBucket.Arn}/*']
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # S3 Storage Lens: account-wide storage analytics (bytes by storage class, object counts,
+  # incomplete multipart uploads, noncurrent versions, buckets without lifecycle rules). The free
+  # tier answers "where is my storage bill going"; advanced metrics add activity and cost
+  # optimisation recommendations per prefix and can publish to CloudWatch for alarms.
+  # ---------------------------------------------------------------------------
+  StorageLens:
+    Type: AWS::S3::StorageLens
+    Properties:
+      StorageLensConfiguration:
+        Id: !Sub '${ProjectName}-${Environment}-lens'
+        IsEnabled: true
+        AccountLevel:
+          ActivityMetrics: { IsEnabled: !If [AdvancedLens, true, false] }
+          AdvancedCostOptimizationMetrics: { IsEnabled: !If [AdvancedLens, true, false] }
+          AdvancedDataProtectionMetrics: { IsEnabled: false }
+          DetailedStatusCodesMetrics: { IsEnabled: false }
+          BucketLevel:
+            ActivityMetrics: { IsEnabled: !If [AdvancedLens, true, false] }
+            AdvancedCostOptimizationMetrics: { IsEnabled: !If [AdvancedLens, true, false] }
+            PrefixLevel: !If
+              - AdvancedLens
+              - StorageMetrics:
+                  IsEnabled: true
+                  SelectionCriteria:
+                    Delimiter: '/'
+                    MaxDepth: 3
+                    MinStorageBytesPercentage: 1   # only prefixes holding at least 1% of the bucket
+              - !Ref AWS::NoValue
+        DataExport:
+          CloudWatchMetrics:
+            IsEnabled: !If [AdvancedLens, true, false]   # CloudWatch publishing is an advanced-tier feature
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+
+  # ---------------------------------------------------------------------------
+  # EBS snapshots with Amazon Data Lifecycle Manager: daily snapshots of every volume tagged
+  # Backup=daily (the worker volumes from layer 10), retained 7 / 30 days, tags copied so
+  # snapshots stay attributable in the bill. Snapshots are incremental: retention, not frequency,
+  # drives the cost. Old snapshots of deleted volumes are the classic orphaned spend; a policy
+  # with a retain count cannot produce them.
+  # ---------------------------------------------------------------------------
+  DlmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-dlm'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dlm.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SnapshotLifecyclePolicy:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment}: daily EBS snapshots of volumes tagged Backup=daily'
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt DlmRole.Arn
+      PolicyDetails:
+        PolicyType: EBS_SNAPSHOT_MANAGEMENT
+        ResourceTypes: [VOLUME]
+        TargetTags:
+          - { Key: Backup, Value: daily }
+        Schedules:
+          - Name: daily
+            CopyTags: true
+            TagsToAdd:
+              - { Key: CreatedBy, Value: dlm }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+            CreateRule:
+              Interval: 24
+              IntervalUnit: HOURS
+              Times: ['03:00']
+            RetainRule:
+              Count: !If [IsProd, !Ref SnapshotRetentionDaysProd, 7]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+
+  # ---------------------------------------------------------------------------
+  # AWS Config rules for waste. Findings show up in the Config console and as EventBridge
+  # compliance-change events (layer 30 forwards NON_COMPLIANT ones to the FinOps topic).
+  # ---------------------------------------------------------------------------
+  UnattachedVolumesRule:
+    Type: AWS::Config::ConfigRule
+    Condition: ConfigRules
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-ebs-volume-in-use'
+      Description: EBS volumes must be attached to an instance (an unattached gp3 volume costs USD 0.08/GB-month for nothing)
+      Source:
+        Owner: AWS
+        SourceIdentifier: EC2_VOLUME_INUSE_CHECK
+      InputParameters:
+        deleteOnTermination: 'true'   # also flag attached volumes that would survive their instance
+      Scope:
+        ComplianceResourceTypes: [AWS::EC2::Volume]
+  StoppedInstancesRule:
+    Type: AWS::Config::ConfigRule
+    Condition: ConfigRules
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-ec2-stopped-too-long'
+      Description: Instances stopped for longer than the allowed days still pay for their volumes and addresses - terminate or snapshot them
+      Source:
+        Owner: AWS
+        SourceIdentifier: EC2_STOPPED_INSTANCE
+      InputParameters:
+        AllowedDays: !Sub '${StoppedInstanceAllowedDays}'   # Config expects string values
+      # Periodic rule: evaluated every 24 hours rather than on change.
+      MaximumExecutionFrequency: TwentyFour_Hours
+  BucketLifecycleRule:
+    Type: AWS::Config::ConfigRule
+    Condition: ConfigRules
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-s3-lifecycle-policy'
+      Description: Every bucket needs a lifecycle rule - without one, versions, uploads and old data grow forever
+      Source:
+        Owner: AWS
+        SourceIdentifier: S3_LIFECYCLE_POLICY_CHECK
+      Scope:
+        ComplianceResourceTypes: [AWS::S3::Bucket]
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Logs as a cost lever: retention is the first setting (never "Never expire"), the
+  # log group class the second. Infrequent Access halves the ingestion price (USD 0.25/GB instead
+  # of 0.50) for logs you only query with Logs Insights; it has no metric filters, subscription
+  # filters or data protection, so it fits debug / audit logs, not the logs that drive alarms.
+  # ---------------------------------------------------------------------------
+  DebugLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cost-optimization/debug'
+      LogGroupClass: INFREQUENT_ACCESS
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB capacity modes. On-demand: pay per request, no capacity planning, ideal for spiky or
+  # unknown traffic and for dev (idle costs nothing). Provisioned with auto scaling: about 6x
+  # cheaper per request at steady, predictable load, and eligible for reserved capacity. The same
+  # table switches mode with the Environment parameter (a mode change is allowed once per 24 h).
+  # ---------------------------------------------------------------------------
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-events'
+      BillingMode: !If [IsProd, PROVISIONED, PAY_PER_REQUEST]
+      ProvisionedThroughput: !If
+        - IsProd
+        - ReadCapacityUnits: !Ref TableMinReadCapacity
+          WriteCapacityUnits: !Ref TableMinWriteCapacity
+        - !Ref AWS::NoValue
+      TableClass: STANDARD   # STANDARD_INFREQUENT_ACCESS: storage 60% cheaper, reads/writes 25% dearer - for rarely read data
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt   # TTL deletes are free; they replace a paid scan-and-delete job
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]   # PITR is billed per GB-month; on in prod only
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Owner, Value: data }
+        - { Key: CostCenter, Value: CC-2000 }
+        - { Key: Pattern, Value: 22-cost-optimization }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Auto scaling for provisioned capacity (prod): target 70% utilisation, so a traffic doubling
+  # has headroom while capacity catches up. Scale-in is deliberately slower than scale-out.
+  TableReadScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: IsProd
+    Properties:
+      ServiceNamespace: dynamodb
+      ScalableDimension: dynamodb:table:ReadCapacityUnits
+      ResourceId: !Sub 'table/${Table}'
+      MinCapacity: !Ref TableMinReadCapacity
+      MaxCapacity: !Ref TableMaxReadCapacity
+  TableReadScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: IsProd
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-events-read'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref TableReadScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: 70
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+  TableWriteScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: IsProd
+    Properties:
+      ServiceNamespace: dynamodb
+      ScalableDimension: dynamodb:table:WriteCapacityUnits
+      ResourceId: !Sub 'table/${Table}'
+      MinCapacity: !Ref TableMinWriteCapacity
+      MaxCapacity: !Ref TableMaxWriteCapacity
+  TableWriteScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: IsProd
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-events-write'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref TableWriteScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: 70
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+  # Free gateway endpoint: DynamoDB traffic from the private subnets stops flowing through the NAT
+  # gateway (USD 0.045/GB) and never leaves the AWS network.
+  DynamoDbGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.dynamodb'
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateRouteTableIds'
+
+Outputs:
+  DataBucketName:
+    Value: !Ref DataBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataBucketName'
+  DataBucketArn:
+    Value: !GetAtt DataBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataBucketArn'
+  StorageLensId:
+    Value: !Sub '${ProjectName}-${Environment}-lens'
+  SnapshotPolicyId:
+    Value: !Ref SnapshotLifecyclePolicy
+  TableName:
+    Value: !Ref Table
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableName'
+  TableBillingMode:
+    Value: !If [IsProd, 'PROVISIONED (auto scaling 70%)', 'PAY_PER_REQUEST']
+  DebugLogGroupName:
+    Value: !Ref DebugLogGroup

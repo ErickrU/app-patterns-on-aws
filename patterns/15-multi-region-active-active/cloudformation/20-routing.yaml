@@ -1,0 +1,471 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 15 Multi-Region active-active | Layer 20 - routing.
+  Route 53 health checks per Region (HTTPS string match on /health) plus a calculated "any Region
+  healthy" check, latency-based or failover alias records for an optional custom domain, health
+  check alarms, an optional CloudFront distribution as single entry point with origin failover, and
+  an optional AWS Global Accelerator for ALB/NLB based applications. Deploy this template ONCE, in
+  the primary Region, after both regional stacks exist. It deploys without a domain.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Regional endpoints (from the layer 10 outputs) }
+        Parameters: [PrimaryRegion, SecondaryRegion, StageName, PrimaryApiDomainName, SecondaryApiDomainName]
+      - Label: { default: 'DNS (optional: custom domain in a Route 53 hosted zone)' }
+        Parameters: [HostedZoneId, ApiDomainName, RoutingPolicy, PrimaryRegionalDomainName, PrimaryRegionalHostedZoneId, SecondaryRegionalDomainName, SecondaryRegionalHostedZoneId]
+      - Label: { default: 'Single entry point (optional: CloudFront with origin failover)' }
+        Parameters: [EnableCloudFront]
+      - Label: { default: 'Global Accelerator (optional: only for ALB/NLB based applications)' }
+        Parameters: [PrimaryAlbArn, SecondaryAlbArn]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+  SecondaryRegion:
+    Type: String
+    Default: us-west-2
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: API stage name used in both Regions (the health check path is /<stage>/health).
+  PrimaryApiDomainName:
+    Type: String
+    Description: execute-api hostname of the primary Region (output ApiDomainName of the layer 10 stack there).
+    AllowedPattern: '^[a-z0-9.-]+$'
+  SecondaryApiDomainName:
+    Type: String
+    Description: execute-api hostname of the secondary Region (output ApiDomainName of the layer 10 stack there).
+    AllowedPattern: '^[a-z0-9.-]+$'
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route 53 public hosted zone that owns ApiDomainName. Leave empty to skip DNS records.
+  ApiDomainName:
+    Type: String
+    Default: ''
+    Description: Custom API hostname (for example api.example.com). Must match the ApiDomainName given to both layer 10 stacks.
+  RoutingPolicy:
+    Type: String
+    Default: latency
+    AllowedValues: [latency, failover]
+    Description: >-
+      latency: both Regions answer, each resolver is sent to the Region with the lowest latency for it
+      (active-active). failover: everything goes to the primary Region until its health check fails
+      (active-passive on top of the same infrastructure).
+  PrimaryRegionalDomainName:
+    Type: String
+    Default: ''
+    Description: Output CustomDomainRegionalDomainName of the primary layer 10 stack (d-xxxx.execute-api.<region>.amazonaws.com).
+  PrimaryRegionalHostedZoneId:
+    Type: String
+    Default: ''
+    Description: Output CustomDomainRegionalHostedZoneId of the primary layer 10 stack.
+  SecondaryRegionalDomainName:
+    Type: String
+    Default: ''
+    Description: Output CustomDomainRegionalDomainName of the secondary layer 10 stack.
+  SecondaryRegionalHostedZoneId:
+    Type: String
+    Default: ''
+    Description: Output CustomDomainRegionalHostedZoneId of the secondary layer 10 stack.
+  EnableCloudFront:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create a CloudFront distribution with the two regional APIs in an origin group (primary first,
+      secondary on 5xx or timeout). One global hostname and TLS certificate, no Route 53 zone needed.
+  PrimaryAlbArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. ARN of an Application or Network Load Balancer in the primary Region. Together with
+      SecondaryAlbArn this creates an AWS Global Accelerator (API Gateway is not a supported
+      accelerator endpoint; this section is for the ALB/NLB variant of the pattern).
+  SecondaryAlbArn:
+    Type: String
+    Default: ''
+    Description: Optional. ARN of an Application or Network Load Balancer in the secondary Region.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  # Route 53 publishes health check metrics in us-east-1 only. The alarms below are created only
+  # when this stack lives there; otherwise watch the health checks in the Route 53 console.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+  HasDnsRecords: !And
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref ApiDomainName, '']]
+    - !Not [!Equals [!Ref PrimaryRegionalDomainName, '']]
+    - !Not [!Equals [!Ref SecondaryRegionalDomainName, '']]
+  UseLatencyRouting: !And [!Condition HasDnsRecords, !Equals [!Ref RoutingPolicy, latency]]
+  UseFailoverRouting: !And [!Condition HasDnsRecords, !Equals [!Ref RoutingPolicy, failover]]
+  UseCloudFront: !Equals [!Ref EnableCloudFront, 'true']
+  UseGlobalAccelerator: !And
+    - !Not [!Equals [!Ref PrimaryAlbArn, '']]
+    - !Not [!Equals [!Ref SecondaryAlbArn, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Health checks. Route 53 probes each Region's /health from health checkers in many AWS Regions
+  # (an outside-in view, independent of both application Regions). HTTPS_STR_MATCH means "200 AND
+  # the body contains the string", so a Region whose function answers 200 with an error page, or
+  # whose /health returns 503 because the drain switch is on, is unhealthy.
+  #   RequestInterval 10s + FailureThreshold 3 (prod): a Region is declared unhealthy about 30s
+  #   after it starts failing; 30s + 3 in dev (~90s) is a third of the price.
+  #   MeasureLatency: publishes the latency from each checker Region (dashboard in layer 30).
+  # ---------------------------------------------------------------------------
+  PrimaryHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: HTTPS_STR_MATCH
+        FullyQualifiedDomainName: !Ref PrimaryApiDomainName
+        Port: 443
+        EnableSNI: true                 # execute-api hostnames are served with SNI certificates
+        ResourcePath: !Sub '/${StageName}/health'
+        SearchString: '"status": "ok"'
+        RequestInterval: !If [IsProd, 10, 30]
+        FailureThreshold: 3
+        MeasureLatency: true
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-${PrimaryRegion}' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+  SecondaryHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: HTTPS_STR_MATCH
+        FullyQualifiedDomainName: !Ref SecondaryApiDomainName
+        Port: 443
+        EnableSNI: true
+        ResourcePath: !Sub '/${StageName}/health'
+        SearchString: '"status": "ok"'
+        RequestInterval: !If [IsProd, 10, 30]
+        FailureThreshold: 3
+        MeasureLatency: true
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-${SecondaryRegion}' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+  # "At least one Region can serve": healthy while >= 1 child is healthy. When THIS goes
+  # unhealthy, users have nowhere to go; that is the page-immediately signal.
+  AnyRegionHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: CALCULATED
+        ChildHealthChecks: [!Ref PrimaryHealthCheck, !Ref SecondaryHealthCheck]
+        HealthThreshold: 1
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-any-region' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+
+  # ---------------------------------------------------------------------------
+  # Health check alarms (us-east-1 only, see the IsUsEast1 condition). They publish to the
+  # primary Region's alarm topic, which is imported from the layer 10 stack in this Region.
+  # ---------------------------------------------------------------------------
+  PrimaryRegionUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-region-unhealthy-${PrimaryRegion}'
+      AlarmDescription: !Sub 'Route 53 considers ${PrimaryRegion} unhealthy - traffic is being routed to the other Region'
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - { Name: HealthCheckId, Value: !Ref PrimaryHealthCheck }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  SecondaryRegionUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-region-unhealthy-${SecondaryRegion}'
+      AlarmDescription: !Sub 'Route 53 considers ${SecondaryRegion} unhealthy - traffic is being routed to the other Region'
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - { Name: HealthCheckId, Value: !Ref SecondaryHealthCheck }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  AllRegionsUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ALL-REGIONS-UNHEALTHY'
+      AlarmDescription: No Region passes its health check - customers cannot reach the API anywhere
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - { Name: HealthCheckId, Value: !Ref AnyRegionHealthCheck }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # DNS, option A: latency-based routing (active-active). Two records with the same name, one
+  # per Region; a resolver gets the Region with the lowest measured latency whose health check
+  # passes. Alias records to the API Gateway regional domain names are free and TTL-less: the
+  # switch after a health check flips is limited only by the resolver's cache (60s alias TTL).
+  # ---------------------------------------------------------------------------
+  LatencyRecordPrimary:
+    Type: AWS::Route53::RecordSet
+    Condition: UseLatencyRouting
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiDomainName
+      Type: A
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-${PrimaryRegion}'
+      Region: !Ref PrimaryRegion
+      HealthCheckId: !Ref PrimaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref PrimaryRegionalDomainName
+        HostedZoneId: !Ref PrimaryRegionalHostedZoneId
+        EvaluateTargetHealth: true
+  LatencyRecordSecondary:
+    Type: AWS::Route53::RecordSet
+    Condition: UseLatencyRouting
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiDomainName
+      Type: A
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-${SecondaryRegion}'
+      Region: !Ref SecondaryRegion
+      HealthCheckId: !Ref SecondaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref SecondaryRegionalDomainName
+        HostedZoneId: !Ref SecondaryRegionalHostedZoneId
+        EvaluateTargetHealth: true
+
+  # ---------------------------------------------------------------------------
+  # DNS, option B: failover routing (active-passive with the same stacks). All traffic goes to
+  # PRIMARY while its health check passes; SECONDARY only answers when the primary is unhealthy.
+  # Simpler to reason about (one writer Region at a time), but the secondary runs idle.
+  # ---------------------------------------------------------------------------
+  FailoverRecordPrimary:
+    Type: AWS::Route53::RecordSet
+    Condition: UseFailoverRouting
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiDomainName
+      Type: A
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-primary'
+      Failover: PRIMARY
+      HealthCheckId: !Ref PrimaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref PrimaryRegionalDomainName
+        HostedZoneId: !Ref PrimaryRegionalHostedZoneId
+        EvaluateTargetHealth: true
+  FailoverRecordSecondary:
+    Type: AWS::Route53::RecordSet
+    Condition: UseFailoverRouting
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiDomainName
+      Type: A
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-secondary'
+      Failover: SECONDARY
+      HealthCheckId: !Ref SecondaryHealthCheck
+      AliasTarget:
+        DNSName: !Ref SecondaryRegionalDomainName
+        HostedZoneId: !Ref SecondaryRegionalHostedZoneId
+        EvaluateTargetHealth: true
+
+  # ---------------------------------------------------------------------------
+  # Optional single entry point: CloudFront with an origin group. Useful when you cannot use
+  # Route 53 for the zone, or want one global TLS name without certificates per Region.
+  # Trade-offs: origin failover only retries GET/HEAD/OPTIONS (a failed POST is returned to the
+  # client, which must retry: idempotent writes matter), and every request goes to the primary
+  # first, so this is active-passive at the request level even though both Regions are live.
+  # ---------------------------------------------------------------------------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: UseCloudFront
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${ProjectName}-${Environment} active-active API entry point'
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: !If [IsProd, PriceClass_All, PriceClass_100]
+        Origins:
+          - Id: primary
+            DomainName: !Ref PrimaryApiDomainName
+            OriginPath: !Sub '/${StageName}'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 10   # matches the Lambda timeout: fail over instead of waiting 30s
+              OriginKeepaliveTimeout: 5
+          - Id: secondary
+            DomainName: !Ref SecondaryApiDomainName
+            OriginPath: !Sub '/${StageName}'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 10
+              OriginKeepaliveTimeout: 5
+        OriginGroups:
+          Quantity: 1
+          Items:
+            - Id: regions
+              FailoverCriteria:
+                StatusCodes:
+                  Quantity: 4
+                  Items: [500, 502, 503, 504]
+              Members:
+                Quantity: 2
+                Items:
+                  - OriginId: primary
+                  - OriginId: secondary
+        DefaultCacheBehavior:
+          TargetOriginId: regions
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed policies: CachingDisabled (an API is not cached) and AllViewerExceptHostHeader
+          # (API Gateway needs its own Host header to find the API).
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Optional AWS Global Accelerator, for the ALB/NLB flavour of this pattern (see README,
+  # Variations). Two static anycast IPs announced from AWS edge locations; TCP is terminated
+  # at the edge and carried over the AWS backbone to the closest healthy endpoint group.
+  # Failover is at the TCP level in seconds and does not depend on DNS caches at all.
+  # ---------------------------------------------------------------------------
+  Accelerator:
+    Type: AWS::GlobalAccelerator::Accelerator
+    Condition: UseGlobalAccelerator
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}'
+      Enabled: true
+      IpAddressType: IPV4
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 15-multi-region-active-active }
+  AcceleratorListener:
+    Type: AWS::GlobalAccelerator::Listener
+    Condition: UseGlobalAccelerator
+    Properties:
+      AcceleratorArn: !Ref Accelerator
+      Protocol: TCP
+      ClientAffinity: NONE        # stateless application; SOURCE_IP would pin clients to a Region
+      PortRanges:
+        - { FromPort: 443, ToPort: 443 }
+  PrimaryEndpointGroup:
+    Type: AWS::GlobalAccelerator::EndpointGroup
+    Condition: UseGlobalAccelerator
+    Properties:
+      ListenerArn: !Ref AcceleratorListener
+      EndpointGroupRegion: !Ref PrimaryRegion
+      TrafficDialPercentage: 100    # turn down to drain a Region gradually (0 = out of rotation)
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: 443
+      HealthCheckIntervalSeconds: 10
+      ThresholdCount: 3
+      EndpointConfigurations:
+        - EndpointId: !Ref PrimaryAlbArn
+          Weight: 128
+          ClientIPPreservationEnabled: true
+  SecondaryEndpointGroup:
+    Type: AWS::GlobalAccelerator::EndpointGroup
+    Condition: UseGlobalAccelerator
+    Properties:
+      ListenerArn: !Ref AcceleratorListener
+      EndpointGroupRegion: !Ref SecondaryRegion
+      TrafficDialPercentage: 100
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthCheckPort: 443
+      HealthCheckIntervalSeconds: 10
+      ThresholdCount: 3
+      EndpointConfigurations:
+        - EndpointId: !Ref SecondaryAlbArn
+          Weight: 128
+          ClientIPPreservationEnabled: true
+
+Outputs:
+  PrimaryHealthCheckId:
+    Value: !Ref PrimaryHealthCheck
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrimaryHealthCheckId'
+  SecondaryHealthCheckId:
+    Value: !Ref SecondaryHealthCheck
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SecondaryHealthCheckId'
+  AnyRegionHealthCheckId:
+    Value: !Ref AnyRegionHealthCheck
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AnyRegionHealthCheckId'
+  RoutingPolicyInUse:
+    Value: !If [HasDnsRecords, !Ref RoutingPolicy, 'none (no custom domain: call each Region on its execute-api hostname)']
+  ApiUrl:
+    Description: Global API URL (custom domain when DNS records exist, otherwise the CloudFront or primary URL)
+    Value: !If
+      - HasDnsRecords
+      - !Sub 'https://${ApiDomainName}/'
+      - !If
+        - UseCloudFront
+        - !Sub 'https://${Distribution.DomainName}/'
+        - !Sub 'https://${PrimaryApiDomainName}/${StageName}/'
+  CloudFrontDomainName:
+    Value: !If [UseCloudFront, !GetAtt Distribution.DomainName, 'not enabled']
+  GlobalAcceleratorDnsName:
+    Value: !If [UseGlobalAccelerator, !GetAtt Accelerator.DnsName, 'not enabled']

@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "1000" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "2000" },
+  { "ParameterKey": "WafRateLimitPer5Minutes", "ParameterValue": "5000" }
+]

@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "RunDurationThresholdSeconds", "ParameterValue": "14400" },
+  { "ParameterKey": "StuckRunnableSeconds", "ParameterValue": "1800" },
+  { "ParameterKey": "RetriedJobsThreshold", "ParameterValue": "10" },
+  { "ParameterKey": "FailedJobsPerHourThreshold", "ParameterValue": "3" }
+]

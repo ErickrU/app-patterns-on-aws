@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "PageEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "TicketEmail", "ParameterValue": "platform-team@example.com" },
+  { "ParameterKey": "LatencyP99ThresholdMs", "ParameterValue": "800" },
+  { "ParameterKey": "ErrorRatePercentThreshold", "ParameterValue": "2" },
+  { "ParameterKey": "TopTalkerRequestsPer5Minutes", "ParameterValue": "3000" },
+  { "ParameterKey": "InjectedErrorRate", "ParameterValue": "0" }
+]

@@ -1,0 +1,719 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 11 Saga orchestration and CQRS | Layer 30 - observability.
+  Domain events archived to CloudWatch Logs with metric filters (orders completed / failed),
+  alarms on the saga (failed, timed out, throttled executions), on the steps (compensation
+  errors, elevated step errors, throttles), on the projection (errors, iterator age, dead letters),
+  on the API (5xx, p99 latency), on DynamoDB write throttling and on the business failure rate; a
+  composite alarm and a dashboard from API to read model.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [StepErrorsPer5Minutes, ProjectorIteratorAgeMs, ApiLatencyP99Ms, FailedOrdersPerHour]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  StepErrorsPer5Minutes:
+    Type: Number
+    Default: 10
+    Description: >-
+      Errors across the five saga functions in 5 minutes above which the alarm fires. Business
+      rejections (PaymentDeclined, OutOfStock) are raised as exceptions and count here, so this is a
+      rate alarm, not a zero-tolerance one.
+  ProjectorIteratorAgeMs:
+    Type: Number
+    Default: 60000
+    Description: Age of the oldest unprocessed stream record (ms) above which the read model is considered stale.
+  ApiLatencyP99Ms:
+    Type: Number
+    Default: 2000
+    Description: API p99 latency (ms) above which the alarm fires. StartExecution and GetItem normally take well under 200 ms.
+  FailedOrdersPerHour:
+    Type: Number
+    Default: 10
+    Description: Compensated (failed) orders per hour above which the business alarm fires - payment provider trouble, stock feed broken, or a bug.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Domain events -> CloudWatch Logs. Every OrderCompleted/OrderFailed the saga publishes is
+  # archived as JSON; metric filters turn them into the two business metrics that matter.
+  # ---------------------------------------------------------------------------
+  DomainEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/domain-events'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # EventBridge needs a CloudWatch Logs resource policy to write to a log group (10 per Region).
+  DomainEventsLogGroupPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-saga-domain-events'
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowEventBridgeToWriteDomainEvents",
+              "Effect": "Allow",
+              "Principal": { "Service": ["events.amazonaws.com", "delivery.logs.amazonaws.com"] },
+              "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+              "Resource": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${DomainEventsLogGroup}:*",
+              "Condition": { "StringEquals": { "aws:SourceAccount": "${AWS::AccountId}" } }
+            }
+          ]
+        }
+
+  DomainEventsToLogsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-order-events-archive'
+      Description: Archive OrderCompleted / OrderFailed events for metrics and forensics
+      EventBusName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      State: ENABLED
+      EventPattern:
+        source:
+          - !Sub '${ProjectName}.orders'
+        detail-type: [OrderCompleted, OrderFailed]
+      Targets:
+        - Id: domain-events-log-group
+          # Log group targets take the ARN without the trailing :* that GetAtt returns.
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${DomainEventsLogGroup}'
+          RetryPolicy:
+            MaximumRetryAttempts: 10
+            MaximumEventAgeInSeconds: 3600
+
+  OrdersCompletedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref DomainEventsLogGroup
+      FilterName: orders-completed
+      FilterPattern: '{ $.detail.outcome = "COMPLETED" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: OrdersCompleted
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+  OrdersFailedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref DomainEventsLogGroup
+      FilterName: orders-failed
+      FilterPattern: '{ $.detail.outcome = "FAILED" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: OrdersFailed
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------------------------------------------------------------------------
+  # Saga alarms. ExecutionsFailed only counts real problems (compensation or post-commit failures):
+  # business rejections end in the SagaCompensated Succeed state by design.
+  # ---------------------------------------------------------------------------
+  SagaFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saga-executions-failed'
+      AlarmDescription: An order saga ended in SagaInconsistent or InvalidOrder - a compensation or post-commit step failed after retries. The alert message and the execution history show which order to reconcile.
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  SagaTimedOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saga-executions-timed-out'
+      AlarmDescription: A saga hit its overall timeout. Its state is unknown until reconciled - typically an approval that never came and a compensation that hung.
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  SagaThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saga-executions-throttled'
+      AlarmDescription: Step Functions is throttling state transitions or StartExecution calls - order volume exceeds the account quota. Request an increase; the API returns 502 meanwhile.
+      Namespace: AWS/States
+      MetricName: ExecutionThrottled
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Step (Lambda) alarms. Compensations must never fail; forward steps fail for business reasons
+  # too, so their alarm is a rate.
+  # ---------------------------------------------------------------------------
+  CompensationErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saga-compensation-errors'
+      AlarmDescription: ReleaseInventory or RefundPayment raised an error. Step Functions retries 8 times; if the errors persist an order will end SagaInconsistent.
+      Metrics:
+        - Id: release
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReleaseInventoryFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: refund
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RefundPaymentFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: total
+          Expression: FILL(release, 0) + FILL(refund, 0)
+          Label: Compensation errors
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  StepErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saga-step-errors'
+      AlarmDescription: Errors across the saga functions are elevated. Includes business rejections (OutOfStock, PaymentDeclined, CarrierUnavailable), so read the function logs to tell a payment-provider outage from a bug.
+      Metrics:
+        - Id: reserve
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReserveInventoryFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: charge
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ChargePaymentFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: ship
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CreateShipmentFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: release
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReleaseInventoryFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: refund
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RefundPaymentFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: total
+          Expression: FILL(reserve, 0) + FILL(charge, 0) + FILL(ship, 0) + FILL(release, 0) + FILL(refund, 0)
+          Label: Saga step errors
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref StepErrorsPer5Minutes
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Projection alarms: the read model is only useful while it is fresh.
+  # ---------------------------------------------------------------------------
+  ProjectorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-projector-errors'
+      AlarmDescription: The read-model projector is failing on some records (bug, malformed order item). Bisect retries isolate the record, then it lands in the DLQ.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProjectorFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProjectorIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-projector-iterator-age'
+      AlarmDescription: The projector is falling behind the Orders stream - the read model shows stale statuses to users. Causes - errors blocking a shard, throttling, or a burst larger than the parallelization factor handles.
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProjectorFunctionName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ProjectorIteratorAgeMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProjectorDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-projector-dlq-not-empty'
+      AlarmDescription: Stream records the projector could not process are in the dead-letter queue - those orders are missing or stale in the read model until replayed.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProjectorDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  LambdaThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saga-lambda-throttles'
+      AlarmDescription: A saga function or the projector is being throttled (account concurrency exhausted). Sagas retry and slow down; the read model lags.
+      Metrics:
+        - Id: projector
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Throttles
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProjectorFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: charge
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Throttles
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ChargePaymentFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: reserve
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Throttles
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReserveInventoryFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: total
+          Expression: FILL(projector, 0) + FILL(charge, 0) + FILL(reserve, 0)
+          Label: Throttles
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # API alarms
+  # ---------------------------------------------------------------------------
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-api-5xx'
+      AlarmDescription: The orders API is returning 5xx - StartExecution or the read model is failing or throttled (check the integration role and Step Functions quotas).
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub '${ProjectName}-${Environment}-orders-api'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-api-latency-p99'
+      AlarmDescription: p99 latency of the orders API is above the threshold. Both integrations are single AWS API calls; look for Step Functions or DynamoDB throttling.
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub '${ProjectName}-${Environment}-orders-api'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      ExtendedStatistic: p99
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref ApiLatencyP99Ms
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Data alarm: on-demand tables rarely throttle, but hot keys and account limits exist.
+  # ---------------------------------------------------------------------------
+  DynamoDbWriteThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dynamodb-write-throttles'
+      AlarmDescription: Write throttling on one of the saga tables. Lambda steps retry, but sustained throttling slows every order. Look for a hot SKU in Inventory first.
+      Metrics:
+        - Id: orders
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+            Period: 300
+            Stat: Sum
+        - Id: inventory
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InventoryTableName'
+            Period: 300
+            Stat: Sum
+        - Id: payments
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PaymentsTableName'
+            Period: 300
+            Stat: Sum
+        - Id: shipments
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ShipmentsTableName'
+            Period: 300
+            Stat: Sum
+        - Id: summary
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderSummaryTableName'
+            Period: 300
+            Stat: Sum
+        - Id: total
+          Expression: FILL(orders, 0) + FILL(inventory, 0) + FILL(payments, 0) + FILL(shipments, 0) + FILL(summary, 0)
+          Label: Write throttle events (all tables)
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Business alarm: compensated orders per hour. A saga that compensates correctly is healthy
+  # infrastructure, but many of them in a row is a business incident (payment provider, stock feed).
+  # ---------------------------------------------------------------------------
+  FailedOrdersAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-orders-failed-rate'
+      AlarmDescription: More compensated orders than expected in the last hour. Check the reasons in the read model (byStatus index, status FAILED) - PaymentDeclined en masse means the payment provider, OutOfStock means the stock feed.
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: OrdersFailed
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref FailedOrdersPerHour
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: orders are stuck, inconsistent or invisible to customers.
+  # ---------------------------------------------------------------------------
+  SagaUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SAGA-UNHEALTHY'
+      AlarmDescription: Orders are failing inconsistently, timing out, throttled, unreachable through the API, or the read model is stale
+      AlarmRule: !Sub >-
+        ALARM("${SagaFailedAlarm}") OR ALARM("${SagaTimedOutAlarm}") OR ALARM("${SagaThrottledAlarm}") OR
+        ALARM("${CompensationErrorsAlarm}") OR ALARM("${ProjectorIteratorAgeAlarm}") OR
+        ALARM("${ProjectorDlqAlarm}") OR ALARM("${Api5xxAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it top to bottom like an order - API, saga, steps, read model, business.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-order-saga'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - order saga and CQRS. Top to bottom: API, saga, steps, read model, business." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API requests, 4xx, 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${Stage}" ],
+                               [ ".", "4XXError", ".", ".", ".", "." ],
+                               [ ".", "5XXError", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API latency p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${Stage}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Sagas: started / succeeded / failed / timed out / throttled", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/States", "ExecutionsStarted", "StateMachineArn", "${StateMachineArn}" ],
+                               [ ".", "ExecutionsSucceeded", ".", "." ],
+                               [ ".", "ExecutionsFailed", ".", "." ],
+                               [ ".", "ExecutionsTimedOut", ".", "." ],
+                               [ ".", "ExecutionThrottled", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Saga duration p50 / p99 (s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ { "expression": "m1 / 1000", "label": "p50", "id": "e1" } ],
+                               [ { "expression": "m2 / 1000", "label": "p99", "id": "e2" } ],
+                               [ "AWS/States", "ExecutionTime", "StateMachineArn", "${StateMachineArn}", { "stat": "p50", "id": "m1", "visible": false } ],
+                               [ "...", { "stat": "p99", "id": "m2", "visible": false } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Step invocations", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${ReserveFn}", { "label": "reserve" } ],
+                               [ "...", "${ChargeFn}", { "label": "charge" } ],
+                               [ "...", "${ShipFn}", { "label": "ship" } ],
+                               [ "...", "${ReleaseFn}", { "label": "release (compensation)" } ],
+                               [ "...", "${RefundFn}", { "label": "refund (compensation)" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Step errors (business rejections included)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Lambda", "Errors", "FunctionName", "${ReserveFn}", { "label": "reserve" } ],
+                               [ "...", "${ChargeFn}", { "label": "charge" } ],
+                               [ "...", "${ShipFn}", { "label": "ship" } ],
+                               [ "...", "${ReleaseFn}", { "label": "release" } ],
+                               [ "...", "${RefundFn}", { "label": "refund" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Projector: iterator age (ms) and errors", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "IteratorAge", "FunctionName", "${ProjectorFn}", { "stat": "Maximum" } ],
+                               [ ".", "Errors", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ],
+                  "annotations": { "horizontal": [ { "label": "stale threshold", "value": ${ProjectorIteratorAgeMs} } ] } } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Write units: orders (write model) vs summary (read model)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${OrdersTable}", { "label": "orders" } ],
+                               [ "...", "${SummaryTable}", { "label": "order-summary" } ],
+                               [ ".", "ConsumedReadCapacityUnits", ".", ".", { "label": "order-summary reads" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Queues: projector DLQ, orders awaiting approval", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${ProjectorDlq}", { "label": "projector DLQ" } ],
+                               [ "...", "${ApprovalQueue}", { "label": "awaiting approval" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 12, "height": 6,
+                "properties": { "title": "Business: orders completed vs failed (compensated) per hour", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "OrdersCompleted" ],
+                               [ ".", "OrdersFailed" ] ] } },
+              { "type": "log", "x": 12, "y": 19, "width": 12, "height": 6,
+                "properties": { "title": "Last failed orders and reasons", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${DomainEventsLogGroupName}' | fields @timestamp, detail.orderId, detail.customerId, detail.total, detail.reason | filter detail.outcome = 'FAILED' | sort @timestamp desc | limit 20" } }
+            ]
+          }
+        - ApiName: !Sub '${ProjectName}-${Environment}-orders-api'
+          Stage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          StateMachineArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+          ReserveFn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReserveInventoryFunctionName'
+          ReleaseFn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ReleaseInventoryFunctionName'
+          ChargeFn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ChargePaymentFunctionName'
+          RefundFn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RefundPaymentFunctionName'
+          ShipFn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CreateShipmentFunctionName'
+          ProjectorFn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProjectorFunctionName'
+          OrdersTable:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+          SummaryTable:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderSummaryTableName'
+          ProjectorDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProjectorDlqName'
+          ApprovalQueue:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApprovalQueueName'
+          DomainEventsLogGroupName: !Ref DomainEventsLogGroup
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref SagaUnhealthyAlarm
+  DomainEventsLogGroupName:
+    Description: Archive of OrderCompleted / OrderFailed events (Logs Insights source)
+    Value: !Ref DomainEventsLogGroup

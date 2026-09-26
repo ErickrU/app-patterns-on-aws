@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "OnDemandPercentageAboveBaseProd", "ParameterValue": "25" },
+  { "ParameterKey": "ScheduleTimeZone", "ParameterValue": "Europe/Madrid" },
+  { "ParameterKey": "DbInstanceClassProd", "ParameterValue": "db.m7g.large" }
+]

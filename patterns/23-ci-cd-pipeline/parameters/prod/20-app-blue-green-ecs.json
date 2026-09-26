@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "RepositoryId", "ParameterValue": "REPLACE-WITH-ORG/app-patterns-on-aws" },
+  { "ParameterKey": "BranchName", "ParameterValue": "main" },
+  { "ParameterKey": "DesiredCount", "ParameterValue": "3" },
+  { "ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:us-east-1:123456789012:certificate/REPLACE-WITH-REGIONAL-CERT" }
+]

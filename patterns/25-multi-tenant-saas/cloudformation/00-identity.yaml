@@ -1,0 +1,491 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 25 Multi-tenant SaaS | Layer 00 - identity.
+  Customer-managed KMS key, SNS alarm topic, Amazon Cognito user pool shared by every tenant
+  (tenant id and tier live in custom attributes, role in groups), a pre-token-generation trigger that
+  stamps tenantId/tier/role into the id and access tokens, and the DynamoDB tenant registry that the
+  onboarding and metering layer (20) reads and writes.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Identity }
+        Parameters: [UserPoolTier, TokenValidityMinutes]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+  UserPoolTier:
+    Type: String
+    Default: ESSENTIALS
+    # LITE is deliberately not allowed: the pre-token-generation trigger in its V2_0 shape (the one
+    # that customises the ACCESS token, which is what API Gateway validates in layer 10) needs the
+    # Essentials or Plus feature plan. Before feature plans existed this was the "advanced security
+    # features" add-on; PLUS is that advanced feature set today (threat protection, adaptive auth).
+    # With LITE the trigger would only be able to customise the id token.
+    AllowedValues: [ESSENTIALS, PLUS]
+    Description: >-
+      Cognito feature plan. ESSENTIALS (10,000 MAU free) includes access-token customisation, MFA and
+      passwordless. PLUS adds threat protection (leaked-password blocking, adaptive authentication)
+      and is billed per MAU with no free tier - the prod parameter file selects it.
+  TokenValidityMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 5
+    MaxValue: 1440
+    Description: >-
+      Lifetime of id and access tokens in minutes. Tenant/tier changes (custom attributes, groups) are
+      only picked up when a new token is issued, so a shorter value makes plan changes visible sooner.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for DynamoDB (tenant registry, pooled table), SNS, SQS/EventBridge
+  # in layer 20 and every log group of the pattern. A CMK gives you rotation, an audit trail of every
+  # Decrypt in CloudTrail and a single switch to revoke access to all tenant data at rest.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} multi-tenant SaaS data key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # Lets IAM policies in this account (Lambda roles, deployers) grant KMS permissions.
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (Lambda, API Gateway access logs).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS (alarm topic) and CloudWatch Alarms publish encrypted messages.
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+          # EventBridge (layer 20: onboarding events, scheduled metering) delivers to encrypted
+          # SQS queues / SNS topics and needs to use the key on behalf of the rule targets.
+          - Sid: AllowEventBridge
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm of the pattern publishes here (layer 30).
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Pre-token-generation trigger. Cognito invokes it every time it mints tokens and lets it add
+  # claims. We copy custom:tenantId and custom:tier (user attributes) and the role (group) into
+  # BOTH tokens so that API Gateway (which validates the access token) and the Lambda behind it
+  # get the tenant context from a signed JWT - never from a header the client could forge.
+  # The V2_0 event shape carries request.userAttributes and request.groupConfiguration and expects
+  # response.claimsAndScopeOverrideDetails with idTokenGeneration + accessTokenGeneration.
+  # ---------------------------------------------------------------------------
+  PreTokenFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/pre-token'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  PreTokenFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-saas-pre-token'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pre-token
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Logs only: the function reads everything it needs from the event itself.
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt PreTokenFunctionLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  PreTokenFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-saas-pre-token'
+      Description: Cognito pre-token-generation trigger adding tenantId/tier/role claims - app-patterns-on-aws 25
+      Runtime: python3.12
+      Architectures: [arm64]           # Graviton: cheaper per GB-second, plenty for a few dict lookups
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 5                       # Cognito waits at most 5 s for a trigger
+      Role: !GetAtt PreTokenFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref PreTokenFunctionLogGroup
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+      Code:
+        ZipFile: |
+          import json
+
+
+          def handler(event, context):
+              """Copy the tenant context (attributes + role group) into the id AND access tokens."""
+              req = event.get('request') or {}
+              attrs = req.get('userAttributes') or {}
+              groups = (req.get('groupConfiguration') or {}).get('groupsToOverride') or []
+              # tenant-admin wins when a user is in both role groups; otherwise first group or 'member'.
+              role = 'tenant-admin' if 'tenant-admin' in groups else (groups[0] if groups else 'member')
+              claims = {
+                  'tenantId': attrs.get('custom:tenantId', ''),
+                  'tier': attrs.get('custom:tier', 'basic'),
+                  'role': role,
+              }
+              if not claims['tenantId']:
+                  # A user without a tenant cannot call the API (layer 10 returns 403); flag it for operators.
+                  print(json.dumps({'event': 'missing-tenant', 'user': event.get('userName')}))
+              if str(event.get('version', '1')) in ('2', '3'):
+                  # V2_0 / V3_0 event: one response customises both tokens (needs Essentials or Plus plan).
+                  event['response'] = {'claimsAndScopeOverrideDetails': {
+                      'idTokenGeneration': {'claimsToAddOrOverride': claims},
+                      'accessTokenGeneration': {'claimsToAddOrOverride': claims},
+                  }}
+              else:
+                  # V1_0 event (LITE plan or legacy trigger): only the id token can be customised.
+                  event['response'] = {'claimsOverrideDetails': {'claimsToAddOrOverride': claims}}
+              return event
+
+  # ---------------------------------------------------------------------------
+  # Amazon Cognito: ONE user pool for every tenant (pooled identity). The tenant a user belongs to
+  # is an immutable custom attribute set by the onboarding flow (layer 20), never by the user, and
+  # the pre-token trigger above turns it into a JWT claim. Alternatives and why we did not pick them:
+  #   * one user pool per tenant: strongest isolation, but 1,000 pools per account, a Cognito
+  #     authorizer per pool and a "which pool is this e-mail in?" lookup on every sign-in;
+  #   * one Cognito GROUP per tenant: groups are capped at 10,000 per pool and a user can be in at
+  #     most 100 groups, so groups here mean ROLE (tenant-admin / member), not tenant.
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    # A user pool holds identities you cannot recreate; never let a stack update replace it silently.
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      UserPoolName: !Sub '${ProjectName}-${Environment}-saas-users'
+      DeletionProtection: !If [IsProd, ACTIVE, INACTIVE]
+      UserPoolTier: !Ref UserPoolTier
+      UsernameAttributes: [email]        # e-mail is the username; unique across ALL tenants
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      # MFA is optional so the lab stays easy to test; tenants on the premium tier typically get it
+      # enforced through a per-tenant policy in the app (or switch the pool to ON).
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: verified_email, Priority: 1 }
+      # No self-signup: a tenant is created by the platform (layer 20 onboarding) which then invites
+      # its first admin with AdminCreateUser. Self-signup would let anyone pick a tenantId.
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: Your account is ready
+          EmailMessage: 'Sign in with {username} and the temporary password {####}. You will be asked to choose a new one.'
+      # Cognito's built-in e-mail sender is limited to 50 messages/day: fine for dev, use SES in prod.
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        # custom:tenantId - immutable: once a user belongs to a tenant it cannot be moved (moving a
+        # user is a delete + re-invite, which is the safer story for a tenancy change anyway).
+        - Name: tenantId
+          AttributeDataType: String
+          Mutable: false
+          StringAttributeConstraints:
+            MinLength: '1'
+            MaxLength: '64'
+        # custom:tier - mutable: upgrades/downgrades are written by the onboarding layer and show
+        # up in the next token (see TokenValidityMinutes).
+        - Name: tier
+          AttributeDataType: String
+          Mutable: true
+          StringAttributeConstraints:
+            MinLength: '1'
+            MaxLength: '32'
+      LambdaConfig:
+        # V2_0 = the event version that lets the trigger customise the ACCESS token as well as the
+        # id token. cfn-lint 1.46 accepts PreTokenGenerationConfig; if an older linter rejects it,
+        # fall back to LambdaConfig.PreTokenGeneration (V1_0, id token only).
+        PreTokenGenerationConfig:
+          LambdaArn: !GetAtt PreTokenFunction.Arn
+          LambdaVersion: V2_0
+      UserPoolTags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 25-multi-tenant-saas
+        ManagedBy: cloudformation
+
+  # Cognito needs an explicit resource-based permission to invoke the trigger, scoped to this pool.
+  PreTokenInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PreTokenFunction
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # App client for the tenant-facing web/mobile app: no client secret (a browser cannot keep one),
+  # SRP for sign-in, refresh tokens that can be revoked. The client cannot WRITE custom:tenantId,
+  # so even a user calling UpdateUserAttributes directly cannot hop tenants.
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${ProjectName}-${Environment}-saas-app'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH          # what Amplify / amazon-cognito-identity-js use
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH     # only so the Validation section can get a token from the CLI; remove if unused
+      PreventUserExistenceErrors: ENABLED   # same error for "wrong password" and "no such user"
+      EnableTokenRevocation: true
+      AccessTokenValidity: !Ref TokenValidityMinutes
+      IdTokenValidity: !Ref TokenValidityMinutes
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      AuthSessionValidity: 3
+      SupportedIdentityProviders: [COGNITO]
+      ReadAttributes: [email, email_verified, 'custom:tenantId', 'custom:tier']
+      WriteAttributes: [email]              # custom:tenantId and custom:tier are platform-owned
+
+  # ---------------------------------------------------------------------------
+  # Role groups. These are NOT per-tenant groups (see the note above the user pool): every tenant's
+  # users share these two groups and the tenantId claim scopes what the role applies to. The
+  # pre-token trigger emits the group as the "role" claim; the API (layer 10) and the onboarding
+  # layer (20) use it for tenant-admin-only operations (inviting users, changing the plan).
+  # ---------------------------------------------------------------------------
+  TenantAdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: tenant-admin
+      Description: Administrators of their own tenant - manage users and the subscription tier
+      Precedence: 1
+  MemberGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: member
+      Description: Regular users of a tenant - read and write the tenant's data only
+      Precedence: 10
+
+  # ---------------------------------------------------------------------------
+  # Tenant registry. One item per tenant: tenantId (pk), name, tier, status (active/suspended),
+  # apiKeyId and usagePlanId (layer 20 creates them), createdAt. The stream feeds the onboarding
+  # workflow and the metering aggregation in layer 20 (a tier change re-associates the API key).
+  # ---------------------------------------------------------------------------
+  TenantsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-tenants'
+      BillingMode: PAY_PER_REQUEST      # a registry is read on onboarding and admin calls only
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      AttributeDefinitions:
+        - { AttributeName: tenantId, AttributeType: S }
+        - { AttributeName: tier, AttributeType: S }
+        - { AttributeName: createdAt, AttributeType: S }
+      KeySchema:
+        - { AttributeName: tenantId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        # "all tenants on tier X, oldest first": billing exports, plan migrations, tier dashboards.
+        - IndexName: byTier
+          KeySchema:
+            - { AttributeName: tier, KeyType: HASH }
+            - { AttributeName: createdAt, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: !If [IsProd, 35, 7]
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES   # old image lets layer 20 see tier A -> tier B
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  UserPoolId:
+    Value: !Ref UserPool
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolId'
+  UserPoolArn:
+    Description: Used by the API Gateway Cognito authorizer (layer 10) and AdminCreateUser (layer 20)
+    Value: !GetAtt UserPool.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolArn'
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolClientId'
+  UserPoolProviderUrl:
+    Description: OpenID Connect issuer (JWT iss claim)
+    Value: !GetAtt UserPool.ProviderURL
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UserPoolProviderUrl'
+  TenantsTableName:
+    Value: !Ref TenantsTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TenantsTableName'
+  TenantsTableArn:
+    Value: !GetAtt TenantsTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TenantsTableArn'
+  TenantsTableStreamArn:
+    Description: DynamoDB stream consumed by the onboarding/metering layer
+    Value: !GetAtt TenantsTable.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TenantsTableStreamArn'
+  PreTokenFunctionArn:
+    Description: Pre-token-generation trigger (alarm target in layer 30)
+    Value: !GetAtt PreTokenFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PreTokenFunctionArn'

@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "CustomerGatewayIp", "ParameterValue": "203.0.113.REPLACE-WITH-YOUR-PUBLIC-IP" },
+  { "ParameterKey": "CustomerGatewayBgpAsn", "ParameterValue": "65000" },
+  { "ParameterKey": "CustomerGatewayDeviceName", "ParameterValue": "dc1-edge-router-01" },
+  { "ParameterKey": "StaticRoutesOnly", "ParameterValue": "false" },
+  { "ParameterKey": "EnableAcceleration", "ParameterValue": "false" }
+]

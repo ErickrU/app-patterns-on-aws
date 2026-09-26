@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "ApprovalThreshold", "ParameterValue": "5000" },
+  { "ParameterKey": "ApprovalTimeoutSeconds", "ParameterValue": "86400" },
+  { "ParameterKey": "SagaTimeoutSeconds", "ParameterValue": "172800" },
+  { "ParameterKey": "InitialStock", "ParameterValue": "1000" },
+  { "ParameterKey": "ApiAuthorization", "ParameterValue": "AWS_IAM" },
+  { "ParameterKey": "StageName", "ParameterValue": "v1" },
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "500" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "1000" }
+]

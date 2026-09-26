@@ -1,0 +1,557 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 19 Hybrid connectivity | Layer 00 - network.
+  A VPC with private application subnets in 2 AZs (3 in prod) and dedicated /28 transit gateway
+  subnets, a Transit Gateway with a single "hybrid" route table, the VPC attachment (associated and
+  propagated), routes to on-premises through the transit gateway, VPC Flow Logs, the pattern's KMS
+  key and alarm topic, and a small Lambda-backed custom resource that resolves the transit gateway
+  attachment id of a VPN connection or Direct Connect gateway (CloudFormation does not expose it).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Addressing }
+        Parameters: [VpcCidr, OnPremCidr, AmazonSideAsn]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+    Description: >-
+      /16 for the VPC. Application subnets are the first /24s (10.20.0.0/24, 10.20.1.0/24, ...),
+      transit gateway subnets are /28s from the last /24. Must not overlap OnPremCidr.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/16$'
+    ConstraintDescription: must be a /16 (the subnet layout assumes it)
+  OnPremCidr:
+    Type: String
+    Default: 10.200.0.0/16
+    Description: >-
+      Summary of the on-premises address space (data centre, offices). Routed to the transit
+      gateway from the VPC and used by security groups for DNS. Must not overlap any VPC.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/([89]|1[0-9]|2[0-8])$'
+    ConstraintDescription: must be a valid IPv4 CIDR between /8 and /28
+  AmazonSideAsn:
+    Type: Number
+    Default: 64512
+    MinValue: 64512
+    MaxValue: 65534
+    Description: >-
+      Private BGP ASN of the transit gateway. Must differ from the customer gateway ASN, from the
+      Direct Connect gateway ASN (layer 20, default 64513) and from any peered transit gateway.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # VPC: private only. Everything that is not local goes to the transit gateway, which is the
+  # single door to on-premises (and, if you combine this with pattern 18, to inspection/egress).
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true   # required for private hosted zones (layer 30)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-vpc' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  PrivateAppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app-a' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateAppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app-b' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateAppSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app-c' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Dedicated /28 subnets for the transit gateway attachment ENIs (from the last /24 of the VPC).
+  TgwSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Select [255, !Cidr [!Ref VpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-a' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Select [255, !Cidr [!Ref VpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-b' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Select [255, !Cidr [!Ref VpcCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-c' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Transit gateway with one "hybrid" route table. The VPC attachment, the VPN attachment
+  # (layer 10) and the Direct Connect gateway attachment (layer 20) are all associated with it and
+  # propagate into it, so on-premises prefixes learned over BGP appear automatically and the VPC
+  # CIDR is advertised back. Default association/propagation stay disabled to keep the design
+  # explicit and compatible with the segmentation of pattern 18.
+  # ---------------------------------------------------------------------------
+  TransitGateway:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} hybrid connectivity transit gateway'
+      AmazonSideAsn: !Ref AmazonSideAsn
+      DefaultRouteTableAssociation: disable
+      DefaultRouteTablePropagation: disable
+      DnsSupport: enable
+      # ECMP: with two VPN tunnels up (or several VPN connections), the TGW spreads flows over all
+      # equal-cost BGP paths. Two tunnels = ~2.5 Gbps aggregate instead of 1.25.
+      VpnEcmpSupport: enable
+      MulticastSupport: disable
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+        - { Key: ManagedBy, Value: cloudformation }
+  HybridRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-rt-hybrid' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  VpcAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref Vpc
+      SubnetIds:
+        - !Ref TgwSubnetA
+        - !Ref TgwSubnetB
+        - !If [IsProd, !Ref TgwSubnetC, !Ref AWS::NoValue]
+      Options:
+        DnsSupport: enable
+        ApplianceModeSupport: disable
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-vpc' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  VpcAssociation:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref VpcAttachment
+      TransitGatewayRouteTableId: !Ref HybridRouteTable
+  VpcPropagation:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayAttachmentId: !Ref VpcAttachment
+      TransitGatewayRouteTableId: !Ref HybridRouteTable
+
+  # ---------------------------------------------------------------------------
+  # VPC routing: on-premises goes to the transit gateway. There is no internet route at all;
+  # add one to pattern 18's inspection hub or a NAT gateway if the workload needs it.
+  # ---------------------------------------------------------------------------
+  PrivateAppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  OnPremRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcAttachment
+    Properties:
+      RouteTableId: !Ref PrivateAppRouteTable
+      DestinationCidrBlock: !Ref OnPremCidr
+      TransitGatewayId: !Ref TransitGateway
+  PrivateAppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnetA
+      RouteTableId: !Ref PrivateAppRouteTable
+  PrivateAppSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnetB
+      RouteTableId: !Ref PrivateAppRouteTable
+  PrivateAppSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref PrivateAppSubnetC
+      RouteTableId: !Ref PrivateAppRouteTable
+
+  TgwRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TgwSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref TgwSubnetA
+      RouteTableId: !Ref TgwRouteTable
+  TgwSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref TgwSubnetB
+      RouteTableId: !Ref TgwRouteTable
+  TgwSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref TgwSubnetC
+      RouteTableId: !Ref TgwRouteTable
+
+  # S3 gateway endpoint: private S3 access without an internet path (free).
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateAppRouteTable]
+
+  # ---------------------------------------------------------------------------
+  # KMS key for log groups (VPN IKE logs, DNS query logs, flow logs) and the alarm topic.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} hybrid connectivity logs and alarm topic key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          - Sid: AllowSnsCloudWatchAndEvents
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-hybrid'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). CloudWatch alarms and EventBridge (AWS Health VPN events) publish here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-hybrid-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} hybrid connectivity alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsAndEventBridge
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # VPC Flow Logs (SEC 4)
+  # ---------------------------------------------------------------------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/vpc/flow-logs'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt FlowLogGroup.Arn
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref Vpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-flow-log' }
+
+  # ---------------------------------------------------------------------------
+  # Attachment lookup (custom resource). AWS::EC2::VPNConnection and
+  # AWS::DirectConnect::DirectConnectGatewayAssociation create a transit gateway attachment
+  # behind the scenes but do not return its id, and the id is what route table associations and
+  # propagations need. This function finds it (and waits until it is "available").
+  # ---------------------------------------------------------------------------
+  AttachmentLookupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-${Environment}-tgw-attachment-lookup'
+      RetentionInDays: 30
+  AttachmentLookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: describe-attachments
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeTransitGatewayAttachments   # Describe* calls have no resource-level scope
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt AttachmentLookupLogGroup.Arn
+  AttachmentLookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-tgw-attachment-lookup'
+      Description: Returns the transit gateway attachment id of a VPN connection or Direct Connect gateway
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt AttachmentLookupRole.Arn
+      Timeout: 900   # Direct Connect gateway associations can take 10+ minutes to become available
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          import time
+          import boto3
+          import cfnresponse
+
+          ec2 = boto3.client("ec2")
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              rid, tgw = props["ResourceId"], props["TransitGatewayId"]
+              physical_id = f"{tgw}/{rid}"
+              data = {}
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      for _ in range(84):   # ~14 minutes
+                          atts = ec2.describe_transit_gateway_attachments(Filters=[
+                              {"Name": "resource-id", "Values": [rid]},
+                              {"Name": "transit-gateway-id", "Values": [tgw]},
+                          ])["TransitGatewayAttachments"]
+                          ready = [a for a in atts if a["State"] == "available"]
+                          if ready:
+                              data["AttachmentId"] = ready[0]["TransitGatewayAttachmentId"]
+                              data["ResourceType"] = ready[0]["ResourceType"]
+                              break
+                          time.sleep(10)
+                      else:
+                          raise RuntimeError(f"no available transit gateway attachment for {rid}")
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, data, physical_id)
+              except Exception as exc:  # report the reason to CloudFormation instead of timing out
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(exc)}, physical_id)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+Outputs:
+  VpcId:
+    Description: VPC id
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcId'
+  VpcCidr:
+    Description: VPC CIDR block (advertised to on-premises)
+    Value: !Ref VpcCidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcCidr'
+  OnPremCidr:
+    Description: On-premises summary CIDR
+    Value: !Ref OnPremCidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OnPremCidr'
+  PrivateAppSubnetIds:
+    Description: Comma-separated private application subnet ids
+    Value: !If
+      - IsProd
+      - !Join [',', [!Ref PrivateAppSubnetA, !Ref PrivateAppSubnetB, !Ref PrivateAppSubnetC]]
+      - !Join [',', [!Ref PrivateAppSubnetA, !Ref PrivateAppSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+  PrivateAppSubnetIdA:
+    Value: !Ref PrivateAppSubnetA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdA'
+  PrivateAppSubnetIdB:
+    Value: !Ref PrivateAppSubnetB
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdB'
+  PrivateAppSubnetIdC:
+    Value: !If [IsProd, !Ref PrivateAppSubnetC, 'none']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdC'
+  TransitGatewayId:
+    Description: Transit gateway id (attach VPN connections and the Direct Connect gateway to it)
+    Value: !Ref TransitGateway
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  HybridRouteTableId:
+    Description: TGW route table shared by the VPC, VPN and Direct Connect attachments
+    Value: !Ref HybridRouteTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TgwHybridRouteTableId'
+  VpcAttachmentId:
+    Description: TGW attachment id of the VPC (dimension for AWS/TransitGateway metrics)
+    Value: !Ref VpcAttachment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcAttachmentId'
+  AttachmentLookupFunctionArn:
+    Description: ServiceToken for Custom::TgwAttachmentLookup resources in later layers
+    Value: !GetAtt AttachmentLookupFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TgwAttachmentLookupArn'
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'

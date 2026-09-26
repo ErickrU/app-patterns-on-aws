@@ -1,0 +1,415 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 17 Resilience testing | Layer 10 - guardrails.
+  The steady-state hypothesis as code: a CloudWatch Synthetics canary that probes the target
+  application from outside every minute, CloudWatch alarms on customer-visible symptoms (ALB 5xx
+  rate, no healthy targets, p99 latency, canary failures), one composite "steady state violated"
+  alarm that every experiment in layer 20 uses as its stop condition, and an optional Route 53 ARC
+  zonal autoshift configuration for the ALB with the same alarm as practice-run outcome.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Steady-state thresholds }
+        Parameters: [Max5xxRatePercent, LatencyP99ThresholdSeconds, CanaryRuntimeVersion]
+      - Label: { default: Zonal autoshift (optional) }
+        Parameters: [EnableZonalAutoshift]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  Max5xxRatePercent:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    MaxValue: 100
+    Description: Percentage of ALB requests answered with 5xx above which the steady state is considered violated.
+  LatencyP99ThresholdSeconds:
+    Type: Number
+    Default: 2
+    Description: p99 target response time (seconds) above which the steady state is considered violated.
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-10.0
+    Description: >-
+      CloudWatch Synthetics runtime. Runtimes are deprecated periodically; check the current list at
+      https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Library.html
+  EnableZonalAutoshift:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Enable Route 53 ARC zonal autoshift on the ALB: AWS shifts traffic away from an AZ it detects as
+      impaired, and runs weekly 30-minute practice shifts that are rolled back if the steady-state alarm
+      fires. Requires the ALB in layer 00 (cross-zone load balancing is off there for this reason).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  UseZonalAutoshift: !Equals [!Ref EnableZonalAutoshift, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Symptom alarms. These measure what a customer would feel, not what a component reports:
+  # a stopped instance is not a violation (the ALB routes around it); a 5xx rate is.
+  # They double as FIS stop conditions, so their evaluation must be fast (1-minute periods,
+  # 2 of 3 datapoints) to stop an experiment before the impact spreads.
+  # ---------------------------------------------------------------------------
+  Alb5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-steady-state-5xx-rate'
+      AlarmDescription: !Sub 'More than ${Max5xxRatePercent}% of requests fail with 5xx - customers are affected (FIS stop condition)'
+      Metrics:
+        - Id: t5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+            Period: 60
+            Stat: Sum
+        - Id: e5xx
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_ELB_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+            Period: 60
+            Stat: Sum
+        - Id: req
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - Name: LoadBalancer
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+            Period: 60
+            Stat: Sum
+        - Id: rate
+          Expression: (FILL(t5xx, 0) + FILL(e5xx, 0)) / MAX([FILL(req, 1), 1]) * 100
+          Label: 5xx rate (%)
+          ReturnData: true
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref Max5xxRatePercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # "No healthy targets" is the customer-visible version of unhealthy hosts. Losing one AZ leaves
+  # half the fleet healthy, which is fine; losing every target is not.
+  NoHealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-steady-state-no-healthy-hosts'
+      AlarmDescription: The ALB has no healthy target left - every request fails (FIS stop condition)
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Informational: how many targets are down. Expected to fire DURING experiments (that is the
+  # point); it is not a stop condition, so it is not part of the composite alarm.
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-unhealthy-hosts'
+      AlarmDescription: At least one target is failing health checks (expected during EC2 and AZ experiments; Auto Scaling should replace it)
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  LatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-steady-state-latency-p99'
+      AlarmDescription: !Sub 'p99 response time above ${LatencyP99ThresholdSeconds}s - the CPU-stress and network-latency experiments should push this, the AZ experiments should not (FIS stop condition)'
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref LatencyP99ThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Steady-state probe: a canary calls the public endpoint every minute from outside the VPC.
+  # It is the "user" of the game day: if the canary is fine, users are fine, whatever the
+  # component metrics say. It runs before, during and after every experiment.
+  # ---------------------------------------------------------------------------
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-chaos-canary-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 31
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  CanaryArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CanaryArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt CanaryArtifactsBucket.Arn
+              - !Sub '${CanaryArtifactsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  CanaryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: canary-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets   # required by the Synthetics runtime; no resource-level scope
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': CloudWatchSynthetics }
+  SteadyStateCanary:
+    Type: AWS::Synthetics::Canary
+    Properties:
+      # Canary names are limited to 21 characters: "app-patterns-staging" is 20.
+      Name: !Sub '${ProjectName}-${Environment}'
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/steady-state'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: rate(1 minute)      # experiments last 5-10 minutes; a 5-minute canary would miss them
+      RunConfig:
+        TimeoutInSeconds: 30
+        EnvironmentVariables:
+          TARGET_URL: !Sub
+            - 'http://${Alb}/health'
+            - Alb:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          // Two requests per run: /health (cheap, served locally by nginx) and / (the page). The
+          // step fails on any non-2xx status or on a timeout, which is what a user would call "down".
+          exports.handler = async () => {
+            const url = process.env.TARGET_URL;
+            log.info(`Probing ${url}`);
+            await synthetics.executeHttpStep('health', url);
+            await synthetics.executeHttpStep('home', url.replace('/health', '/'));
+            log.info('Steady state holds: both requests returned 2xx');
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  CanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-steady-state-canary'
+      AlarmDescription: The canary cannot reach the application from outside - users are down (FIS stop condition)
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref SteadyStateCanary
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching   # a canary that stops reporting is itself a problem
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # The steady-state hypothesis, as one alarm. Every experiment template lists it as a stop
+  # condition: the moment customers feel it, FIS stops injecting and rolls the actions back.
+  # ---------------------------------------------------------------------------
+  SteadyStateViolatedAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-STEADY-STATE-VIOLATED'
+      AlarmDescription: Customer-visible impact (5xx rate, no healthy targets, p99 latency or canary failures). Running experiments are stopped by this alarm.
+      AlarmRule: !Sub >-
+        ALARM("${Alb5xxRateAlarm}") OR ALARM("${NoHealthyHostsAlarm}") OR
+        ALARM("${LatencyP99Alarm}") OR ALARM("${CanaryFailedAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Optional: Route 53 Application Recovery Controller zonal autoshift for the ALB. AWS moves
+  # traffic away from an impaired AZ on your behalf, and rehearses it (practice runs of ~30 min,
+  # roughly weekly) using the steady-state alarm as the outcome check: if the alarm fires during
+  # a practice run, the shift is rolled back. This is the managed counterpart of the AZ experiment
+  # in layer 20. Blocked windows keep practice runs out of the busiest hours in prod.
+  # ---------------------------------------------------------------------------
+  ZonalAutoshift:
+    Type: AWS::ARCZonalShift::ZonalAutoshiftConfiguration
+    Condition: UseZonalAutoshift
+    Properties:
+      ResourceIdentifier:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbArn'
+      ZonalAutoshiftStatus: ENABLED
+      PracticeRunConfiguration:
+        OutcomeAlarms:
+          - AlarmIdentifier: !GetAtt SteadyStateViolatedAlarm.Arn
+            Type: CLOUDWATCH
+        BlockedWindows: !If
+          - IsProd
+          - ['Mon:08:00-Mon:18:00', 'Tue:08:00-Tue:18:00', 'Wed:08:00-Wed:18:00', 'Thu:08:00-Thu:18:00', 'Fri:08:00-Fri:18:00']
+          - !Ref AWS::NoValue
+
+Outputs:
+  SteadyStateAlarmArn:
+    Description: Composite alarm used as the stop condition of every experiment
+    Value: !GetAtt SteadyStateViolatedAlarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+  SteadyStateAlarmName:
+    Value: !Ref SteadyStateViolatedAlarm
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmName'
+  Alb5xxRateAlarmArn:
+    Value: !GetAtt Alb5xxRateAlarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-Alb5xxRateAlarmArn'
+  NoHealthyHostsAlarmArn:
+    Value: !GetAtt NoHealthyHostsAlarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NoHealthyHostsAlarmArn'
+  LatencyP99AlarmArn:
+    Value: !GetAtt LatencyP99Alarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LatencyP99AlarmArn'
+  CanaryFailedAlarmArn:
+    Value: !GetAtt CanaryFailedAlarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CanaryFailedAlarmArn'
+  UnhealthyHostsAlarmArn:
+    Value: !GetAtt UnhealthyHostsAlarm.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-UnhealthyHostsAlarmArn'
+  CanaryName:
+    Value: !Ref SteadyStateCanary
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CanaryName'

@@ -1,0 +1,632 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain the buckets in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 08 Real-time streaming | Layer 20 - delivery and analytics.
+  Amazon Data Firehose reads the Kinesis Data Stream and lands GZIP-compressed JSON in S3, partitioned
+  by event time with dynamic partitioning. A Glue Data Catalog table with partition projection and an
+  Athena workgroup with saved queries make the landing zone queryable with SQL, without a crawler and
+  without a consumer fleet to operate.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Firehose buffering }
+        Parameters: [BufferIntervalSecondsDev, BufferIntervalSecondsProd, BufferSizeMb]
+      - Label: { default: Athena }
+        Parameters: [AthenaBytesScannedCutoffBytes]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  BufferIntervalSecondsDev:
+    Type: Number
+    Default: 60
+    MinValue: 60
+    MaxValue: 900
+    Description: >-
+      Seconds Firehose buffers before writing an object in dev/staging. 60 s gives fast feedback while
+      you validate the pipeline (one object per active hourly partition every minute). Dynamic
+      partitioning allows 60-900 s.
+  BufferIntervalSecondsProd:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+    Description: >-
+      Seconds Firehose buffers in prod. A longer interval means fewer, larger objects (cheaper and
+      faster Athena scans) at the price of data showing up in S3 up to 5 minutes after the event.
+  BufferSizeMb:
+    Type: Number
+    Default: 64
+    MinValue: 64
+    MaxValue: 128
+    Description: >-
+      Buffer size in MiB. Firehose writes an object when either the size or the interval is reached,
+      whichever comes first. Dynamic partitioning keeps one buffer per partition key and requires at
+      least 64 MiB (maximum 128 MiB).
+  AthenaBytesScannedCutoffBytes:
+    Type: Number
+    Default: 10737418240
+    MinValue: 10000000
+    Description: >-
+      Athena cancels any query in the workgroup that scans more than this many bytes (default 10 GiB,
+      minimum 10 MB). Athena bills per TB scanned, so this is the cost guard-rail of an ad-hoc SQL
+      endpoint that anyone with console access can use.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Why Firehose. The layer 10 consumer reacts to every record within seconds, but keeping the raw
+  # clickstream for analytics is a different problem: append-only, write-once, read with SQL weeks
+  # later. Firehose is a fully managed buffered delivery: it reads the stream with its own delivery
+  # role, batches records for N seconds / M MiB, compresses, encrypts and writes them to S3. There is
+  # no consumer fleet to size, patch or checkpoint, and it scales with the stream. The costs are per
+  # GB ingested plus, here, a dynamic-partitioning add-on: roughly USD 0.02 per GB delivered and
+  # USD 0.005 per 1,000 S3 objects written, plus JQ parsing billed per processing hour (us-east-1
+  # list prices at the time of writing; check the Firehose pricing page).
+  # ---------------------------------------------------------------------------
+
+  # ---------------------------------------------------------------------------
+  # Landing bucket: the raw zone. Objects are written under
+  #   clickstream/year=YYYY/month=MM/day=DD/hour=HH/<firehose object name>.gz
+  # (Hive-style keys, so both partition projection and any Spark/EMR job understand the layout) and
+  # rejected records under clickstream-errors/. Bucket name: <=63 characters, so keep ProjectName at
+  # 15 characters or less when deploying to Regions with long names (for example ap-southeast-1).
+  # ---------------------------------------------------------------------------
+  LandingBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-clickstream-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            # Firehose writes an object per partition per flush and Athena reads them all back:
+            # bucket keys replace one KMS call per object with one per bucket-key rotation.
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-and-expire
+            Status: Enabled
+            Transitions:
+              # Intelligent-Tiering moves partitions nobody queries any more to the infrequent and
+              # archive-instant tiers automatically; Athena still reads them with no retrieval delay.
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  LandingBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LandingBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt LandingBucket.Arn
+              - !Sub '${LandingBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Athena results bucket. Athena writes every result set (CSV + metadata) here; the workgroup below
+  # enforces this location and SSE-KMS for every query. Results are cheap to regenerate, so they
+  # expire after 30 days. Whoever runs queries needs s3:PutObject/GetObject here and
+  # kms:GenerateDataKey/Decrypt on the pattern key (the key policy delegates that to IAM).
+  # ---------------------------------------------------------------------------
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-athena-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-results
+            Status: Enabled
+            ExpirationInDays: 30
+            # Versioning is on (repository default), so expired results become noncurrent versions;
+            # without this rule they would linger forever.
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  AthenaResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AthenaResultsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AthenaResultsBucket.Arn
+              - !Sub '${AthenaResultsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Firehose error logging. Firehose only logs *failures* (S3 or KMS access denied, partition key
+  # extraction errors, throttling) and only when the log group and stream already exist, hence both
+  # are created explicitly. The key policy of layer 00 already allows CloudWatch Logs to use the CMK
+  # for /${ProjectName}/${Environment}/*.
+  # ---------------------------------------------------------------------------
+  FirehoseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/streaming/firehose'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  FirehoseLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref FirehoseLogGroup
+      LogStreamName: s3-delivery
+
+  # ---------------------------------------------------------------------------
+  # Delivery role. Firehose assumes it to read the stream, decrypt the records, write to S3, encrypt
+  # the objects and log failures. Every statement is scoped to this pattern's resources; the KMS
+  # statements use kms:ViaService so the role can only use the key through Kinesis and S3, never call
+  # KMS directly. sts:ExternalId = account id is the confused-deputy guard AWS recommends for Firehose.
+  # No RoleName: the role is referenced only inside this stack and an unnamed role can be replaced
+  # without a naming clash.
+  # ---------------------------------------------------------------------------
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub 'Data Firehose delivery role for ${ProjectName}-${Environment} clickstream to S3'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: firehose.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'sts:ExternalId': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: firehose-clickstream-delivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSourceStream
+                Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:DescribeStreamSummary
+                  - kinesis:GetShardIterator
+                  - kinesis:GetRecords
+                  - kinesis:ListShards
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamArn'
+              # The stream is encrypted with the pattern key: Kinesis decrypts records with the
+              # reader's credentials, so the delivery role needs kms:Decrypt through Kinesis.
+              - Sid: DecryptStreamRecords
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'kinesis.${AWS::Region}.amazonaws.com'
+              - Sid: WriteLandingBucket
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !GetAtt LandingBucket.Arn
+                  - !Sub '${LandingBucket.Arn}/*'
+              # SSE-KMS on the delivered objects: S3 calls KMS on behalf of the role (ViaService s3).
+              - Sid: EncryptLandingObjects
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+              - Sid: WriteDeliveryLogs
+                Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${FirehoseLogGroup}:log-stream:${FirehoseLogStream}'
+              # Not needed while records are delivered as JSON. It is the read access Firehose needs
+              # the day DataFormatConversionConfiguration (Parquet, see pattern 10) is switched on,
+              # scoped to this table so the switch does not require an IAM change.
+              - Sid: ReadGlueSchema
+                Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:GetTableVersion
+                  - glue:GetTableVersions
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${GlueDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${GlueDatabase}/${GlueTable}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # The delivery stream. Kinesis Data Stream as source (Firehose reads it as one more consumer,
+  # sharing the 2 MB/s per shard with the layer 10 consumer), S3 as destination.
+  #
+  # Dynamic partitioning: a JQ expression extracts year/month/day/hour from event_time of every
+  # record and Firehose groups records by that key, so an object only ever contains one hour of
+  # events and the S3 key encodes the partition. Partitioning by *event* time (not by delivery time,
+  # the !{timestamp:...} namespace) means late or replayed records land in the hour they happened,
+  # which is what analytics expects. Records without a parsable event_time go to clickstream-errors/.
+  #
+  # The small-file problem and buffer sizing. Firehose keeps one buffer per active partition key and
+  # flushes each one when BufferSizeMb or the interval is reached. Low-traffic streams hit the
+  # interval first, so with hourly partitions you get about 3600/interval objects per hour: 60 at
+  # 60 s (dev), 12 at 300 s (prod). Athena pays a fixed cost for every object it opens (an S3 GET and
+  # a GZIP stream to start), so a year of 60 s flushes (~525k objects) queries noticeably slower than
+  # the same data in 12 objects an hour; the sweet spot for Athena is 128 MiB-1 GiB per object. Grow
+  # the interval and the size before adding volume, and move to Parquet plus compaction (pattern 10)
+  # when the stream gets busy.
+  #
+  # JSON + GZIP here versus Parquet. The landing zone stores records exactly as produced
+  # (newline-delimited JSON, GZIP-compressed, typically 5-10x smaller): lossless, no schema needed at
+  # delivery time (a new field is one ALTER TABLE ADD COLUMNS away), no conversion charge. The cost
+  # is on the query side: JSON is row-oriented, so Athena reads whole objects even when a query needs
+  # two columns. Firehose can convert to Parquet on the fly (DataFormatConversionConfiguration, about
+  # USD 0.018/GB), which lets Athena read only the columns referenced and usually cuts scanned bytes
+  # by another 5-10x. Pattern 10 (data lake) does that; keep this raw zone as the source of truth.
+  # ---------------------------------------------------------------------------
+  DeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub '${ProjectName}-${Environment}-clickstream-to-s3'
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamArn'
+        RoleARN: !GetAtt FirehoseRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt LandingBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        # partitionKeyFromQuery:<name> refers to the keys produced by the MetadataExtraction processor.
+        Prefix: 'clickstream/year=!{partitionKeyFromQuery:year}/month=!{partitionKeyFromQuery:month}/day=!{partitionKeyFromQuery:day}/hour=!{partitionKeyFromQuery:hour}/'
+        # Required when dynamic partitioning is on and it must not use partitionKeyFromQuery (the
+        # extraction may be what failed). error-output-type is e.g. processing-failed.
+        ErrorOutputPrefix: 'clickstream-errors/!{firehose:error-output-type}/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/'
+        BufferingHints:
+          IntervalInSeconds: !If [IsProd, !Ref BufferIntervalSecondsProd, !Ref BufferIntervalSecondsDev]
+          SizeInMBs: !Ref BufferSizeMb
+        # GZIP is what Athena, Spark and every JSON tool read natively; objects get the .gz suffix.
+        CompressionFormat: GZIP
+        EncryptionConfiguration:
+          KMSEncryptionConfig:
+            AWSKMSKeyARN:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: !Ref FirehoseLogGroup
+          LogStreamName: !Ref FirehoseLogStream
+        # No raw backup copy: the destination *is* the raw copy and the Kinesis stream retains the
+        # records for the replay window configured in layer 00.
+        S3BackupMode: Disabled
+        DynamicPartitioningConfiguration:
+          Enabled: true
+          RetryOptions:
+            DurationInSeconds: 300   # retry S3 delivery for 5 minutes before writing to the error prefix
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            # event_time is ISO 8601 (2026-09-25T12:34:56Z): fixed offsets make the JQ query trivial and
+            # cheap. year=[0:4], month=[5:7], day=[8:10], hour=[11:13] already carry the leading zeros
+            # the partition projection below expects (projection.<key>.digits = 2).
+            - Type: MetadataExtraction
+              Parameters:
+                - ParameterName: MetadataExtractionQuery
+                  ParameterValue: '{year: .event_time[0:4], month: .event_time[5:7], day: .event_time[8:10], hour: .event_time[11:13]}'
+                - ParameterName: JsonParsingEngine
+                  ParameterValue: JQ-1.6
+            # Firehose concatenates records as-is; this processor guarantees one JSON object per line
+            # (what the JSON SerDe needs) even when a producer forgets the terminator. The producer of
+            # this pattern already ends each record with \n; the resulting empty line between records
+            # does not fail Athena queries (ignore.malformed.json below), but if you control the
+            # producer, send records without the trailing newline and let Firehose add it.
+            - Type: AppendDelimiterToRecord
+              Parameters:
+                - ParameterName: Delimiter
+                  ParameterValue: '\n'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Glue Data Catalog: the schema Athena (and Spark, Redshift Spectrum, QuickSight) queries against.
+  # Athena identifiers should be lower-case letters, digits and underscores; anything else has to be
+  # double-quoted in every query. ProjectName allows hyphens, so the database name replaces them with
+  # underscores (Fn::Split + Fn::Join is CloudFormation's string replace): app-patterns/dev becomes
+  # app_patterns_dev_clickstream. Glue databases and tables are not taggable in CloudFormation.
+  # ---------------------------------------------------------------------------
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Join ['_', [!Join ['_', !Split ['-', !Ref ProjectName]], !Ref Environment, clickstream]]
+        Description: !Sub 'Raw clickstream landed by Firehose for ${ProjectName}-${Environment} (pattern 08)'
+
+  # Partition projection instead of a crawler. Athena computes the partition values from the WHERE
+  # clause and the ranges declared here, then reads storage.location.template for each value, instead
+  # of listing partitions in the catalog. No Glue crawler (DPU-hours, a schedule, schema drift
+  # surprises), no MSCK REPAIR TABLE, no Lambda adding a partition after each Firehose delivery, and
+  # no GetPartitions throttling once the table has tens of thousands of partitions. The two rules:
+  # queries must filter on the partition columns (otherwise Athena enumerates every combination in
+  # the ranges, ~62k prefixes for 2024-2030, most of them empty) and projection.year.range has to be
+  # widened before 2031.
+  GlueTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref GlueDatabase
+      TableInput:
+        Name: clickstream_raw
+        Description: Raw clickstream events, newline-delimited JSON, GZIP, partitioned by event time (UTC)
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: json
+          compressionType: gzip
+          projection.enabled: 'true'
+          projection.year.type: integer
+          projection.year.range: '2024,2030'
+          projection.month.type: integer
+          projection.month.range: '1,12'
+          projection.month.digits: '2'
+          projection.day.type: integer
+          projection.day.range: '1,31'
+          projection.day.digits: '2'
+          projection.hour.type: integer
+          projection.hour.range: '0,23'
+          projection.hour.digits: '2'
+          # ${!year} is the Fn::Sub escape: Athena receives the literal ${year} placeholder.
+          storage.location.template: !Sub 's3://${LandingBucket}/clickstream/year=${!year}/month=${!month}/day=${!day}/hour=${!hour}/'
+        PartitionKeys:
+          - { Name: year, Type: string, Comment: 'Event year (UTC), from event_time' }
+          - { Name: month, Type: string, Comment: 'Event month 01-12' }
+          - { Name: day, Type: string, Comment: 'Event day 01-31' }
+          - { Name: hour, Type: string, Comment: 'Event hour 00-23' }
+        StorageDescriptor:
+          Location: !Sub 's3://${LandingBucket}/clickstream/'
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          Compressed: true
+          SerdeInfo:
+            # OpenX JSON SerDe: one JSON object per line. ignore.malformed.json returns NULLs for a
+            # broken line instead of failing the whole query on a single bad record.
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+            Parameters:
+              ignore.malformed.json: 'true'
+          # Everything is a string on purpose: this is the raw zone, casting belongs in the query or
+          # in the curated (Parquet) table of pattern 10. Unknown fields in a record are ignored;
+          # add a column here to expose a new producer field, no rewrite of old objects needed.
+          Columns:
+            - { Name: event_id, Type: string, Comment: 'Producer-generated unique id (dedup key)' }
+            - { Name: event_time, Type: string, Comment: 'ISO 8601 UTC, e.g. 2026-09-25T12:34:56Z' }
+            - { Name: user_id, Type: string }
+            - { Name: session_id, Type: string }
+            - { Name: event_type, Type: string, Comment: 'page_view, add_to_cart, purchase, ...' }
+            - { Name: page, Type: string }
+            - { Name: country, Type: string, Comment: 'ISO 3166-1 alpha-2' }
+            - { Name: device, Type: string, Comment: 'desktop, mobile, tablet' }
+
+  # ---------------------------------------------------------------------------
+  # Athena workgroup: the SQL endpoint. EnforceWorkGroupConfiguration makes the results location,
+  # the encryption and the per-query scan limit non-negotiable for anyone using the workgroup, and
+  # PublishCloudWatchMetrics gives you scanned bytes and query time per workgroup.
+  # ---------------------------------------------------------------------------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-clickstream'
+      Description: !Sub 'Ad-hoc SQL over the ${ProjectName}-${Environment} raw clickstream (pattern 08)'
+      State: ENABLED
+      # Deleting a workgroup that has query history fails without this; needed for destroy-pattern.sh.
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: !Ref AthenaBytesScannedCutoffBytes
+        RequesterPaysEnabled: false
+        EngineVersion:
+          SelectedEngineVersion: Athena engine version 3
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${AthenaResultsBucket}/results/'
+          EncryptionConfiguration:
+            EncryptionOption: SSE_KMS
+            KmsKey:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Saved queries. Each one filters on year/month/day so partition projection resolves exactly the
+  # prefixes needed (24 for one day). Edit the date in the console before running.
+  NamedQueryEventsPerType:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 01 - events per type for one day
+      Description: Count of events by event_type for a given day (edit the partition filter)
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+        -- Events per type for one day. The WHERE clause on the partition columns is what keeps the
+        -- scan small: partition projection turns it into exactly 24 S3 prefixes.
+        SELECT event_type, count(*) AS events
+        FROM "${GlueDatabase}"."${GlueTable}"
+        WHERE year = '2026' AND month = '09' AND day = '25'
+        GROUP BY event_type
+        ORDER BY events DESC;
+
+  NamedQueryTopPages:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 02 - top 20 pages by page views for one day
+      Description: Most viewed pages (event_type = page_view) for a given day
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+        -- Top 20 pages by page views for one day, with distinct sessions as a second signal.
+        SELECT page,
+               count(*)                    AS page_views,
+               count(DISTINCT session_id)  AS sessions
+        FROM "${GlueDatabase}"."${GlueTable}"
+        WHERE year = '2026' AND month = '09' AND day = '25'
+          AND event_type = 'page_view'
+        GROUP BY page
+        ORDER BY page_views DESC
+        LIMIT 20;
+
+  NamedQueryPurchasesPerHour:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 03 - purchases per hour for one day
+      Description: Purchases and distinct buyers per hour (UTC) for a given day
+      Database: !Ref GlueDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+        -- Purchases per hour for one day. hour is a partition column, so grouping by it is free and
+        -- an hour with no purchases simply does not appear.
+        SELECT hour,
+               count(*)                 AS purchases,
+               count(DISTINCT user_id)  AS buyers
+        FROM "${GlueDatabase}"."${GlueTable}"
+        WHERE year = '2026' AND month = '09' AND day = '25'
+          AND event_type = 'purchase'
+        GROUP BY hour
+        ORDER BY hour;
+
+Outputs:
+  LandingBucketName:
+    Description: S3 bucket receiving the raw clickstream (clickstream/ and clickstream-errors/ prefixes)
+    Value: !Ref LandingBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LandingBucketName'
+  LandingBucketArn:
+    Description: Landing bucket ARN (IAM scoping for readers and for pattern 10)
+    Value: !GetAtt LandingBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LandingBucketArn'
+  AthenaResultsBucketName:
+    Description: S3 bucket where the Athena workgroup writes query results
+    Value: !Ref AthenaResultsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AthenaResultsBucketName'
+  FirehoseDeliveryStreamName:
+    Description: Firehose delivery stream name (CloudWatch dimension DeliveryStreamName for layer 30 alarms)
+    Value: !Ref DeliveryStream
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirehoseDeliveryStreamName'
+  FirehoseLogGroupName:
+    Description: Log group where Firehose reports delivery failures
+    Value: !Ref FirehoseLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirehoseLogGroupName'
+  GlueDatabaseName:
+    Description: Glue Data Catalog database (underscored form of the project and environment names)
+    Value: !Ref GlueDatabase
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+  GlueTableName:
+    Description: Glue table over the raw clickstream (partition projection, no crawler)
+    Value: !Ref GlueTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GlueTableName'
+  AthenaWorkGroupName:
+    Description: Athena workgroup to select before running queries (enforced results location and scan cap)
+    Value: !Ref AthenaWorkGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AthenaWorkGroupName'
+  SampleAthenaQuery:
+    Description: Paste into the Athena console (workgroup above) to validate the pipeline end to end; adjust the date
+    Value: !Sub >-
+      SELECT event_type, count(*) AS events FROM "${GlueDatabase}"."${GlueTable}"
+      WHERE year = '2026' AND month = '09' AND day = '25' GROUP BY event_type ORDER BY events DESC

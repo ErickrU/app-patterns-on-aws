@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "security-oncall@example.com" },
+  { "ParameterKey": "IsOrganizationTrail", "ParameterValue": "false" },
+  { "ParameterKey": "RequiredTagKey1", "ParameterValue": "Project" },
+  { "ParameterKey": "RequiredTagKey2", "ParameterValue": "Environment" }
+]

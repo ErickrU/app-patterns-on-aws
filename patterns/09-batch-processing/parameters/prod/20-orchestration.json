@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "InputPrefix", "ParameterValue": "incoming/" },
+  { "ParameterKey": "MaxInputsPerRun", "ParameterValue": "500" },
+  { "ParameterKey": "MaxConcurrency", "ParameterValue": "40" },
+  { "ParameterKey": "RunTimeoutSeconds", "ParameterValue": "21600" },
+  { "ParameterKey": "ScheduleExpression", "ParameterValue": "cron(0 2 * * ? *)" },
+  { "ParameterKey": "ScheduleTimezone", "ParameterValue": "Europe/Madrid" },
+  { "ParameterKey": "FlexibleWindowMinutes", "ParameterValue": "15" },
+  { "ParameterKey": "ScheduleState", "ParameterValue": "ENABLED" }
+]

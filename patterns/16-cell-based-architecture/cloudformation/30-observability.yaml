@@ -1,0 +1,246 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 16 Cell-based architecture | Layer 30 - fleet observability.
+  Router alarms (API 5xx, p99 latency, function errors and throttles, cells reported unavailable),
+  a composite "router unhealthy" alarm, and the fleet dashboard that aggregates every cell by the
+  CellId dimension of the Embedded Metric Format metrics, so adding a cell needs no dashboard change.
+  Per-cell alarms and dashboards live in each cell stack (layer 10).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [Router5xxThreshold, RouterLatencyP99ThresholdMs]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  Router5xxThreshold:
+    Type: Number
+    Default: 10
+    Description: >-
+      5xx per minute at the router that trigger the alarm. Note that 5xx from ONE sick cell pass
+      through the router: compare with the per-cell alarms before blaming the router.
+  RouterLatencyP99ThresholdMs:
+    Type: Number
+    Default: 1500
+    Description: p99 latency (ms) at the router, including the hop to the cell.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Router alarms. The router is the one component whose failure hits every tenant, so its
+  # thresholds are tighter than a cell's.
+  # ---------------------------------------------------------------------------
+  Router5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-router-5xx'
+      AlarmDescription: 5xx at the router. If only one cell's alarm is also red, the router is passing that cell's errors through; if none is, the router itself is failing.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterStageName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref Router5xxThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RouterLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-router-latency-p99'
+      AlarmDescription: p99 latency at the router is above the SLO - look at the per-cell latency widget to see whether one cell is slow or all are
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterStageName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref RouterLatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RouterFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-router-function-errors'
+      AlarmDescription: Unhandled errors in the router function (mapping table unreachable with an empty cache, bad cell endpoint, code bug)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !If [IsProd, 1, 10]
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RouterThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-router-throttles'
+      AlarmDescription: The router function is throttled - every tenant is affected; raise the concurrency quota or provisioned concurrency (REL 1)
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # EMF metric from the router: requests rejected with 503 because the target cell was marked
+  # unhealthy/draining in the mapping table or its circuit breaker was open. Expected during a
+  # planned drain; unexpected otherwise.
+  CellUnavailableAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-router-cell-unavailable'
+      AlarmDescription: The router is failing fast for at least one cell (status not healthy or breaker open). Check the per-cell alarms and the mapping table status values.
+      Namespace:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+      MetricName: CellUnavailable
+      Dimensions:
+        - { Name: Service, Value: router }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RouterUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ROUTER-UNHEALTHY'
+      AlarmDescription: The shared routing layer is failing - this is the fleet-wide alarm; cell alarms are the per-slice ones
+      AlarmRule: !Sub >-
+        ALARM("${Router5xxAlarm}") OR ALARM("${RouterLatencyP99Alarm}") OR
+        ALARM("${RouterFunctionErrorsAlarm}") OR ALARM("${RouterThrottlesAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Fleet dashboard. SEARCH expressions over the CellId dimension pick up every cell that has
+  # ever emitted a metric: deploy cell-03 and it appears here without touching this template.
+  # The API Gateway and Lambda searches use the bare token "cell", which matches names such as
+  # <project>-<env>-cell-01 (search terms match whole tokens, not substrings); that is why the
+  # router and control-plane functions are named without the word "cell".
+  # Read it as: is it the fleet (router row) or one slice (cell rows)?
+  # ---------------------------------------------------------------------------
+  FleetDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-cell-fleet'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - cell fleet. Row 1: the router (every tenant). Rows 2-3: one line per cell (a slice of tenants). A single red line = blast radius 1/N." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Router: requests and 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${RouterApiName}", "Stage", "${RouterStage}" ],
+                               [ ".", "5XXError", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Router: latency p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${RouterApiName}", "Stage", "${RouterStage}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Router: cells reported unavailable, by cell", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Service,CellId} MetricName=\"CellUnavailable\"', 'Sum', 60)", "id": "u", "label": "" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Requests by cell", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},CellId} MetricName=\"Requests\"', 'Sum', 60)", "id": "r", "label": "" } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Errors by cell", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},CellId} MetricName=\"Errors\"', 'Sum', 60)", "id": "e", "label": "" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Latency p99 by cell (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},CellId} MetricName=\"LatencyMs\"', 'p99', 60)", "id": "l", "label": "" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Routed requests by cell (router view)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},Service,CellId} MetricName=\"RoutedRequests\"', 'Sum', 60)", "id": "rr", "label": "" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Cell API 5xx (API Gateway view)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/ApiGateway,ApiName,Stage} MetricName=\"5XXError\" cell', 'Sum', 60)", "id": "c5", "label": "" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Cell function concurrency", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/Lambda,FunctionName} MetricName=\"ConcurrentExecutions\" cell', 'Maximum', 60)", "id": "cc", "label": "" } ] ] } }
+            ]
+          }
+        - Namespace:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+          RouterApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterApiName'
+          RouterStage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RouterStageName'
+
+Outputs:
+  FleetDashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${FleetDashboard}'
+  RouterCompositeAlarmName:
+    Description: The fleet-wide alarm to route to on-call (cell alarms are per slice)
+    Value: !Ref RouterUnhealthyAlarm

@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "InstanceTypeDev", "ParameterValue": "t4g.small" },
+  { "ParameterKey": "RestrictToCloudFront", "ParameterValue": "false" }
+]

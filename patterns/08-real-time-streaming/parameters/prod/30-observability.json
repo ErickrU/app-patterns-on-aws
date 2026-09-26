@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "IteratorAgeThresholdMs", "ParameterValue": "30000" },
+  { "ParameterKey": "DataFreshnessThresholdSeconds", "ParameterValue": "600" }
+]

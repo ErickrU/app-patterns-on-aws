@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "EnableReplicationTimeControl", "ParameterValue": "true" },
+  { "ParameterKey": "ReplicateDeleteMarkers", "ParameterValue": "false" }
+]

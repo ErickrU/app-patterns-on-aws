@@ -1,0 +1,321 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain data in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 12 DR backup and restore | Layer 20 - primary Region application data.
+  Deployed in the PRIMARY REGION. Example application data protected two ways: an S3 bucket
+  with Cross-Region Replication to the replica bucket of layer 05 (optional Replication Time
+  Control, replication metrics, KMS re-encryption) and a DynamoDB table with point-in-time
+  recovery. Both carry the Backup=daily tag, so the backup plan of layer 10 picks them up.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: DR Region (outputs of layers 00 and 05) }
+        Parameters: [DestinationBucketArn, DestinationKmsKeyArn]
+      - Label: { default: Replication }
+        Parameters: [EnableReplicationTimeControl, ReplicateDeleteMarkers]
+      - Label: { default: Backup selection }
+        Parameters: [BackupTagKey, BackupTagValue]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DestinationBucketArn:
+    Type: String
+    Default: ''
+    Description: >-
+      ARN of the replica bucket in the DR Region (output ReplicaBucketArn of layer 05; deploy.sh
+      passes it). Leave empty to create the source bucket without replication.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:s3:::[a-z0-9.-]{3,63}$'
+    ConstraintDescription: empty or an S3 bucket ARN
+  DestinationKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      ARN of the KMS key in the DR Region (output DrKmsKeyArn of layer 00). Replicated objects are
+      re-encrypted with it. Required when DestinationBucketArn is set.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key/[a-f0-9-]+$'
+    ConstraintDescription: empty or a KMS key ARN
+  EnableReplicationTimeControl:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      S3 Replication Time Control: 99.99% of objects replicated within 15 minutes, backed by an
+      SLA, for an extra ~USD 0.015/GB. Turns a best-effort RPO into a measurable one.
+  ReplicateDeleteMarkers:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Replicate delete markers to the DR bucket. false (default) means a delete in the primary
+      Region does not delete the replica, which protects against accidental or malicious mass
+      deletion at the cost of manual clean-up after a real delete.
+  BackupTagKey:
+    Type: String
+    Default: Backup
+    Description: Must match layer 10.
+  BackupTagValue:
+    Type: String
+    Default: daily
+    Description: Must match layer 10.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasDestination: !And
+    - !Not [!Equals [!Ref DestinationBucketArn, '']]
+    - !Not [!Equals [!Ref DestinationKmsKeyArn, '']]
+  UseRtc: !Equals [!Ref EnableReplicationTimeControl, 'true']
+  DeleteMarkers: !Equals [!Ref ReplicateDeleteMarkers, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Replication role: S3 assumes it to read versions from the source and write them to the
+  # destination. Permissions follow the AWS documentation for KMS-encrypted replication,
+  # scoped to the two buckets and the two keys. The DR Region is derived from the key ARN.
+  # Named because layer 05 may reference it and because it is easy to find in CloudTrail.
+  # ---------------------------------------------------------------------------
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: HasDestination
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-s3-replication'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: s3.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: cross-region-replication
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSourceBucketConfiguration
+                Effect: Allow
+                Action:
+                  - s3:GetReplicationConfiguration
+                  - s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-data-${AWS::AccountId}-${AWS::Region}'
+              - Sid: ReadSourceObjectVersions
+                Effect: Allow
+                Action:
+                  - s3:GetObjectVersionForReplication
+                  - s3:GetObjectVersionAcl
+                  - s3:GetObjectVersionTagging
+                  - s3:GetObjectRetention
+                  - s3:GetObjectLegalHold
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-data-${AWS::AccountId}-${AWS::Region}/*'
+              - Sid: WriteReplicas
+                Effect: Allow
+                Action:
+                  - s3:ReplicateObject
+                  - s3:ReplicateDelete
+                  - s3:ReplicateTags
+                  - s3:GetObjectVersionTagging
+                Resource: !Sub '${DestinationBucketArn}/*'
+              # Decrypt source objects: only when S3 in this Region asks, only for this bucket.
+              - Sid: DecryptSourceObjects
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringLike:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+                    'kms:EncryptionContext:aws:s3:arn': !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-data-${AWS::AccountId}-${AWS::Region}/*'
+              # Encrypt replicas with the DR key: only when S3 in the DR Region asks, only for the replica bucket.
+              - Sid: EncryptReplicaObjects
+                Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:GenerateDataKey
+                Resource: !Ref DestinationKmsKeyArn
+                Condition:
+                  StringLike:
+                    'kms:ViaService': !Sub
+                      - 's3.${DrRegion}.amazonaws.com'
+                      - DrRegion: !Select [3, !Split [':', !Ref DestinationKmsKeyArn]]
+                    'kms:EncryptionContext:aws:s3:arn': !Sub '${DestinationBucketArn}/*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+
+  # ---------------------------------------------------------------------------
+  # Source bucket: the application's data. Versioned (required for replication and for AWS
+  # Backup continuous backup), KMS-encrypted with the layer 10 key, EventBridge notifications
+  # on (AWS Backup needs them for S3 continuous backup), replication rule to the DR bucket.
+  # ---------------------------------------------------------------------------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-data-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !If [IsProd, 90, 30]
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      ReplicationConfiguration: !If
+        - HasDestination
+        - Role: !GetAtt ReplicationRole.Arn
+          Rules:
+            - Id: replicate-everything-to-dr
+              Status: Enabled
+              Priority: 1
+              Filter:
+                Prefix: ''
+              # With a Filter element, DeleteMarkerReplication must be stated explicitly.
+              DeleteMarkerReplication:
+                Status: !If [DeleteMarkers, Enabled, Disabled]
+              # Objects encrypted with SSE-KMS are only replicated when opted in.
+              SourceSelectionCriteria:
+                SseKmsEncryptedObjects:
+                  Status: Enabled
+              Destination:
+                Bucket: !Ref DestinationBucketArn
+                StorageClass: STANDARD
+                EncryptionConfiguration:
+                  ReplicaKmsKeyID: !Ref DestinationKmsKeyArn
+                # Replication metrics (ReplicationLatency, OperationsFailedReplication) feed the
+                # alarms in layer 30 and are free; RTC adds the 15-minute SLA and a per-GB fee.
+                Metrics:
+                  Status: Enabled
+                  EventThreshold:
+                    Minutes: 15
+                ReplicationTime: !If
+                  - UseRtc
+                  - Status: Enabled
+                    Time:
+                      Minutes: 15
+                  - !Ref AWS::NoValue
+        - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: primary-region }
+        # Opts the bucket into AWS Backup (layer 10): continuous backup gives point-in-time
+        # restore of the whole bucket, which replication alone cannot (it faithfully replicates
+        # a ransomware run too, only delayed by NoncurrentVersionRetentionDays in layer 05).
+        - { Key: !Ref BackupTagKey, Value: !Ref BackupTagValue }
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub '${DataBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Demo DynamoDB table: something for the backup plan to protect on day one so you can watch a
+  # backup job, a copy job and a restore test complete. On-demand capacity costs nothing while
+  # idle. PITR gives 35 days of second-granularity restore inside the Region; AWS Backup adds
+  # the cross-Region copy.
+  # ---------------------------------------------------------------------------
+  DemoTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-orders'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: primary-region }
+        - { Key: !Ref BackupTagKey, Value: !Ref BackupTagValue }
+
+Outputs:
+  DataBucketName:
+    Value: !Ref DataBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataBucketName'
+  DataBucketArn:
+    Value: !GetAtt DataBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataBucketArn'
+  ReplicationRuleId:
+    Description: Dimension value for AWS/S3 replication metrics (layer 30)
+    Value: replicate-everything-to-dr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-S3ReplicationRuleId'
+  DestinationBucketName:
+    Description: Replica bucket name (dimension for replication metrics), or none
+    Value: !If [HasDestination, !Select [1, !Split [':::', !Ref DestinationBucketArn]], none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataReplicaBucketNameForMetrics'
+  DemoTableName:
+    Value: !Ref DemoTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DemoTableName'
+  DemoTableArn:
+    Value: !GetAtt DemoTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DemoTableArn'

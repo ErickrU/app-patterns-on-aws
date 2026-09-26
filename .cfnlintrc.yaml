@@ -1,0 +1,14 @@
+# cfn-lint configuration for the whole repository.
+# Templates are validated against all commercial regions we expect people to deploy to.
+regions:
+  - us-east-1
+  - us-west-2
+  - eu-west-1
+ignore_checks:
+  # W3005: DependsOn is redundant when a Ref/GetAtt already implies the dependency.
+  # We sometimes keep an explicit DependsOn for readability (for example IGW attachment before routes).
+  - W3005
+  # W1020: Fn::Sub without variables. We keep !Sub on strings that may gain variables later.
+  - W1020
+  # I: informational rules (e.g. I3042 hard-coded partitions in ARNs handled via AWS::Partition).
+  - I

@@ -1,0 +1,12 @@
+[
+  { "ParameterKey": "HostedZoneId", "ParameterValue": "Z0123456789ABCDEFGHIJ" },
+  { "ParameterKey": "DomainName", "ParameterValue": "app.example.com" },
+  { "ParameterKey": "HealthCheckPath", "ParameterValue": "/health" },
+  { "ParameterKey": "EnableArc", "ParameterValue": "true" },
+  { "ParameterKey": "EnableScheduledDrill", "ParameterValue": "true" },
+  { "ParameterKey": "DrillSchedule", "ParameterValue": "cron(0 6 ? * SUN#1 *)" },
+  { "ParameterKey": "DrillHoldMinutes", "ParameterValue": "30" },
+  { "ParameterKey": "VcpusPerInstance", "ParameterValue": "2" },
+  { "ParameterKey": "CanarySchedule", "ParameterValue": "rate(1 minute)" },
+  { "ParameterKey": "ReplicationLagThresholdMs", "ParameterValue": "1000" }
+]

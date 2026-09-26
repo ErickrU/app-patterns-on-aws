@@ -1,0 +1,11 @@
+[
+  { "ParameterKey": "VaultLockMode", "ParameterValue": "governance" },
+  { "ParameterKey": "VaultMinRetentionDays", "ParameterValue": "7" },
+  { "ParameterKey": "VaultMaxRetentionDays", "ParameterValue": "400" },
+  { "ParameterKey": "EnableContinuousBackup", "ParameterValue": "true" },
+  { "ParameterKey": "EnableAuditFramework", "ParameterValue": "true" },
+  { "ParameterKey": "CreateReportsServiceLinkedRole", "ParameterValue": "true" },
+  { "ParameterKey": "EnableRestoreTesting", "ParameterValue": "true" },
+  { "ParameterKey": "ExplicitResourceArns", "ParameterValue": "arn:aws:rds:us-east-1:123456789012:db:REPLACE-WITH-DATABASE-ID,arn:aws:dynamodb:us-east-1:123456789012:table/REPLACE-WITH-TABLE-NAME" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "dr-oncall@example.com" }
+]

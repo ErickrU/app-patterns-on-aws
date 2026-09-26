@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "KubernetesVersion", "ParameterValue": "1.31" },
+  { "ParameterKey": "PublicAccessCidrs", "ParameterValue": "203.0.113.0/24" },
+  { "ParameterKey": "AdminRoleArn", "ParameterValue": "arn:aws:iam::123456789012:role/REPLACE-WITH-PLATFORM-ADMIN-ROLE" }
+]

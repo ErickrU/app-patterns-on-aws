@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ExperimentDurationMinutes", "ParameterValue": "3" },
+  { "ParameterKey": "EnableRecurringExperiment", "ParameterValue": "true" },
+  { "ParameterKey": "RecurringSchedule", "ParameterValue": "cron(0 10 ? * TUE *)" }
+]

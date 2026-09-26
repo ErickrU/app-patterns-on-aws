@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "EmbeddingModelId", "ParameterValue": "amazon.titan-embed-text-v2:0" },
+  { "ParameterKey": "DocumentPrefix", "ParameterValue": "knowledge/" },
+  { "ParameterKey": "ChunkingStrategy", "ParameterValue": "HIERARCHICAL" },
+  { "ParameterKey": "SyncScheduleExpression", "ParameterValue": "rate(1 hour)" },
+  { "ParameterKey": "GroundingThreshold", "ParameterValue": "0.7" },
+  { "ParameterKey": "RelevanceThreshold", "ParameterValue": "0.6" },
+  { "ParameterKey": "GuardrailRevision", "ParameterValue": "1" }
+]

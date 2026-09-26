@@ -1,0 +1,796 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 04 Static website with CDN | Layer 00 - main.
+  Private, versioned, KMS-encrypted S3 bucket served by Amazon CloudFront through Origin Access
+  Control; optional second bucket kept in sync by S3 replication and used as a failover origin in
+  an origin group; HTTP/3, Brotli/gzip, custom cache policies (long TTL for hashed assets, short TTL
+  for HTML), security response headers (CSP, HSTS), a CloudFront Function for index.html rewrites,
+  clean URLs and www-to-apex redirects; optional custom domain (ACM + Route 53), CloudFront-scope
+  WAF and standard logs v2 when deployed in us-east-1; SNS alarm topic and KMS key.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Site behaviour }
+        Parameters: [RoutingMode, EnableFailoverOrigin, PriceClass, ContentSecurityPolicy]
+      - Label: { default: Custom domain (optional) }
+        Parameters: [DomainName, HostedZoneId, CertificateArn, CreateWwwRedirect]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  RoutingMode:
+    Type: String
+    Default: static
+    AllowedValues: [static, spa]
+    Description: >-
+      static: /about and /about/ serve /about/index.html (static site generators). spa: any path
+      without a file extension serves /index.html (client-side routers). Files with extensions are
+      always served as-is.
+  EnableFailoverOrigin:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create a second bucket, replicate every object to it and use it as a failover origin in a
+      CloudFront origin group. Protects against a broken bucket policy, accidental emptying or an
+      S3 issue affecting one bucket. For Regional resilience point the failover at a replica in
+      another Region instead (see README).
+  PriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: Edge locations to use. PriceClass_100 = North America and Europe (cheapest).
+  ContentSecurityPolicy:
+    Type: String
+    Default: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+    Description: Content-Security-Policy header. Tighten style-src with nonces/hashes when your build allows it; add analytics/API origins to connect-src.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional apex domain for the site (for example example.com). Requires HostedZoneId and CertificateArn.
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route 53 hosted zone id that owns DomainName.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate ARN covering DomainName (and www.DomainName if CreateWwwRedirect). MUST be in us-east-1.
+  CreateWwwRedirect:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Also serve www.<DomainName> and redirect it (301) to the apex. Ignored without a domain.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsSpa: !Equals [!Ref RoutingMode, spa]
+  Failover: !Equals [!Ref EnableFailoverOrigin, 'true']
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  HasDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref CertificateArn, '']]
+  WwwRedirect: !And [!Condition HasDomain, !Equals [!Ref CreateWwwRedirect, 'true']]
+  # CLOUDFRONT-scope web ACLs and CloudFront standard logs (v2) are managed from us-east-1.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS key: S3 objects (both buckets), SNS, log groups.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} static site key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # CloudFront reads SSE-KMS objects through Origin Access Control (distributions of this account only).
+          - Sid: AllowCloudFrontOriginAccessControl
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 04-static-website-cdn }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (used by layer 10)
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Buckets. The site bucket is never public: CloudFront reads it with SigV4 through Origin Access
+  # Control, your pipeline writes it with IAM. Versioning makes every deploy reversible.
+  # ---------------------------------------------------------------------------
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-site-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-deploys
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !If [IsProd, 90, 30]   # how far back you can roll a deploy
+              NewerNoncurrentVersions: 5             # always keep the last 5 versions regardless of age
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # Same-Region Replication keeps the failover bucket identical without a second upload step.
+      ReplicationConfiguration: !If
+        - Failover
+        - Role: !GetAtt ReplicationRole.Arn
+          Rules:
+            - Id: mirror-to-failover
+              Status: Enabled
+              Priority: 1
+              Filter: { Prefix: '' }
+              DeleteMarkerReplication: { Status: Enabled }
+              SourceSelectionCriteria:
+                SseKmsEncryptedObjects: { Status: Enabled }
+              Destination:
+                Bucket: !GetAtt FailoverBucket.Arn
+                EncryptionConfiguration:
+                  ReplicaKmsKeyID: !GetAtt KmsKey.Arn
+                ReplicationTime: { Status: Enabled, Time: { Minutes: 15 } }   # RTC: 99.99% within 15 min, with metrics
+                Metrics: { Status: Enabled, EventThreshold: { Minutes: 15 } }
+        - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 04-static-website-cdn }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  FailoverBucket:
+    Type: AWS::S3::Bucket
+    Condition: Failover
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-site-failover-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled   # required for replication
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-deploys
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !If [IsProd, 90, 30]
+              NewerNoncurrentVersions: 5
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 04-static-website-cdn }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # The source bucket ARN is spelled out (not GetAtt) to avoid a dependency cycle:
+  # SiteBucket -> ReplicationRole -> SiteBucket.
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: Failover
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: s3.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: replicate-site
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSource
+                Effect: Allow
+                Action:
+                  - s3:GetReplicationConfiguration
+                  - s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-site-${AWS::AccountId}-${AWS::Region}'
+              - Sid: ReadSourceObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObjectVersionForReplication
+                  - s3:GetObjectVersionAcl
+                  - s3:GetObjectVersionTagging
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-site-${AWS::AccountId}-${AWS::Region}/*'
+              - Sid: WriteDestination
+                Effect: Allow
+                Action:
+                  - s3:ReplicateObject
+                  - s3:ReplicateDelete
+                  - s3:ReplicateTags
+                Resource: !Sub '${FailoverBucket.Arn}/*'
+              - Sid: UseKeyViaS3
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+
+  # ---------------------------------------------------------------------------
+  # Origin Access Control and bucket policies: only this distribution may read, only over TLS.
+  # ---------------------------------------------------------------------------
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${ProjectName}-${Environment}-site-oac'
+        Description: CloudFront access to the site buckets
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SiteBucket.Arn
+              - !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  FailoverBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: Failover
+    Properties:
+      Bucket: !Ref FailoverBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub '${FailoverBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FailoverBucket.Arn
+              - !Sub '${FailoverBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Cache policies. The TTL a viewer gets is: origin Cache-Control if present (clamped to Min/Max),
+  # otherwise DefaultTTL. The deploy command in the README sets Cache-Control per file type, so the
+  # policies mainly act as guard rails.
+  # ---------------------------------------------------------------------------
+  # Hashed assets (/assets/app.3f2a1.js): the name changes when the content changes, so cache forever.
+  AssetsCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-hashed-assets'
+        Comment: Immutable, content-hashed files - cache for a year
+        MinTTL: 1
+        DefaultTTL: 31536000
+        MaxTTL: 31536000
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          HeadersConfig: { HeaderBehavior: none }
+          CookiesConfig: { CookieBehavior: none }
+          QueryStringsConfig: { QueryStringBehavior: none }
+  # HTML and everything else (index.html, sitemap.xml, images without a hash): short TTL so a
+  # deploy is visible within a minute even without an invalidation.
+  HtmlCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-html'
+        Comment: HTML and un-hashed files - short TTL, honour no-cache from the origin
+        MinTTL: 0
+        DefaultTTL: 60
+        MaxTTL: 300
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          HeadersConfig: { HeaderBehavior: none }
+          CookiesConfig: { CookieBehavior: none }
+          QueryStringsConfig: { QueryStringBehavior: none }
+
+  # ---------------------------------------------------------------------------
+  # Security headers on every response.
+  # ---------------------------------------------------------------------------
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-security-headers'
+        Comment: HSTS, CSP and friends for the static site
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000   # 2 years, preload-eligible
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: !Ref ContentSecurityPolicy
+            Override: true
+          ContentTypeOptions: { Override: true }
+          FrameOptions: { FrameOption: DENY, Override: true }
+          ReferrerPolicy: { ReferrerPolicy: strict-origin-when-cross-origin, Override: true }
+          XSSProtection: { Protection: true, ModeBlock: true, Override: true }
+        CustomHeadersConfig:
+          Items:
+            - Header: Permissions-Policy
+              Value: camera=(), microphone=(), geolocation=(), interest-cohort=()
+              Override: true
+            - Header: Cross-Origin-Opener-Policy
+              Value: same-origin
+              Override: true
+        RemoveHeadersConfig:
+          Items:
+            - Header: Server
+
+  # ---------------------------------------------------------------------------
+  # CloudFront Function (viewer request): www redirect, directory index, clean URLs / SPA fallback.
+  # Runs at every edge in well under a millisecond; ~USD 0.10 per million invocations.
+  # Fn::Sub injects RoutingMode and DomainName; the JavaScript itself uses no ${...} syntax.
+  # ---------------------------------------------------------------------------
+  RoutingFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-routing'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: www redirect, index.html rewrite and clean URLs
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        var MODE = '${RoutingMode}';          // 'static' or 'spa'
+        var APEX = '${DomainName}';           // '' when no custom domain
+
+        function handler(event) {
+          var request = event.request;
+          var host = request.headers.host ? request.headers.host.value : '';
+
+          // 1. www.example.com -> example.com (permanent redirect, keeps path and query string)
+          if (APEX && host === 'www.' + APEX) {
+            var qs = Object.keys(request.querystring).length ? '?' + Object.keys(request.querystring)
+              .map(function (k) { return k + '=' + request.querystring[k].value; }).join('&') : '';
+            return {
+              statusCode: 301, statusDescription: 'Moved Permanently',
+              headers: { location: { value: 'https://' + APEX + request.uri + qs } }
+            };
+          }
+
+          var uri = request.uri;
+          var last = uri.substring(uri.lastIndexOf('/') + 1);
+          // 2. Files (last segment has an extension) are served as they are.
+          if (last.indexOf('.') !== -1) { return request; }
+          // 3. Directory requests: /about/ -> /about/index.html
+          if (uri.endsWith('/')) { request.uri = uri + 'index.html'; return request; }
+          // 4. Extension-less paths: static sites map /about -> /about/index.html; SPAs boot the app shell.
+          request.uri = MODE === 'spa' ? '/index.html' : uri + '/index.html';
+          return request;
+        }
+
+  # ---------------------------------------------------------------------------
+  # Optional CloudFront-scope WAF (us-east-1 only). Static sites rarely need rules beyond rate
+  # limiting and IP reputation; the common rule set is included in count mode in dev so you can see it.
+  # ---------------------------------------------------------------------------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-site-acl'
+      Scope: CLOUDFRONT
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-site-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: 5000
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSet
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The distribution
+  # ---------------------------------------------------------------------------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${ProjectName}-${Environment} static website'
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: !Ref PriceClass
+        Aliases: !If
+          - HasDomain
+          - !If
+            - WwwRedirect
+            - [!Ref DomainName, !Sub 'www.${DomainName}']
+            - [!Ref DomainName]
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        WebACLId: !If [IsUsEast1, !GetAtt WebAcl.Arn, !Ref AWS::NoValue]
+        Origins:
+          - Id: primary
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig: { OriginAccessIdentity: '' }
+          - !If
+            - Failover
+            - Id: failover
+              DomainName: !GetAtt FailoverBucket.RegionalDomainName
+              OriginAccessControlId: !GetAtt OriginAccessControl.Id
+              S3OriginConfig: { OriginAccessIdentity: '' }
+            - !Ref AWS::NoValue
+        # Origin group: CloudFront retries the request against the failover origin when the primary
+        # answers with one of these codes (or times out). 403/404 are included because that is what
+        # S3 returns when a bucket policy breaks or an object is missing.
+        OriginGroups: !If
+          - Failover
+          - Quantity: 1
+            Items:
+              - Id: site-origins
+                FailoverCriteria:
+                  StatusCodes: { Quantity: 6, Items: [403, 404, 500, 502, 503, 504] }
+                Members:
+                  Quantity: 2
+                  Items:
+                    - OriginId: primary
+                    - OriginId: failover
+          - !Ref AWS::NoValue
+        DefaultCacheBehavior:
+          TargetOriginId: !If [Failover, site-origins, primary]
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true   # Brotli and gzip at the edge, negotiated with the browser
+          CachePolicyId: !Ref HtmlCachePolicy
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt RoutingFunction.FunctionARN
+        CacheBehaviors:
+          - PathPattern: '/assets/*'
+            TargetOriginId: !If [Failover, site-origins, primary]
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref AssetsCachePolicy
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          - PathPattern: '/static/*'
+            TargetOriginId: !If [Failover, site-origins, primary]
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref AssetsCachePolicy
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        CustomErrorResponses:
+          # S3 answers 403 for a missing key (no ListBucket permission). Static sites serve their own
+          # 404 page; SPAs serve the app shell with a 404 status so the router shows its own page.
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: !If [IsSpa, /index.html, /404.html]
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: !If [IsSpa, /index.html, /404.html]
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 500
+            ErrorCachingMinTTL: 5
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 5
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 04-static-website-cdn }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # CloudFront standard logs (v2) to CloudWatch Logs (us-east-1 only)
+  # ---------------------------------------------------------------------------
+  CloudFrontLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: IsUsEast1
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/static-site/cloudfront'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  CloudFrontLogDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-site-cloudfront'
+      LogType: ACCESS_LOGS
+      ResourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+  CloudFrontLogDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-site-cloudfront-logs'
+      DestinationResourceArn: !GetAtt CloudFrontLogGroup.Arn
+      OutputFormat: json
+  CloudFrontLogDelivery:
+    Type: AWS::Logs::Delivery
+    Condition: IsUsEast1
+    Properties:
+      DeliverySourceName: !Ref CloudFrontLogDeliverySource
+      DeliveryDestinationArn: !GetAtt CloudFrontLogDeliveryDestination.Arn
+
+  # ---------------------------------------------------------------------------
+  # DNS. Apex and www both alias the distribution; the function redirects www to the apex.
+  # Z2FDTNDATAQYW2 is the fixed hosted zone id of every CloudFront distribution.
+  # ---------------------------------------------------------------------------
+  ApexRecordIpv4:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+  ApexRecordIpv6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+  WwwRecordIpv4:
+    Type: AWS::Route53::RecordSet
+    Condition: WwwRedirect
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'www.${DomainName}'
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+  WwwRecordIpv6:
+    Type: AWS::Route53::RecordSet
+    Condition: WwwRedirect
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'www.${DomainName}'
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+Outputs:
+  SiteBucketName:
+    Description: Upload the built site here (aws s3 sync ...)
+    Value: !Ref SiteBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SiteBucketName'
+  FailoverBucketName:
+    Description: Replica bucket used as failover origin (none when disabled)
+    Value: !If [Failover, !Ref FailoverBucket, none]
+  DistributionId:
+    Description: Needed for invalidations and for the alarms in layer 10
+    Value: !Ref Distribution
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionId'
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionDomainName'
+  SiteUrl:
+    Description: Public URL of the site
+    Value: !If
+      - HasDomain
+      - !Sub 'https://${DomainName}/'
+      - !Sub 'https://${Distribution.DomainName}/'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SiteUrl'
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  WebAclName:
+    Description: CloudFront-scope web ACL name (us-east-1 only), used by the WAF alarm in layer 10
+    Value: !If [IsUsEast1, !Sub '${ProjectName}-${Environment}-site-acl', none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SiteWebAclName'

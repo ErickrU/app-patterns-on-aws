@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "HostedZoneId", "ParameterValue": "Z0123456789ABCDEFGHIJ" },
+  { "ParameterKey": "ApiDomainName", "ParameterValue": "api.example.com" },
+  { "ParameterKey": "RoutingPolicy", "ParameterValue": "latency" },
+  { "ParameterKey": "EnableCloudFront", "ParameterValue": "false" }
+]

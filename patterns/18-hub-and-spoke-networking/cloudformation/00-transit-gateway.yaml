@@ -1,0 +1,361 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 18 Hub-and-spoke networking | Layer 00 - transit gateway.
+  AWS Transit Gateway (DNS support, ECMP, default route table association and propagation
+  disabled), two transit gateway route tables ("spoke" and "inspection") that implement the
+  segmentation, optional AWS RAM share for multi-account, optional IPAM (free tier), the pattern's
+  KMS key and the SNS alarm topic.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Transit gateway }
+        Parameters: [AmazonSideAsn, PrivateSupernetCidr, AutoAcceptSharedAttachments]
+      - Label: { default: Multi-account (optional) }
+        Parameters: [OrganizationArn]
+      - Label: { default: IP address management (optional) }
+        Parameters: [EnableIpam, IpamRegionalCidr]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AmazonSideAsn:
+    Type: Number
+    Default: 64512
+    MinValue: 64512
+    MaxValue: 65534
+    Description: >-
+      Private BGP ASN of the transit gateway. Must be unique in your network: different from the
+      Direct Connect gateway ASN (pattern 19 uses 64513), from every customer gateway ASN and
+      from every peered transit gateway.
+  PrivateSupernetCidr:
+    Type: String
+    Default: 10.0.0.0/8
+    Description: >-
+      Summary of every private range reachable through the transit gateway (all spokes, the hub,
+      on-premises). Used by the inspection VPC as the "internal" side of the firewall (HOME_NET)
+      and for the return routes towards the transit gateway.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/([89]|1[0-9]|2[0-4])$'
+    ConstraintDescription: must be a valid IPv4 CIDR between /8 and /24
+  AutoAcceptSharedAttachments:
+    Type: String
+    Default: disable
+    AllowedValues: [enable, disable]
+    Description: >-
+      When enabled, VPC attachments created from other accounts (via the RAM share) are accepted
+      automatically. Keep disabled unless every account in the share is fully trusted.
+  OrganizationArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional ARN of your AWS Organization (arn:aws:organizations::123456789012:organization/o-xxxx)
+      or of an OU. When set, the transit gateway is shared with it through AWS RAM so spoke VPCs in
+      other accounts can attach. Requires RAM sharing with Organizations to be enabled.
+  EnableIpam:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create an Amazon VPC IPAM (free tier) with a top-level pool for PrivateSupernetCidr and a
+      regional pool for this Region. VPCs can then allocate CIDRs from the pool instead of using
+      hand-maintained spreadsheets.
+  IpamRegionalCidr:
+    Type: String
+    Default: 10.0.0.0/12
+    Description: CIDR provisioned to the regional IPAM pool (must be inside PrivateSupernetCidr).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/([89]|1[0-9]|2[0-4])$'
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  ShareWithOrganization: !Not [!Equals [!Ref OrganizationArn, '']]
+  CreateIpam: !Equals [!Ref EnableIpam, 'true']
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Transit gateway: the regional router every VPC attaches to. With default route table
+  # association and propagation DISABLED, an attachment learns nothing and is reachable by
+  # nobody until we explicitly associate it with a route table (segmentation by default).
+  # ---------------------------------------------------------------------------
+  TransitGateway:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} hub-and-spoke transit gateway'
+      AmazonSideAsn: !Ref AmazonSideAsn
+      # Segmentation: nothing is routed until a route table association exists (see below).
+      DefaultRouteTableAssociation: disable
+      DefaultRouteTablePropagation: disable
+      # DNS support lets instances in spokes resolve public DNS names of resources in other
+      # VPCs to their private IPs (needed for the centralised interface endpoints).
+      DnsSupport: enable
+      # ECMP spreads traffic over multiple equal-cost VPN tunnels (pattern 19): 2 tunnels ~2.5 Gbps.
+      VpnEcmpSupport: enable
+      MulticastSupport: disable
+      # Security group referencing: security groups in spoke A may reference security groups in
+      # spoke B as source/destination, instead of CIDR blocks.
+      SecurityGroupReferencingSupport: enable
+      AutoAcceptSharedAttachments: !Ref AutoAcceptSharedAttachments
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Route tables = routing domains. An attachment is ASSOCIATED with exactly one route table
+  # (the table consulted for traffic *coming from* that attachment) and can PROPAGATE its
+  # CIDRs into any number of tables (so others learn how to reach it).
+  #
+  #   spoke      : associated with every spoke VPC attachment. Contains a single static default
+  #                route 0.0.0.0/0 -> inspection VPC attachment (added by layer 20). Spokes never
+  #                propagate here, so spoke-to-spoke traffic MUST go through the firewall.
+  #   inspection : associated with the inspection VPC attachment. Spokes propagate their CIDRs
+  #                here (layer 10), so inspected traffic finds its way back to the right spoke.
+  #
+  # Add a "shared-services" or "prod"/"nonprod" table when you need more domains; see the README.
+  # ---------------------------------------------------------------------------
+  SpokeRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-rt-spoke' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  InspectionRouteTable:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-tgw-rt-inspection' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  # ---------------------------------------------------------------------------
+  # Multi-account: share the transit gateway with the Organization (or an OU). Spoke accounts
+  # then see the TGW id in their own console/API and create attachments; the hub account
+  # accepts them (or auto-accepts, see AutoAcceptSharedAttachments) and associates them with
+  # the spoke route table. Route tables themselves are never shared: routing stays central.
+  # ---------------------------------------------------------------------------
+  TransitGatewayShare:
+    Type: AWS::RAM::ResourceShare
+    Condition: ShareWithOrganization
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-tgw-share'
+      AllowExternalPrincipals: false   # only accounts inside the Organization
+      ResourceArns:
+        - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:transit-gateway/${TransitGateway}'
+      Principals:
+        - !Ref OrganizationArn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+
+  # ---------------------------------------------------------------------------
+  # IPAM (optional): a hierarchy of pools that hands out non-overlapping CIDRs. The free tier
+  # covers pools and allocations in one account; the advanced tier adds cross-account
+  # discovery, overlap detection and history. Spoke VPCs in this pattern use fixed CIDRs so
+  # the routing tables in the README are concrete; to allocate from IPAM instead, replace
+  # CidrBlock with Ipv4IpamPoolId + Ipv4NetmaskLength on the AWS::EC2::VPC resource.
+  # ---------------------------------------------------------------------------
+  Ipam:
+    Type: AWS::EC2::IPAM
+    Condition: CreateIpam
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} private address space'
+      Tier: free
+      OperatingRegions:
+        - RegionName: !Ref AWS::Region
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-ipam' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  IpamTopLevelPool:
+    Type: AWS::EC2::IPAMPool
+    Condition: CreateIpam
+    Properties:
+      Description: Top-level private pool (all Regions)
+      IpamScopeId: !GetAtt Ipam.PrivateDefaultScopeId
+      AddressFamily: ipv4
+      ProvisionedCidrs:
+        - Cidr: !Ref PrivateSupernetCidr
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-ipam-top' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  IpamRegionalPool:
+    Type: AWS::EC2::IPAMPool
+    Condition: CreateIpam
+    Properties:
+      Description: !Sub 'Regional pool for ${AWS::Region}: VPCs allocate /16 to /24 from here'
+      IpamScopeId: !GetAtt Ipam.PrivateDefaultScopeId
+      SourceIpamPoolId: !Ref IpamTopLevelPool
+      Locale: !Ref AWS::Region
+      AddressFamily: ipv4
+      ProvisionedCidrs:
+        - Cidr: !Ref IpamRegionalCidr
+      AllocationDefaultNetmaskLength: 16
+      AllocationMinNetmaskLength: 16
+      AllocationMaxNetmaskLength: 24
+      AutoImport: true   # adopt VPCs that already exist inside the pool's CIDR
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-ipam-${AWS::Region}' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for log groups (flow logs, firewall logs, DNS query logs) and
+  # the SNS topic. Vended logs (Network Firewall, Resolver, VPC Flow Logs) are delivered by the
+  # CloudWatch Logs service, which needs the key through the encryption-context condition below.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} network logs and alarm topic key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-network'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm in the pattern publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-network-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} network alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+Outputs:
+  TransitGatewayId:
+    Description: Transit gateway id (attach spoke VPCs, VPNs and Direct Connect gateways to it)
+    Value: !Ref TransitGateway
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  TransitGatewayArn:
+    Value: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:transit-gateway/${TransitGateway}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TransitGatewayArn'
+  SpokeRouteTableId:
+    Description: TGW route table associated with spoke attachments (default route to inspection)
+    Value: !Ref SpokeRouteTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TgwSpokeRouteTableId'
+  InspectionRouteTableId:
+    Description: TGW route table associated with the inspection VPC attachment (spoke CIDRs propagate here)
+    Value: !Ref InspectionRouteTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TgwInspectionRouteTableId'
+  PrivateSupernetCidr:
+    Description: Summary CIDR of all private ranges behind the transit gateway
+    Value: !Ref PrivateSupernetCidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateSupernetCidr'
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  IpamRegionalPoolId:
+    Description: Regional IPAM pool id (only when EnableIpam=true)
+    Value: !If [CreateIpam, !Ref IpamRegionalPool, 'none']
+  ResourceShareArn:
+    Description: RAM resource share ARN (only when OrganizationArn is set)
+    Value: !If [ShareWithOrganization, !Ref TransitGatewayShare, 'none']

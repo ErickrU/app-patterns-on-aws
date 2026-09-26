@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "MaxInputsPerRun", "ParameterValue": "50" },
+  { "ParameterKey": "MaxConcurrency", "ParameterValue": "5" },
+  { "ParameterKey": "RunTimeoutSeconds", "ParameterValue": "3600" },
+  { "ParameterKey": "FlexibleWindowMinutes", "ParameterValue": "0" },
+  { "ParameterKey": "ScheduleState", "ParameterValue": "DISABLED" }
+]

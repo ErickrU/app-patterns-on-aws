@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "REPLACE-data-platform-oncall@example.com" },
+  { "ParameterKey": "EnableObjectLock", "ParameterValue": "false" },
+  { "ParameterKey": "ObjectLockRetentionDays", "ParameterValue": "365" },
+  { "ParameterKey": "EnableInventory", "ParameterValue": "true" }
+]

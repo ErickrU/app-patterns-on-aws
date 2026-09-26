@@ -1,0 +1,285 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 19 Hybrid connectivity | Layer 30 - hybrid DNS.
+  Route 53 Resolver inbound endpoint (on-premises resolves AWS private names), outbound endpoint
+  with a forwarding rule (AWS resolves the corporate domain through on-premises DNS servers), a
+  private hosted zone with an example record, Resolver query logging to CloudWatch Logs, and
+  security groups that only allow DNS (53 TCP/UDP) to and from the on-premises range.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: 'Outbound: AWS -> on-premises' }
+        Parameters: [OnPremDomainName, OnPremDnsServerIp1, OnPremDnsServerIp2]
+      - Label: { default: 'Inbound: on-premises -> AWS' }
+        Parameters: [PrivateHostedZoneName, ExampleRecordName, ExampleRecordIp]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  OnPremDomainName:
+    Type: String
+    Default: corp.example.com
+    Description: DNS domain served by the on-premises DNS servers (Active Directory domain, corporate zone).
+  OnPremDnsServerIp1:
+    Type: String
+    Default: 10.200.0.10
+    Description: First on-premises DNS server (must be inside OnPremCidr and reachable through the VPN / Direct Connect).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}$'
+  OnPremDnsServerIp2:
+    Type: String
+    Default: 10.200.0.11
+    Description: Second on-premises DNS server.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}$'
+  PrivateHostedZoneName:
+    Type: String
+    Default: cloud.example.com
+    Description: >-
+      Private DNS zone for AWS-hosted services, resolvable from on-premises through the inbound
+      endpoint. Your on-premises DNS forwards this zone to the inbound endpoint IPs.
+  ExampleRecordName:
+    Type: String
+    Default: app
+    Description: Example host name created in the private zone (app.cloud.example.com).
+    AllowedPattern: '^[a-z0-9-]{1,63}$'
+  ExampleRecordIp:
+    Type: String
+    Default: 10.20.1.10
+    Description: Private IP the example record points to (an internal ALB or instance in the VPC).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}$'
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Security groups. Inbound endpoint: DNS from on-premises only. Outbound endpoint: DNS towards
+  # the on-premises servers only. Separate groups so each direction can be audited on its own.
+  # ---------------------------------------------------------------------------
+  InboundResolverSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-resolver-inbound-sg'
+      GroupDescription: Route 53 Resolver inbound endpoint - DNS queries from on-premises
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnPremCidr'
+          Description: DNS/UDP from on-premises resolvers
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnPremCidr'
+          Description: DNS/TCP from on-premises resolvers (large answers, zone transfers are not supported)
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: The inbound endpoint answers from the VPC resolver and never initiates connections
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-resolver-inbound-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  OutboundResolverSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-resolver-outbound-sg'
+      GroupDescription: Route 53 Resolver outbound endpoint - forwards to on-premises DNS servers
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupEgress:
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnPremCidr'
+          Description: DNS/UDP to on-premises DNS servers
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnPremCidr'
+          Description: DNS/TCP to on-premises DNS servers
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-resolver-outbound-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Inbound endpoint: two (three in prod) ENIs with private IPs in the application subnets.
+  # Configure conditional forwarders on-premises: "cloud.example.com -> these IPs" and, if you
+  # use them, "<region>.compute.internal", "amazonaws.com" private endpoint names, etc.
+  # ---------------------------------------------------------------------------
+  InboundEndpoint:
+    Type: AWS::Route53Resolver::ResolverEndpoint
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-inbound'
+      Direction: INBOUND
+      SecurityGroupIds: [!Ref InboundResolverSecurityGroup]
+      Protocols: [Do53]
+      IpAddresses:
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdA'
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdB'
+        - !If
+          - IsProd
+          - SubnetId:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdC'
+          - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+
+  # ---------------------------------------------------------------------------
+  # Outbound endpoint + forwarding rule: the VPC resolver (.2) matches "corp.example.com" against
+  # the rule and forwards the query through these ENIs to the on-premises servers, over the VPN
+  # or Direct Connect. Everything else is resolved by Route 53 as usual.
+  # ---------------------------------------------------------------------------
+  OutboundEndpoint:
+    Type: AWS::Route53Resolver::ResolverEndpoint
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-outbound'
+      Direction: OUTBOUND
+      SecurityGroupIds: [!Ref OutboundResolverSecurityGroup]
+      Protocols: [Do53]
+      IpAddresses:
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdA'
+        - SubnetId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdB'
+        - !If
+          - IsProd
+          - SubnetId:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIdC'
+          - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+  OnPremForwardingRule:
+    Type: AWS::Route53Resolver::ResolverRule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-forward-onprem'
+      RuleType: FORWARD
+      DomainName: !Ref OnPremDomainName
+      ResolverEndpointId: !Ref OutboundEndpoint
+      TargetIps:
+        - { Ip: !Ref OnPremDnsServerIp1, Port: '53' }
+        - { Ip: !Ref OnPremDnsServerIp2, Port: '53' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  OnPremRuleAssociation:
+    Type: AWS::Route53Resolver::ResolverRuleAssociation
+    Properties:
+      ResolverRuleId: !Ref OnPremForwardingRule
+      VPCId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+
+  # ---------------------------------------------------------------------------
+  # Private hosted zone: names of AWS-hosted services, visible inside the VPC and, through the
+  # inbound endpoint, from on-premises. Split-horizon: the same name can exist publicly with a
+  # different answer.
+  # ---------------------------------------------------------------------------
+  PrivateHostedZone:
+    Type: AWS::Route53::HostedZone
+    Properties:
+      Name: !Ref PrivateHostedZoneName
+      HostedZoneConfig:
+        Comment: !Sub '${ProjectName}-${Environment} private zone, resolvable from on-premises via the inbound Resolver endpoint'
+      VPCs:
+        - VPCId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+          VPCRegion: !Ref AWS::Region
+      HostedZoneTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+  ExampleRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PrivateHostedZone
+      Name: !Sub '${ExampleRecordName}.${PrivateHostedZoneName}'
+      Type: A
+      TTL: '60'
+      ResourceRecords: [!Ref ExampleRecordIp]
+
+  # ---------------------------------------------------------------------------
+  # Query logging: every query in the VPC, including the ones forwarded on-premises and their
+  # response codes (SERVFAIL = the on-premises server did not answer: link or firewall problem).
+  # ---------------------------------------------------------------------------
+  QueryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/dns/resolver-query-logs'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  QueryLoggingConfig:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfig
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-query-logs'
+      DestinationArn: !GetAtt QueryLogGroup.Arn
+  QueryLoggingAssociation:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfigAssociation
+    Properties:
+      ResolverQueryLogConfigId: !Ref QueryLoggingConfig
+      ResourceId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+
+  # SERVFAIL responses as a metric: the on-premises DNS servers are unreachable or refusing.
+  ServfailMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref QueryLogGroup
+      FilterPattern: '{ $.rcode = "SERVFAIL" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}/Hybrid'
+          MetricName: DnsServfailResponses
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+Outputs:
+  InboundEndpointId:
+    Description: Inbound endpoint id; list its IPs with aws route53resolver list-resolver-endpoint-ip-addresses
+    Value: !Ref InboundEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResolverInboundEndpointId'
+  OutboundEndpointId:
+    Value: !Ref OutboundEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResolverOutboundEndpointId'
+  OnPremForwardingRuleId:
+    Description: Share this rule with other VPCs/accounts (RAM) instead of re-creating it
+    Value: !Ref OnPremForwardingRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OnPremForwardingRuleId'
+  PrivateHostedZoneId:
+    Value: !Ref PrivateHostedZone
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateHostedZoneId'
+  ExampleRecordFqdn:
+    Description: Name to resolve from on-premises once forwarding is configured
+    Value: !Sub '${ExampleRecordName}.${PrivateHostedZoneName}'
+  QueryLogGroupName:
+    Value: !Ref QueryLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResolverQueryLogGroupName'

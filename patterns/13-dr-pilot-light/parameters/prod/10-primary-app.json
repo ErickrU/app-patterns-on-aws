@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "DbInstanceClassProd", "ParameterValue": "db.r7g.large" },
+  { "ParameterKey": "InstanceTypeProd", "ParameterValue": "m7g.large" },
+  { "ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:us-east-1:123456789012:certificate/REPLACE-WITH-PRIMARY-REGION-CERT" },
+  { "ParameterKey": "EnableEcrReplication", "ParameterValue": "false" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "dr-oncall@example.com" }
+]

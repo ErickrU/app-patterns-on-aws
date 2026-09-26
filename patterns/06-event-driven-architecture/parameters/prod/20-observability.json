@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "BacklogAgeThresholdSeconds", "ParameterValue": "120" },
+  { "ParameterKey": "ConsumerErrorThreshold", "ParameterValue": "3" }
+]

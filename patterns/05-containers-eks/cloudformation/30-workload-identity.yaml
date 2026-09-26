@@ -1,0 +1,772 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 05 Containers on EKS | Layer 30 - workload identity.
+  IAM roles that pods assume through EKS Pod Identity (no node role sharing, no OIDC trust policies
+  to maintain): AWS Load Balancer Controller, EBS CSI driver (installed as a managed add-on bound to
+  its role), external-dns, Karpenter (controller role, interruption queue and EventBridge rules), and
+  an example application role that can read one S3 bucket. Each role is bound to exactly one
+  namespace/service account by an AWS::EKS::PodIdentityAssociation.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Controllers }
+        Parameters: [ExternalDnsHostedZoneId, EnableKarpenterPrerequisites]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ExternalDnsHostedZoneId:
+    Type: String
+    Default: ''
+    Description: Optional Route 53 hosted zone id external-dns may write to. Empty = any hosted zone in the account (lab only).
+  EnableKarpenterPrerequisites:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create the Karpenter controller role, interruption queue and EventBridge rules (the controller itself is installed with Helm).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  ScopedHostedZone: !Not [!Equals [!Ref ExternalDnsHostedZoneId, '']]
+  Karpenter: !Equals [!Ref EnableKarpenterPrerequisites, 'true']
+
+Resources:
+  # ===========================================================================
+  # AWS Load Balancer Controller: watches Ingress/Service objects and creates ALBs/NLBs.
+  # Policy adapted from the project's iam_policy.json; every mutating action is conditioned on the
+  # elbv2.k8s.aws/cluster tag the controller puts on resources it creates.
+  # ===========================================================================
+  AlbControllerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-alb-controller'
+      Description: Permissions of the AWS Load Balancer Controller (scoped by the elbv2.k8s.aws/cluster tag)
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: '*'
+            Condition:
+              StringEquals: { 'iam:AWSServiceName': elasticloadbalancing.amazonaws.com }
+          - Effect: Allow
+            Action:
+              - ec2:DescribeAccountAttributes
+              - ec2:DescribeAddresses
+              - ec2:DescribeAvailabilityZones
+              - ec2:DescribeInternetGateways
+              - ec2:DescribeVpcs
+              - ec2:DescribeVpcPeeringConnections
+              - ec2:DescribeSubnets
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeInstances
+              - ec2:DescribeNetworkInterfaces
+              - ec2:DescribeTags
+              - ec2:GetCoipPoolUsage
+              - ec2:DescribeCoipPools
+              - ec2:GetSecurityGroupsForVpc
+              - ec2:DescribeIpamPools
+              - ec2:DescribeRouteTables
+              - elasticloadbalancing:DescribeLoadBalancers
+              - elasticloadbalancing:DescribeLoadBalancerAttributes
+              - elasticloadbalancing:DescribeListeners
+              - elasticloadbalancing:DescribeListenerCertificates
+              - elasticloadbalancing:DescribeSSLPolicies
+              - elasticloadbalancing:DescribeRules
+              - elasticloadbalancing:DescribeTargetGroups
+              - elasticloadbalancing:DescribeTargetGroupAttributes
+              - elasticloadbalancing:DescribeTargetHealth
+              - elasticloadbalancing:DescribeTags
+              - elasticloadbalancing:DescribeTrustStores
+              - elasticloadbalancing:DescribeListenerAttributes
+              - elasticloadbalancing:DescribeCapacityReservation
+            Resource: '*'   # Describe* calls have no resource-level permissions
+          - Effect: Allow
+            Action:
+              - cognito-idp:DescribeUserPoolClient
+              - acm:ListCertificates
+              - acm:DescribeCertificate
+              - iam:ListServerCertificates
+              - iam:GetServerCertificate
+              - waf-regional:GetWebACL
+              - waf-regional:GetWebACLForResource
+              - waf-regional:AssociateWebACL
+              - waf-regional:DisassociateWebACL
+              - wafv2:GetWebACL
+              - wafv2:GetWebACLForResource
+              - wafv2:AssociateWebACL
+              - wafv2:DisassociateWebACL
+              - shield:GetSubscriptionState
+              - shield:DescribeProtection
+              - shield:CreateProtection
+              - shield:DeleteProtection
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - ec2:AuthorizeSecurityGroupIngress
+              - ec2:RevokeSecurityGroupIngress
+              - ec2:CreateSecurityGroup
+            Resource: '*'
+          - Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:*:*:security-group/*'
+            Condition:
+              StringEquals: { 'ec2:CreateAction': CreateSecurityGroup }
+              'Null': { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' }
+          - Effect: Allow
+            Action: [ec2:CreateTags, ec2:DeleteTags]
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:*:*:security-group/*'
+            Condition:
+              'Null':
+                'aws:RequestTag/elbv2.k8s.aws/cluster': 'true'
+                'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false'
+          - Effect: Allow
+            Action:
+              - ec2:AuthorizeSecurityGroupIngress
+              - ec2:RevokeSecurityGroupIngress
+              - ec2:DeleteSecurityGroup
+            Resource: '*'
+            Condition:
+              'Null': { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' }
+          - Effect: Allow
+            Action:
+              - elasticloadbalancing:CreateLoadBalancer
+              - elasticloadbalancing:CreateTargetGroup
+            Resource: '*'
+            Condition:
+              'Null': { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' }
+          - Effect: Allow
+            Action:
+              - elasticloadbalancing:CreateListener
+              - elasticloadbalancing:DeleteListener
+              - elasticloadbalancing:CreateRule
+              - elasticloadbalancing:DeleteRule
+            Resource: '*'
+          - Effect: Allow
+            Action: [elasticloadbalancing:AddTags, elasticloadbalancing:RemoveTags]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:targetgroup/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/net/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/app/*/*'
+            Condition:
+              'Null':
+                'aws:RequestTag/elbv2.k8s.aws/cluster': 'true'
+                'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false'
+          - Effect: Allow
+            Action: [elasticloadbalancing:AddTags, elasticloadbalancing:RemoveTags]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:listener/net/*/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:listener/app/*/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:listener-rule/net/*/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:listener-rule/app/*/*/*'
+          - Effect: Allow
+            Action:
+              - elasticloadbalancing:ModifyLoadBalancerAttributes
+              - elasticloadbalancing:SetIpAddressType
+              - elasticloadbalancing:SetSecurityGroups
+              - elasticloadbalancing:SetSubnets
+              - elasticloadbalancing:DeleteLoadBalancer
+              - elasticloadbalancing:ModifyTargetGroup
+              - elasticloadbalancing:ModifyTargetGroupAttributes
+              - elasticloadbalancing:DeleteTargetGroup
+              - elasticloadbalancing:ModifyListenerAttributes
+              - elasticloadbalancing:ModifyCapacityReservation
+              - elasticloadbalancing:ModifyIpPools
+            Resource: '*'
+            Condition:
+              'Null': { 'aws:ResourceTag/elbv2.k8s.aws/cluster': 'false' }
+          - Effect: Allow
+            Action: elasticloadbalancing:AddTags
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:targetgroup/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/net/*/*'
+              - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:loadbalancer/app/*/*'
+            Condition:
+              StringEquals:
+                'elasticloadbalancing:CreateAction': [CreateTargetGroup, CreateLoadBalancer]
+              'Null': { 'aws:RequestTag/elbv2.k8s.aws/cluster': 'false' }
+          - Effect: Allow
+            Action: [elasticloadbalancing:RegisterTargets, elasticloadbalancing:DeregisterTargets]
+            Resource: !Sub 'arn:${AWS::Partition}:elasticloadbalancing:*:*:targetgroup/*/*'
+          - Effect: Allow
+            Action:
+              - elasticloadbalancing:SetWebAcl
+              - elasticloadbalancing:ModifyListener
+              - elasticloadbalancing:AddListenerCertificates
+              - elasticloadbalancing:RemoveListenerCertificates
+              - elasticloadbalancing:ModifyRule
+              - elasticloadbalancing:SetRulePriorities
+            Resource: '*'
+
+  # Pod Identity trust: the EKS Pod Identity agent (installed in layer 10) exchanges the pod's
+  # service account token for credentials of this role. The cluster ARN condition means a pod in
+  # another cluster can never assume it, even with the same namespace/service account names.
+  AlbControllerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-alb-controller'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterArn'
+      ManagedPolicyArns: [!Ref AlbControllerPolicy]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlbControllerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Namespace: kube-system
+      ServiceAccount: aws-load-balancer-controller
+      RoleArn: !GetAtt AlbControllerRole.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ===========================================================================
+  # EBS CSI driver: PersistentVolumeClaims become encrypted gp3 volumes. Installed as a managed
+  # add-on that is bound to its role directly (PodIdentityAssociations on the add-on).
+  # ===========================================================================
+  EbsCsiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-ebs-csi'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterArn'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy'
+      Policies:
+        # Needed to create volumes encrypted with the pattern's CMK (the StorageClass in kubernetes/ uses it).
+        - PolicyName: ebs-csi-kms
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: kms:CreateGrant
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  Bool: { 'kms:GrantIsForAWSResource': 'true' }
+              - Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - kms:ReEncrypt*
+                  - kms:GenerateDataKey*
+                  - kms:DescribeKey
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  EbsCsiAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      AddonName: aws-ebs-csi-driver
+      ResolveConflicts: OVERWRITE
+      PodIdentityAssociations:
+        - ServiceAccount: ebs-csi-controller-sa
+          RoleArn: !GetAtt EbsCsiRole.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ===========================================================================
+  # external-dns: turns Ingress/Service hostnames into Route 53 records.
+  # ===========================================================================
+  ExternalDnsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-external-dns'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterArn'
+      Policies:
+        - PolicyName: external-dns
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ChangeRecords
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !If
+                  - ScopedHostedZone
+                  - !Sub 'arn:${AWS::Partition}:route53:::hostedzone/${ExternalDnsHostedZoneId}'
+                  - !Sub 'arn:${AWS::Partition}:route53:::hostedzone/*'
+              - Sid: ListZones
+                Effect: Allow
+                Action:
+                  - route53:ListHostedZones
+                  - route53:ListResourceRecordSets
+                  - route53:ListTagsForResource
+                Resource: '*'   # list calls have no resource-level permissions
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ExternalDnsPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Namespace: kube-system
+      ServiceAccount: external-dns
+      RoleArn: !GetAtt ExternalDnsRole.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ===========================================================================
+  # Example application identity: the sample app in kubernetes/ reads objects from this bucket.
+  # This is the template for every application role: one bucket/table/queue, one namespace, one
+  # service account.
+  # ===========================================================================
+  AppDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-app-data-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 05-containers-eks }
+  AppDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AppDataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AppDataBucket.Arn
+              - !Sub '${AppDataBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  SampleAppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-sample-app'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterArn'
+      Policies:
+        - PolicyName: read-app-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - !GetAtt AppDataBucket.Arn
+                  - !Sub '${AppDataBucket.Arn}/*'
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SampleAppPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Namespace: app
+      ServiceAccount: sample-app
+      RoleArn: !GetAtt SampleAppRole.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ===========================================================================
+  # Karpenter prerequisites. Karpenter launches right-sized nodes for pending pods in seconds and
+  # consolidates them when they empty; it needs an interruption queue to react to Spot warnings and
+  # a controller role. Karpenter nodes reuse the node role from layer 20, whose access entry EKS
+  # created with the managed node group. The controller is a Helm chart (see kubernetes/helm-values.md).
+  # ===========================================================================
+  KarpenterInterruptionQueue:
+    Type: AWS::SQS::Queue
+    Condition: Karpenter
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-karpenter-interruptions'
+      MessageRetentionPeriod: 300   # events older than 5 minutes are useless
+      SqsManagedSseEnabled: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  KarpenterInterruptionQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: Karpenter
+    Properties:
+      Queues: [!Ref KarpenterInterruptionQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeAndSqs
+            Effect: Allow
+            Principal:
+              Service: [events.amazonaws.com, sqs.amazonaws.com]
+            Action: sqs:SendMessage
+            Resource: !GetAtt KarpenterInterruptionQueue.Arn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt KarpenterInterruptionQueue.Arn
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  ScheduledChangeRule:
+    Type: AWS::Events::Rule
+    Condition: Karpenter
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-karpenter-health'
+      EventPattern:
+        source: [aws.health]
+        detail-type: [AWS Health Event]
+      Targets:
+        - Id: KarpenterInterruptionQueue
+          Arn: !GetAtt KarpenterInterruptionQueue.Arn
+  SpotInterruptionRule:
+    Type: AWS::Events::Rule
+    Condition: Karpenter
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-karpenter-spot'
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [EC2 Spot Instance Interruption Warning]
+      Targets:
+        - Id: KarpenterInterruptionQueue
+          Arn: !GetAtt KarpenterInterruptionQueue.Arn
+  RebalanceRule:
+    Type: AWS::Events::Rule
+    Condition: Karpenter
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-karpenter-rebalance'
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [EC2 Instance Rebalance Recommendation]
+      Targets:
+        - Id: KarpenterInterruptionQueue
+          Arn: !GetAtt KarpenterInterruptionQueue.Arn
+  InstanceStateChangeRule:
+    Type: AWS::Events::Rule
+    Condition: Karpenter
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-karpenter-state'
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [EC2 Instance State-change Notification]
+      Targets:
+        - Id: KarpenterInterruptionQueue
+          Arn: !GetAtt KarpenterInterruptionQueue.Arn
+
+  # Controller policy adapted from Karpenter's reference CloudFormation (v1.x): every mutating
+  # action is scoped to resources tagged for this cluster (eks:eks-cluster-name, which Karpenter
+  # applies to everything it creates) and a Karpenter NodePool. The reference policy also keys on
+  # kubernetes.io/cluster/<name>; that tag key would need an intrinsic function as a map key, which
+  # cfn-lint rejects, so the equivalent static key is used here.
+  KarpenterControllerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: Karpenter
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-karpenter-controller'
+      Description: Karpenter controller permissions, scoped to this cluster's tags
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowScopedEC2InstanceAccessActions
+            Effect: Allow
+            Action: [ec2:RunInstances, ec2:CreateFleet]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}::image/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:security-group/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:subnet/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:capacity-reservation/*'
+          - Sid: AllowScopedEC2LaunchTemplateAccessActions
+            Effect: Allow
+            Action: [ec2:RunInstances, ec2:CreateFleet]
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:launch-template/*'
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+              StringLike:
+                'aws:ResourceTag/karpenter.sh/nodepool': '*'
+          - Sid: AllowScopedEC2InstanceActionsWithTags
+            Effect: Allow
+            Action: [ec2:RunInstances, ec2:CreateFleet, ec2:CreateLaunchTemplate]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:fleet/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:volume/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:network-interface/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:launch-template/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:spot-instances-request/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:capacity-reservation/*'
+            Condition:
+              StringEquals:
+                'aws:RequestTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+              StringLike:
+                'aws:RequestTag/karpenter.sh/nodepool': '*'
+          - Sid: AllowScopedResourceCreationTagging
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:fleet/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:volume/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:network-interface/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:launch-template/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:spot-instances-request/*'
+            Condition:
+              StringEquals:
+                'aws:RequestTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+                'ec2:CreateAction': [RunInstances, CreateFleet, CreateLaunchTemplate]
+              StringLike:
+                'aws:RequestTag/karpenter.sh/nodepool': '*'
+          - Sid: AllowScopedResourceTagging
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*'
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+              StringLike:
+                'aws:ResourceTag/karpenter.sh/nodepool': '*'
+              StringEqualsIfExists:
+                'aws:RequestTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+              'ForAllValues:StringEquals':
+                'aws:TagKeys': ['eks:eks-cluster-name', 'karpenter.sh/nodeclaim', Name]
+          - Sid: AllowScopedDeletion
+            Effect: Allow
+            Action: [ec2:TerminateInstances, ec2:DeleteLaunchTemplate]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:instance/*'
+              - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:*:launch-template/*'
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+              StringLike:
+                'aws:ResourceTag/karpenter.sh/nodepool': '*'
+          - Sid: AllowRegionalReadActions
+            Effect: Allow
+            Action:
+              - ec2:DescribeCapacityReservations
+              - ec2:DescribeImages
+              - ec2:DescribeInstances
+              - ec2:DescribeInstanceTypeOfferings
+              - ec2:DescribeInstanceTypes
+              - ec2:DescribeLaunchTemplates
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeSpotPriceHistory
+              - ec2:DescribeSubnets
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:RequestedRegion': !Ref AWS::Region }
+          - Sid: AllowSSMReadActions
+            Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/*'   # EKS-optimised AMI ids
+          - Sid: AllowPricingReadActions
+            Effect: Allow
+            Action: pricing:GetProducts
+            Resource: '*'
+          - Sid: AllowInterruptionQueueActions
+            Effect: Allow
+            Action: [sqs:DeleteMessage, sqs:GetQueueUrl, sqs:ReceiveMessage]
+            Resource: !GetAtt KarpenterInterruptionQueue.Arn
+          - Sid: AllowPassingInstanceRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NodeRoleArn'
+            Condition:
+              StringEquals: { 'iam:PassedToService': [ec2.amazonaws.com, ec2.amazonaws.com.cn] }
+          - Sid: AllowScopedInstanceProfileCreationActions
+            Effect: Allow
+            Action: iam:CreateInstanceProfile
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/*'
+            Condition:
+              StringEquals:
+                'aws:RequestTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+                'aws:RequestTag/topology.kubernetes.io/region': !Ref AWS::Region
+              StringLike:
+                'aws:RequestTag/karpenter.k8s.aws/ec2nodeclass': '*'
+          - Sid: AllowScopedInstanceProfileTagActions
+            Effect: Allow
+            Action: iam:TagInstanceProfile
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/*'
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+                'aws:ResourceTag/topology.kubernetes.io/region': !Ref AWS::Region
+                'aws:RequestTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+                'aws:RequestTag/topology.kubernetes.io/region': !Ref AWS::Region
+              StringLike:
+                'aws:ResourceTag/karpenter.k8s.aws/ec2nodeclass': '*'
+                'aws:RequestTag/karpenter.k8s.aws/ec2nodeclass': '*'
+          - Sid: AllowScopedInstanceProfileActions
+            Effect: Allow
+            Action:
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:DeleteInstanceProfile
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/*'
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/eks:eks-cluster-name': !Sub '${ProjectName}-${Environment}'
+                'aws:ResourceTag/topology.kubernetes.io/region': !Ref AWS::Region
+              StringLike:
+                'aws:ResourceTag/karpenter.k8s.aws/ec2nodeclass': '*'
+          - Sid: AllowInstanceProfileReadActions
+            Effect: Allow
+            Action: iam:GetInstanceProfile
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/*'
+          - Sid: AllowAPIServerEndpointDiscovery
+            Effect: Allow
+            Action: eks:DescribeCluster
+            Resource:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterArn'
+
+  KarpenterControllerRole:
+    Type: AWS::IAM::Role
+    Condition: Karpenter
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-karpenter-controller'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterArn'
+      ManagedPolicyArns: [!Ref KarpenterControllerPolicy]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  KarpenterPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: Karpenter
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Namespace: kube-system
+      ServiceAccount: karpenter
+      RoleArn: !GetAtt KarpenterControllerRole.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+Outputs:
+  AlbControllerRoleArn:
+    Description: Bound to kube-system/aws-load-balancer-controller
+    Value: !GetAtt AlbControllerRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbControllerRoleArn'
+  ExternalDnsRoleArn:
+    Description: Bound to kube-system/external-dns
+    Value: !GetAtt ExternalDnsRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExternalDnsRoleArn'
+  EbsCsiRoleArn:
+    Value: !GetAtt EbsCsiRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EbsCsiRoleArn'
+  SampleAppRoleArn:
+    Description: Bound to app/sample-app
+    Value: !GetAtt SampleAppRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SampleAppRoleArn'
+  AppDataBucketName:
+    Description: Bucket the sample app can read (put a file in it to test Pod Identity)
+    Value: !Ref AppDataBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppDataBucketName'
+  KarpenterControllerRoleArn:
+    Description: Bound to kube-system/karpenter through Pod Identity (no Helm value needed for the role)
+    Value: !If [Karpenter, !GetAtt KarpenterControllerRole.Arn, none]
+  KarpenterInterruptionQueueName:
+    Description: Helm value settings.interruptionQueue
+    Value: !If [Karpenter, !GetAtt KarpenterInterruptionQueue.QueueName, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KarpenterInterruptionQueueName'

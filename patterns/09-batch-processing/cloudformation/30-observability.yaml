@@ -1,0 +1,713 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 09 Batch processing | Layer 30 - observability.
+  Batch job state-change events archived to CloudWatch Logs (metric filters for failed and
+  succeeded jobs) and forwarded to the notification topic when a job fails; a small Lambda that
+  publishes job queue depth, oldest RUNNABLE age and retried-job counts (AWS Batch has no native
+  queue metrics); alarms on failed/timed-out/throttled runs, run duration, jobs stuck in RUNNABLE,
+  retries (Spot reclaims), scheduler errors and dead-letter queues; a composite alarm and a dashboard.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [RunDurationThresholdSeconds, StuckRunnableSeconds, RetriedJobsThreshold, FailedJobsPerHourThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  RunDurationThresholdSeconds:
+    Type: Number
+    Default: 14400
+    Description: A run longer than this (4 h by default) alarms; the reports are late even if the run still succeeds.
+  StuckRunnableSeconds:
+    Type: Number
+    Default: 1800
+    Description: Oldest RUNNABLE job older than this (30 min) alarms - no capacity, MaxvCpus reached or a misconfigured job definition.
+  RetriedJobsThreshold:
+    Type: Number
+    Default: 5
+    Description: Active jobs on their second or later attempt (Spot reclaims, crashes) at or above which the alarm fires.
+  FailedJobsPerHourThreshold:
+    Type: Number
+    Default: 3
+    Description: Jobs reaching FAILED within an hour at or above which on-call is alarmed (single failures only notify the team).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Batch job events -> CloudWatch Logs. Every job state change (SUBMITTED ... SUCCEEDED/FAILED)
+  # is archived as a JSON line, which gives you (a) an audit trail per job, (b) Logs Insights
+  # queries across runs and (c) metric filters, because AWS Batch publishes no job metrics itself.
+  # ---------------------------------------------------------------------------
+  JobEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/batch/job-events'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # EventBridge needs a CloudWatch Logs resource policy (not an IAM role) to write to a log group.
+  # Accounts have a limit of 10 such policies per Region; reuse one across patterns if you hit it.
+  JobEventsLogGroupPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-batch-job-events'
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowEventBridgeToWriteJobEvents",
+              "Effect": "Allow",
+              "Principal": { "Service": ["events.amazonaws.com", "delivery.logs.amazonaws.com"] },
+              "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+              "Resource": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${JobEventsLogGroup}:*",
+              "Condition": { "StringEquals": { "aws:SourceAccount": "${AWS::AccountId}" } }
+            }
+          ]
+        }
+
+  # Dead-letter queue for EventBridge targets: an event that cannot be delivered (SNS policy
+  # change, throttling) is kept for 14 days instead of being dropped silently.
+  EventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-batch-events-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+  EventsDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref EventsDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeDeadLetters
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt EventsDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  - !GetAtt JobEventsToLogsRule.Arn
+                  - !GetAtt JobFailedToSnsRule.Arn
+
+  JobEventsToLogsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-batch-job-events'
+      Description: Archive every state change of jobs in the pattern's queue
+      State: ENABLED
+      EventPattern:
+        source: [aws.batch]
+        detail-type: [Batch Job State Change]
+        detail:
+          jobQueue:
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueArn'
+      Targets:
+        - Id: job-events-log-group
+          # Log group targets take the ARN without the trailing :* that GetAtt returns.
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${JobEventsLogGroup}'
+          DeadLetterConfig:
+            Arn: !GetAtt EventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 10
+            MaximumEventAgeInSeconds: 3600
+
+  # A FAILED job is a business event for the team that owns the reports, so it goes to the
+  # notification topic (not the alarm topic) as a readable sentence.
+  JobFailedToSnsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-batch-job-failed'
+      Description: Notify the reporting team when a Batch job reaches FAILED
+      State: ENABLED
+      EventPattern:
+        source: [aws.batch]
+        detail-type: [Batch Job State Change]
+        detail:
+          status: [FAILED]
+          jobQueue:
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueArn'
+      Targets:
+        - Id: notify-team
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              jobName: $.detail.jobName
+              jobId: $.detail.jobId
+              reason: $.detail.statusReason
+              time: $.time
+            InputTemplate: !Sub
+              - '"Batch job <jobName> (id <jobId>) FAILED at <time>. Reason: <reason>. Job logs: CloudWatch log group ${JobLogGroupName}, stream report-job/<jobId>."'
+              - JobLogGroupName:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobLogGroupName'
+          DeadLetterConfig:
+            Arn: !GetAtt EventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 10
+            MaximumEventAgeInSeconds: 3600
+
+  # Metric filters turn archived events into metrics: jobs failed / succeeded per period.
+  FailedJobsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref JobEventsLogGroup
+      FilterName: failed-jobs
+      FilterPattern: '{ $.detail.status = "FAILED" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: BatchJobsFailed
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+  SucceededJobsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref JobEventsLogGroup
+      FilterName: succeeded-jobs
+      FilterPattern: '{ $.detail.status = "SUCCEEDED" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: BatchJobsSucceeded
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------------------------------------------------------------------------
+  # Queue depth publisher. AWS Batch exposes job state through the API only, so a tiny function
+  # polls ListJobs/DescribeJobs every 5 minutes and publishes custom metrics:
+  #   JobsRunnable / JobsRunning / JobsPending   how deep the queue is, per state
+  #   OldestRunnableJobAgeSeconds                how long the oldest waiting job has waited
+  #   JobsRetried                                active jobs on attempt 2+ (Spot reclaims, crashes)
+  # ---------------------------------------------------------------------------
+  QueueMetricsFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/batch/queue-metrics'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  QueueMetricsFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-batch-queue-metrics'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: queue-metrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt QueueMetricsFunctionLogGroup.Arn
+              - Sid: ReadJobs
+                Effect: Allow
+                Action: [batch:ListJobs, batch:DescribeJobs]
+                Resource: '*'   # neither API supports resource-level permissions
+              - Sid: PublishMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'   # PutMetricData has no resource-level permissions; scoped by namespace instead
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': !Sub '${ProjectName}/${Environment}' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  QueueMetricsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-batch-queue-metrics'
+      Description: Publishes AWS Batch job queue depth and retry metrics - app-patterns-on-aws 09
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60
+      Role: !GetAtt QueueMetricsFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref QueueMetricsFunctionLogGroup
+      Environment:
+        Variables:
+          JOB_QUEUE_ARN:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueArn'
+          JOB_QUEUE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueName'
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+      Code:
+        ZipFile: |
+          import logging, os, time
+          import boto3
+
+          batch = boto3.client("batch")
+          cloudwatch = boto3.client("cloudwatch")
+          QUEUE = os.environ["JOB_QUEUE_ARN"]
+          DIMENSIONS = [{"Name": "JobQueue", "Value": os.environ["JOB_QUEUE_NAME"]}]
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def list_jobs(status, limit=1000):
+              """All jobs of the queue in one state (paginated, capped so the function stays cheap)."""
+              jobs, token = [], None
+              while True:
+                  kwargs = {"jobQueue": QUEUE, "jobStatus": status, "maxResults": 100}
+                  if token:
+                      kwargs["nextToken"] = token
+                  page = batch.list_jobs(**kwargs)
+                  jobs += page["jobSummaryList"]
+                  token = page.get("nextToken")
+                  if not token or len(jobs) >= limit:
+                      return jobs
+
+
+          def retried_count(job_ids):
+              """Active jobs that already used at least one attempt: a Spot reclaim or a crash put them back in the queue."""
+              retried = 0
+              for i in range(0, len(job_ids), 100):   # DescribeJobs accepts 100 ids per call
+                  for job in batch.describe_jobs(jobs=job_ids[i:i + 100])["jobs"]:
+                      if len(job.get("attempts", [])) >= 1 and job["status"] != "SUCCEEDED":
+                          retried += 1
+              return retried
+
+
+          def handler(event, context):
+              now_ms = time.time() * 1000
+              by_state = {s: list_jobs(s) for s in ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING")}
+              runnable = by_state["RUNNABLE"]
+              oldest_age = max((now_ms - j["createdAt"]) / 1000 for j in runnable) if runnable else 0
+              active_ids = [j["jobId"] for s in ("RUNNABLE", "STARTING", "RUNNING") for j in by_state[s]]
+              metrics = {
+                  "JobsPending": len(by_state["SUBMITTED"]) + len(by_state["PENDING"]),
+                  "JobsRunnable": len(runnable),
+                  "JobsRunning": len(by_state["STARTING"]) + len(by_state["RUNNING"]),
+                  "OldestRunnableJobAgeSeconds": oldest_age,
+                  "JobsRetried": retried_count(active_ids),
+              }
+              cloudwatch.put_metric_data(
+                  Namespace=os.environ["METRIC_NAMESPACE"],
+                  MetricData=[{"MetricName": k, "Value": v, "Dimensions": DIMENSIONS,
+                               "Unit": "Seconds" if k.endswith("Seconds") else "Count"} for k, v in metrics.items()])
+              log.info({"event": "queue-metrics", **metrics})
+              return metrics
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  QueueMetricsScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-batch-queue-metrics'
+      Description: Publish Batch queue metrics every 5 minutes
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Id: queue-metrics-function
+          Arn: !GetAtt QueueMetricsFunction.Arn
+  QueueMetricsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref QueueMetricsFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt QueueMetricsScheduleRule.Arn
+
+  # ---------------------------------------------------------------------------
+  # Run (Step Functions) alarms. Dimension is the state machine ARN.
+  # ---------------------------------------------------------------------------
+  RunFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-run-failed'
+      AlarmDescription: A nightly run ended in RunFailed (listing error, Map error or at least one input whose job failed after retries). Check the notification topic message and the job-events log group.
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RunTimedOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-run-timed-out'
+      AlarmDescription: A run exceeded the state machine TimeoutSeconds - jobs stuck RUNNABLE (capacity) or a job hung until its own timeout, several times over.
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RunThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-run-throttled'
+      AlarmDescription: State transitions are being throttled - too many concurrent executions or Map iterations for the account quota (StateTransition rate). Lower MaxConcurrency or request a quota increase.
+      Namespace: AWS/States
+      MetricName: ExecutionThrottled
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RunDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-run-duration'
+      AlarmDescription: The run took longer than the reporting SLA allows. Look at OldestRunnableJobAgeSeconds (capacity) and JobsRetried (Spot reclaims) for the same window.
+      # ExecutionTime is reported in milliseconds; metric math converts it so the threshold reads in seconds.
+      Metrics:
+        - Id: ms
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/States
+              MetricName: ExecutionTime
+              Dimensions:
+                - Name: StateMachineArn
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+            Period: 3600
+            Stat: Maximum
+        - Id: seconds
+          Expression: ms / 1000
+          Label: Longest run (seconds)
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref RunDurationThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # "The nightly run did not happen" is the failure nobody notices until the business does.
+  # Sum of ExecutionsStarted over 24 h below 1 alarms; missing data counts as breaching.
+  # prod only: in dev the schedule is often paused and this would be permanently in ALARM.
+  RunMissingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-run-missing'
+      AlarmDescription: No run started in the last 24 hours - schedule disabled, Scheduler role broken or StartExecution failing (check the scheduler dead-letter queue).
+      Namespace: AWS/States
+      MetricName: ExecutionsStarted
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Queue alarms (custom metrics from the publisher function)
+  # ---------------------------------------------------------------------------
+  RunnableJobsStuckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-runnable-stuck'
+      AlarmDescription: The oldest RUNNABLE job has waited too long. Causes in order of likelihood - compute environments at MaxvCpus, no Fargate (Spot) capacity in the AZs, a job definition asking for an invalid vCPU/memory pair, or a disabled compute environment.
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: OldestRunnableJobAgeSeconds
+      Dimensions:
+        - Name: JobQueue
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref StuckRunnableSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RetriedJobsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-jobs-retried'
+      AlarmDescription: Many active jobs are on their second or later attempt. Either Fargate Spot is reclaiming tasks (check attempt statusReason, consider moving the on-demand environment first for tonight) or the job crashes and is retried.
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: JobsRetried
+      Dimensions:
+        - Name: JobQueue
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref RetriedJobsThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FailedJobsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-jobs-failed'
+      AlarmDescription: Several jobs failed within an hour - a systemic problem (bad image, missing permission, corrupt input feed) rather than one bad file.
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: BatchJobsFailed
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref FailedJobsPerHourThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  QueueMetricsFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-queue-metrics-errors'
+      AlarmDescription: The queue metrics publisher is failing - the RUNNABLE and retry alarms are blind until it is fixed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref QueueMetricsFunction
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Scheduler and dead-letter queue alarms
+  # ---------------------------------------------------------------------------
+  SchedulerTargetErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-scheduler-target-errors'
+      AlarmDescription: EventBridge Scheduler could not start the state machine (IAM, throttling, state machine deleted). Retries are in progress; the event lands in the DLQ after an hour.
+      Namespace: AWS/Scheduler
+      MetricName: TargetErrorCount
+      Dimensions:
+        - Name: ScheduleGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ScheduleGroupName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  SchedulerDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-scheduler-dlq-not-empty'
+      AlarmDescription: A scheduled start was never delivered and sits in the dead-letter queue - the nightly run did not start. Replay with start-execution after fixing the cause.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SchedulerDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  EventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-batch-events-dlq-not-empty'
+      AlarmDescription: EventBridge could not deliver a Batch job event to the log group or the notification topic (resource policy or KMS permission changed).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: "the reports will be late or wrong". The others explain why.
+  # ---------------------------------------------------------------------------
+  PipelineUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-BATCH-PIPELINE-UNHEALTHY'
+      AlarmDescription: Nightly processing is failing, late or not starting (failed/timed-out run, stuck queue, scheduler errors or dead letters)
+      AlarmRule: !Sub >-
+        ALARM("${RunFailedAlarm}") OR ALARM("${RunTimedOutAlarm}") OR ALARM("${RunDurationAlarm}") OR
+        ALARM("${RunnableJobsStuckAlarm}") OR ALARM("${SchedulerTargetErrorsAlarm}") OR
+        ALARM("${SchedulerDlqAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it top to bottom like a run - schedule, runs, queue, jobs.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-batch-processing'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - batch processing. Top to bottom: schedule, runs, queue, jobs." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Scheduler: invocations and target errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "AWS/Scheduler", "InvocationAttemptCount", "ScheduleGroup", "${ScheduleGroup}" ],
+                               [ ".", "TargetErrorCount", ".", "." ],
+                               [ ".", "InvocationsSentToDeadLetterCount", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Runs: started / succeeded / failed / timed out", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "AWS/States", "ExecutionsStarted", "StateMachineArn", "${StateMachineArn}" ],
+                               [ ".", "ExecutionsSucceeded", ".", "." ],
+                               [ ".", "ExecutionsFailed", ".", "." ],
+                               [ ".", "ExecutionsTimedOut", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Run duration (minutes)", "region": "${AWS::Region}", "view": "timeSeries", "period": 3600,
+                  "metrics": [ [ { "expression": "m1 / 60000", "label": "max", "id": "e1" } ],
+                               [ { "expression": "m2 / 60000", "label": "average", "id": "e2" } ],
+                               [ "AWS/States", "ExecutionTime", "StateMachineArn", "${StateMachineArn}", { "stat": "Maximum", "id": "m1", "visible": false } ],
+                               [ "...", { "stat": "Average", "id": "m2", "visible": false } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Queue depth by state", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "JobsPending", "JobQueue", "${JobQueueName}" ],
+                               [ ".", "JobsRunnable", ".", "." ],
+                               [ ".", "JobsRunning", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Oldest RUNNABLE job age (s)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "OldestRunnableJobAgeSeconds", "JobQueue", "${JobQueueName}" ] ],
+                  "annotations": { "horizontal": [ { "label": "stuck threshold", "value": ${StuckRunnableSeconds} } ] } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Jobs retried (Spot reclaims, crashes)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "JobsRetried", "JobQueue", "${JobQueueName}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Jobs succeeded / failed per hour", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "BatchJobsSucceeded" ],
+                               [ ".", "BatchJobsFailed" ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Dead-letter queues (messages)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${SchedulerDlqName}", { "label": "scheduler DLQ" } ],
+                               [ ".", ".", ".", "${EventsDlqName}", { "label": "events DLQ" } ] ] } },
+              { "type": "log", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Last failed jobs", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${JobEventsLogGroupName}' | fields @timestamp, detail.jobName, detail.statusReason, detail.container.exitCode as exitCode | filter detail.status = 'FAILED' | sort @timestamp desc | limit 20" } }
+            ]
+          }
+        - StateMachineArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+          ScheduleGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ScheduleGroupName'
+          JobQueueName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueName'
+          SchedulerDlqName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SchedulerDlqName'
+          EventsDlqName: !GetAtt EventsDeadLetterQueue.QueueName
+          JobEventsLogGroupName: !Ref JobEventsLogGroup
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref PipelineUnhealthyAlarm
+  JobEventsLogGroupName:
+    Description: Log group holding every Batch job state change (Logs Insights source)
+    Value: !Ref JobEventsLogGroup
+  QueueMetricsFunctionName:
+    Value: !Ref QueueMetricsFunction

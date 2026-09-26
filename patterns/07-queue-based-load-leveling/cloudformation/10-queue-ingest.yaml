@@ -1,0 +1,784 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain the results table in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 07 Queue-based load leveling | Layer 10 - queue and ingest.
+  Customer-managed KMS key, SNS alarm topic, SQS standard work queue with dead-letter queue (4-day
+  retention, long polling, redrive after 3 receives), optional FIFO queue pair with message groups
+  and deduplication, API Gateway REST API whose POST /jobs is a direct SQS SendMessage service
+  integration (no Lambda in the ingest path, 202 Accepted), request validation, API key and usage
+  plan with throttling and quota, and the DynamoDB results table consumers write to.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Queue }
+        Parameters: [QueueVisibilityTimeoutSeconds, MaxReceiveCount, EnableFifoVariant]
+      - Label: { default: API }
+        Parameters: [ApiStageName, ApiThrottleRateLimit, ApiThrottleBurstLimit, UsagePlanMonthlyQuota]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  QueueVisibilityTimeoutSeconds:
+    Type: Number
+    Default: 360
+    MinValue: 30
+    MaxValue: 43200
+    Description: >-
+      How long a received message stays hidden from other consumers. Must be at least 6x the Lambda
+      consumer timeout of layer 20 (60 s -> 360 s) so a slow invocation never hands the same message
+      to a second one. The Fargate consumer extends it per message when a job runs long.
+  MaxReceiveCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 1000
+    Description: Receives before a message is treated as poison and moved to the dead-letter queue.
+  EnableFifoVariant:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Also create a FIFO queue pair and a POST /jobs/ordered route that preserves order per groupId
+      and deduplicates by requestId. Set the same value on layers 20 and 30.
+  ApiStageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: Stage name, i.e. the first path segment of the invoke URL.
+  ApiThrottleRateLimit:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: >-
+      Sustained requests per second accepted by the stage and by the usage plan. This is the
+      back-pressure valve: above it clients get 429 with a Retry-After header instead of the queue
+      growing without bound.
+  ApiThrottleBurstLimit:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    Description: Burst (token bucket size) on top of the rate limit.
+  UsagePlanMonthlyQuota:
+    Type: Number
+    Default: 1000000
+    MinValue: 1000
+    Description: Requests per calendar month for the example API key.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  Fifo: !Equals [!Ref EnableFifoVariant, 'true']
+  NotFifo: !Not [!Equals [!Ref EnableFifoVariant, 'true']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the queues, the alarm topic, the results table and the log
+  # groups. Messages wait in the queue for seconds to days, so at-rest encryption is not optional.
+  # API Gateway sends to the queue with the *integration role's* credentials, so it needs no key
+  # policy statement; the account statement lets IAM policies grant kms:GenerateDataKey.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} queue-based load leveling data key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (API access logs, consumers).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # CloudWatch Alarms publish to the encrypted alarm topic; SNS needs the key to deliver.
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm of the pattern publishes here (layer 30).
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # The work queue. This is the buffer that turns a burst of 10,000 requests in one minute into a
+  # steady stream the consumers drain at their own pace. Producers see a 202 in milliseconds; the
+  # consumers never see more than they asked for.
+  #  * Retention 4 days: a broken consumer over a long weekend loses nothing.
+  #  * ReceiveMessageWaitTimeSeconds 20: long polling. An empty queue costs one request per 20 s
+  #    per poller instead of one per few milliseconds, and messages are delivered as they arrive.
+  #  * Visibility timeout 6x the Lambda timeout (parameter), the AWS recommendation for Lambda
+  #    consumers because the poller may hold a batch for the full timeout plus the batching window.
+  #  * Redrive after MaxReceiveCount receives: a poison message costs 3 attempts, then parks.
+  # ---------------------------------------------------------------------------
+  JobsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-jobs-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days, the maximum: time to notice, fix and redrive
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600
+      # Only the jobs queue may redrive into this DLQ (ARN spelled out to avoid a circular reference).
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${ProjectName}-${Environment}-jobs'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-jobs'
+      VisibilityTimeout: !Ref QueueVisibilityTimeoutSeconds
+      MessageRetentionPeriod: 345600     # 4 days
+      ReceiveMessageWaitTimeSeconds: 20  # long polling
+      MaximumMessageSize: 262144         # 256 KB; larger payloads go to S3 with a pointer in the message
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600 # one data key per hour per queue: ~99% fewer KMS calls
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobsDeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # FIFO variant (optional). Same buffer, two extra guarantees: messages with the same
+  # MessageGroupId are delivered in order, one batch at a time per group, and a message with a
+  # MessageDeduplicationId already seen in the last 5 minutes is silently accepted and dropped.
+  # High-throughput mode (per-group deduplication scope and throughput limit) lifts the classic
+  # 300 msg/s queue limit to 300 msg/s *per group*. The DLQ of a FIFO queue must itself be FIFO.
+  # ---------------------------------------------------------------------------
+  OrderedJobsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: Fifo
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-ordered-jobs-dlq.fifo'
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${ProjectName}-${Environment}-ordered-jobs.fifo'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+  OrderedJobsQueue:
+    Type: AWS::SQS::Queue
+    Condition: Fifo
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-ordered-jobs.fifo'
+      FifoQueue: true
+      # Deduplicate on the body hash unless the producer sends an explicit MessageDeduplicationId
+      # (the API maps requestId to it); explicit ids win over content-based deduplication.
+      ContentBasedDeduplication: true
+      DeduplicationScope: messageGroup
+      FifoThroughputLimit: perMessageGroupId
+      VisibilityTimeout: !Ref QueueVisibilityTimeoutSeconds
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      KmsMasterKeyId: !Ref KmsKey
+      KmsDataKeyReusePeriodSeconds: 3600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderedJobsDeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Queue policies: TLS only. Sending is granted to the API integration role through IAM (below);
+  # receiving is granted to the consumer roles in layer 20. Nobody else can touch the queues.
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: !If
+        - Fifo
+        - [!Ref JobsQueue, !Ref JobsDeadLetterQueue, !Ref OrderedJobsQueue, !Ref OrderedJobsDeadLetterQueue]
+        - [!Ref JobsQueue, !Ref JobsDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !If
+              - Fifo
+              - [!GetAtt JobsQueue.Arn, !GetAtt JobsDeadLetterQueue.Arn, !GetAtt OrderedJobsQueue.Arn, !GetAtt OrderedJobsDeadLetterQueue.Arn]
+              - [!GetAtt JobsQueue.Arn, !GetAtt JobsDeadLetterQueue.Arn]
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Results table: consumers record the outcome of every job here (jobId = SQS message id), with
+  # a conditional write that doubles as the idempotency check for duplicate deliveries. TTL expires
+  # results after 30 days. Retained in prod because it is the only record of what was processed.
+  # ---------------------------------------------------------------------------
+  ResultsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-job-results'
+      BillingMode: PAY_PER_REQUEST     # bursty by definition: pay for the burst, not for capacity
+      AttributeDefinitions:
+        - { AttributeName: jobId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: jobId, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !GetAtt KmsKey.Arn
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Ingest API. API Gateway calls SQS SendMessage *directly*: no Lambda, nothing to scale, nothing
+  # that can be cold. The mapping template turns the JSON body into the form-encoded Query API
+  # call SQS expects; the response template turns the SQS reply into {"jobId": ..., "status":
+  # "accepted"} with a 202. REST API (not HTTP API) because request validation, API keys, usage
+  # plans and AWS service integrations are REST-only features.
+  # ---------------------------------------------------------------------------
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/load-leveling/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-jobs-api'
+      Description: Accepts jobs and buffers them in SQS - app-patterns-on-aws 07
+      EndpointConfiguration:
+        Types: [REGIONAL]   # put CloudFront + WAF in front for a public API (see pattern 02)
+      MinimumCompressionSize: 1024
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # The role API Gateway assumes to call SQS. It may only send to this pattern's queues and only
+  # use the key through SQS (SendMessage on an encrypted queue calls kms:GenerateDataKey).
+  ApiIntegrationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-jobs-api-to-sqs'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: send-to-jobs-queue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: SendMessage
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !If
+                  - Fifo
+                  - [!GetAtt JobsQueue.Arn, !GetAtt OrderedJobsQueue.Arn]
+                  - [!GetAtt JobsQueue.Arn]
+              - Sid: UseKeyViaSqs
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Request validation: malformed bodies are rejected with 400 before anything is queued, for free.
+  RequestValidator:
+    Type: AWS::ApiGateway::RequestValidator
+    Properties:
+      Name: validate-body
+      RestApiId: !Ref RestApi
+      ValidateRequestBody: true
+      ValidateRequestParameters: false
+  JobModel:
+    Type: AWS::ApiGateway::Model
+    Properties:
+      RestApiId: !Ref RestApi
+      Name: Job
+      ContentType: application/json
+      Schema:
+        $schema: 'http://json-schema.org/draft-04/schema#'
+        title: Job
+        type: object
+        required: [jobType]
+        additionalProperties: false
+        properties:
+          jobType: { type: string, minLength: 1, maxLength: 64, description: 'What to do; "poison" makes consumers fail on purpose (see README, Validation)' }
+          payload: { type: object, description: Free-form job input (max 256 KB in total) }
+          durationMs: { type: integer, minimum: 0, maximum: 30000, description: Simulated processing time used by the demo consumers }
+  OrderedJobModel:
+    Type: AWS::ApiGateway::Model
+    Condition: Fifo
+    Properties:
+      RestApiId: !Ref RestApi
+      Name: OrderedJob
+      ContentType: application/json
+      Schema:
+        $schema: 'http://json-schema.org/draft-04/schema#'
+        title: OrderedJob
+        type: object
+        required: [jobType, groupId]
+        additionalProperties: false
+        properties:
+          jobType: { type: string, minLength: 1, maxLength: 64 }
+          groupId: { type: string, minLength: 1, maxLength: 128, description: 'Ordering key (customer id, device id, order id): messages of one group are processed in sequence' }
+          requestId: { type: string, minLength: 1, maxLength: 128, description: Optional idempotency token; a repeat within 5 minutes is accepted and dropped }
+          payload: { type: object }
+          durationMs: { type: integer, minimum: 0, maximum: 30000 }
+
+  JobsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: jobs
+  OrderedResource:
+    Type: AWS::ApiGateway::Resource
+    Condition: Fifo
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref JobsResource
+      PathPart: ordered
+
+  # POST /jobs -> SQS SendMessage. The request template is the SQS Query API, form-encoded:
+  # the JSON body becomes MessageBody, and two message attributes carry the job type (so consumers
+  # can filter without parsing) and the API request id (so a job can be traced back to the call).
+  JobsPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref JobsResource
+      HttpMethod: POST
+      AuthorizationType: NONE    # the API key is metering, not authentication: add IAM or Cognito for real callers
+      ApiKeyRequired: true
+      RequestValidatorId: !Ref RequestValidator
+      RequestModels:
+        application/json: !Ref JobModel
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${JobsQueue.QueueName}'
+        Credentials: !GetAtt ApiIntegrationRole.Arn
+        PassthroughBehavior: NEVER
+        RequestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        RequestTemplates:
+          application/json: >-
+            Action=SendMessage&MessageBody=$util.urlEncode($input.body)&MessageAttribute.1.Name=jobType&MessageAttribute.1.Value.StringValue=$util.urlEncode($input.path('$.jobType'))&MessageAttribute.1.Value.DataType=String&MessageAttribute.2.Name=requestId&MessageAttribute.2.Value.StringValue=$context.requestId&MessageAttribute.2.Value.DataType=String
+        IntegrationResponses:
+          # SQS answered 200: the message is durably stored. 202 tells the client "accepted, not done".
+          - StatusCode: '202'
+            ResponseTemplates:
+              application/json: '{"jobId": "$input.path(''$.SendMessageResponse.SendMessageResult.MessageId'')", "status": "accepted", "requestId": "$context.requestId"}'
+          - StatusCode: '400'
+            SelectionPattern: '4\d{2}'
+            ResponseTemplates:
+              application/json: '{"message": "request rejected by the queue", "requestId": "$context.requestId"}'
+          # SQS or KMS unavailable: 503 + Retry-After so well-behaved clients back off instead of hammering.
+          - StatusCode: '503'
+            SelectionPattern: '5\d{2}'
+            ResponseParameters:
+              method.response.header.Retry-After: "'5'"
+            ResponseTemplates:
+              application/json: '{"message": "queue temporarily unavailable, retry", "requestId": "$context.requestId"}'
+      MethodResponses:
+        - StatusCode: '202'
+          ResponseModels: { application/json: Empty }
+        - StatusCode: '400'
+          ResponseModels: { application/json: Empty }
+        - StatusCode: '503'
+          ResponseModels: { application/json: Empty }
+          ResponseParameters:
+            method.response.header.Retry-After: true
+
+  # POST /jobs/ordered -> FIFO queue. groupId becomes the MessageGroupId (ordering key); requestId,
+  # when present, becomes the MessageDeduplicationId (idempotency token).
+  OrderedJobsPost:
+    Type: AWS::ApiGateway::Method
+    Condition: Fifo
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref OrderedResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      RequestValidatorId: !Ref RequestValidator
+      RequestModels:
+        application/json: !Ref OrderedJobModel
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${OrderedJobsQueue.QueueName}'
+        Credentials: !GetAtt ApiIntegrationRole.Arn
+        PassthroughBehavior: NEVER
+        RequestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        RequestTemplates:
+          application/json: |-
+            Action=SendMessage&MessageBody=$util.urlEncode($input.body)&MessageGroupId=$util.urlEncode($input.path('$.groupId'))#if($input.path('$.requestId') != "")&MessageDeduplicationId=$util.urlEncode($input.path('$.requestId'))#end&MessageAttribute.1.Name=jobType&MessageAttribute.1.Value.StringValue=$util.urlEncode($input.path('$.jobType'))&MessageAttribute.1.Value.DataType=String&MessageAttribute.2.Name=requestId&MessageAttribute.2.Value.StringValue=$context.requestId&MessageAttribute.2.Value.DataType=String
+        IntegrationResponses:
+          - StatusCode: '202'
+            ResponseTemplates:
+              application/json: '{"jobId": "$input.path(''$.SendMessageResponse.SendMessageResult.MessageId'')", "status": "accepted", "requestId": "$context.requestId"}'
+          - StatusCode: '400'
+            SelectionPattern: '4\d{2}'
+            ResponseTemplates:
+              application/json: '{"message": "request rejected by the queue", "requestId": "$context.requestId"}'
+          - StatusCode: '503'
+            SelectionPattern: '5\d{2}'
+            ResponseParameters:
+              method.response.header.Retry-After: "'5'"
+            ResponseTemplates:
+              application/json: '{"message": "queue temporarily unavailable, retry", "requestId": "$context.requestId"}'
+      MethodResponses:
+        - StatusCode: '202'
+          ResponseModels: { application/json: Empty }
+        - StatusCode: '400'
+          ResponseModels: { application/json: Empty }
+        - StatusCode: '503'
+          ResponseModels: { application/json: Empty }
+          ResponseParameters:
+            method.response.header.Retry-After: true
+
+  # Back-pressure made explicit: throttled and over-quota callers get a Retry-After header, which
+  # SDKs and good HTTP clients honour automatically.
+  ThrottledResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: THROTTLED
+      StatusCode: '429'
+      ResponseParameters:
+        gatewayresponse.header.Retry-After: "'2'"
+      ResponseTemplates:
+        application/json: '{"message": "too many requests, slow down", "requestId": "$context.requestId"}'
+  QuotaExceededResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: QUOTA_EXCEEDED
+      StatusCode: '429'
+      ResponseParameters:
+        gatewayresponse.header.Retry-After: "'3600'"
+      ResponseTemplates:
+        application/json: '{"message": "monthly quota exceeded for this API key", "requestId": "$context.requestId"}'
+  BadRequestBodyResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: BAD_REQUEST_BODY
+      StatusCode: '400'
+      ResponseTemplates:
+        application/json: '{"message": "$context.error.validationErrorString", "requestId": "$context.requestId"}'
+
+  # A deployment is a snapshot of the API. CloudFormation only creates a new one when this
+  # resource's logical id changes, so after editing methods rename ApiDeployment (for example
+  # ApiDeploymentV2) or run aws apigateway create-deployment to push the change to the stage.
+  # Two conditional deployments because DependsOn cannot be conditional: with the FIFO variant the
+  # snapshot must be taken after POST /jobs/ordered exists.
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    Condition: NotFifo
+    DependsOn: [JobsPost, ThrottledResponse, QuotaExceededResponse, BadRequestBodyResponse]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: Jobs API - SQS service integration
+  ApiDeploymentWithFifo:
+    Type: AWS::ApiGateway::Deployment
+    Condition: Fifo
+    DependsOn: [JobsPost, OrderedJobsPost, ThrottledResponse, QuotaExceededResponse, BadRequestBodyResponse]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: Jobs API - SQS service integration (standard + FIFO routes)
+
+  # API Gateway needs an account-level role to write logs to CloudWatch. This setting is a singleton
+  # per account and Region: if another stack already manages it, remove this resource and the
+  # DependsOn below.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !If [Fifo, !Ref ApiDeploymentWithFifo, !Ref ApiDeployment]
+      StageName: !Ref ApiStageName
+      Description: !Sub '${Environment} stage'
+      TracingEnabled: true   # X-Ray: the API Gateway segment shows the SQS call latency
+      # One JSON line per request: who called (API key id), status, and how long SQS took.
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","apiKeyId":"$context.identity.apiKeyId",
+          "requestTime":"$context.requestTime","method":"$context.httpMethod","path":"$context.path",
+          "status":"$context.status","responseLength":"$context.responseLength","latency":"$context.responseLatency",
+          "integrationLatency":"$context.integrationLatency","integrationStatus":"$context.integrationStatus",
+          "error":"$context.error.message","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true                        # per-method CloudWatch metrics (4XX, 5XX, Latency)
+          LoggingLevel: !If [IsProd, ERROR, INFO]     # execution logs: verbose in dev, errors only in prod
+          DataTraceEnabled: false                     # never log request bodies (they are the job payloads)
+          # Stage-wide ceiling; the usage plan below applies the same numbers per API key.
+          ThrottlingRateLimit: !Ref ApiThrottleRateLimit
+          ThrottlingBurstLimit: !Ref ApiThrottleBurstLimit
+          CachingEnabled: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Usage plan + API key: metering and per-client throttling. The quota is the monthly budget of
+  # one client; the throttle is the per-second valve that protects the queue from a runaway producer.
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: !Sub '${ProjectName}-${Environment}-producers'
+      Description: Producer tier - throttled per key, monthly quota
+      ApiStages:
+        - ApiId: !Ref RestApi
+          Stage: !Ref ApiStageName
+      Throttle:
+        RateLimit: !Ref ApiThrottleRateLimit
+        BurstLimit: !Ref ApiThrottleBurstLimit
+      Quota:
+        Limit: !Ref UsagePlanMonthlyQuota
+        Period: MONTH
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ProducerApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    DependsOn: ApiStage
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-producer'
+      Description: Example producer key (read the value with aws apigateway get-api-key --include-value)
+      Enabled: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ProducerUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref ProducerApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  JobsQueueArn:
+    Value: !GetAtt JobsQueue.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsQueueArn'
+  JobsQueueName:
+    Description: Dimension value for AWS/SQS metrics
+    Value: !GetAtt JobsQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsQueueName'
+  JobsQueueUrl:
+    Value: !Ref JobsQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsQueueUrl'
+  JobsDlqArn:
+    Value: !GetAtt JobsDeadLetterQueue.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsDlqArn'
+  JobsDlqName:
+    Value: !GetAtt JobsDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsDlqName'
+  JobsDlqUrl:
+    Value: !Ref JobsDeadLetterQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsDlqUrl'
+  OrderedJobsQueueArn:
+    Description: FIFO queue ARN, or none when EnableFifoVariant is false
+    Value: !If [Fifo, !GetAtt OrderedJobsQueue.Arn, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrderedJobsQueueArn'
+  OrderedJobsQueueName:
+    Value: !If [Fifo, !GetAtt OrderedJobsQueue.QueueName, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrderedJobsQueueName'
+  OrderedJobsDlqName:
+    Value: !If [Fifo, !GetAtt OrderedJobsDeadLetterQueue.QueueName, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrderedJobsDlqName'
+  ResultsTableName:
+    Value: !Ref ResultsTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResultsTableName'
+  ResultsTableArn:
+    Value: !GetAtt ResultsTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ResultsTableArn'
+  RestApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsApiId'
+  ApiName:
+    Description: Dimension value for AWS/ApiGateway metrics
+    Value: !Sub '${ProjectName}-${Environment}-jobs-api'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsApiName'
+  ApiStageName:
+    Value: !Ref ApiStageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsApiStageName'
+  ApiEndpoint:
+    Description: POST a job here with the x-api-key header
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${ApiStageName}/jobs'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsApiEndpoint'
+  ProducerApiKeyId:
+    Description: Read the key value with aws apigateway get-api-key --api-key <id> --include-value
+    Value: !Ref ProducerApiKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProducerApiKeyId'
+  ApiAccessLogGroupName:
+    Value: !Ref ApiAccessLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsApiAccessLogGroupName'

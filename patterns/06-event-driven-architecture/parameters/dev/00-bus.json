@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "ArchiveRetentionDays", "ParameterValue": "7" },
+  { "ParameterKey": "EventsPerRun", "ParameterValue": "8" }
+]

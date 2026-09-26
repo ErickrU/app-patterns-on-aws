@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "InstanceTypeProd", "ParameterValue": "m7g.large" },
+  { "ParameterKey": "DbInstanceClassProd", "ParameterValue": "db.r7g.large" }
+]

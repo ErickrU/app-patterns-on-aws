@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "FirehoseBufferSeconds", "ParameterValue": "900" },
+  { "ParameterKey": "ArchiveGlacierAfterDays", "ParameterValue": "90" },
+  { "ParameterKey": "EnableLogAnomalyDetection", "ParameterValue": "true" }
+]

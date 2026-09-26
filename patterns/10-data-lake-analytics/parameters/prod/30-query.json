@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "QueryVpcCidr", "ParameterValue": "10.10.0.0/20" },
+  { "ParameterKey": "AthenaBytesScannedCutoffProd", "ParameterValue": "1099511627776" },
+  { "ParameterKey": "BaseCapacityProd", "ParameterValue": "32" },
+  { "ParameterKey": "MaxCapacityProd", "ParameterValue": "128" },
+  { "ParameterKey": "AdminUsername", "ParameterValue": "lakeadmin" }
+]

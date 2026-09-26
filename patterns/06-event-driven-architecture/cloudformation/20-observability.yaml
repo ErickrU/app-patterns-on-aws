@@ -1,0 +1,638 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 06 Event-driven architecture | Layer 20 - observability.
+  CloudWatch alarms for the bus (failed and dead-lettered rule invocations), the SNS fan-out
+  (failed deliveries), every queue (dead-letter depth, age of the oldest message), every consumer
+  (errors, throttles), the EventBridge Pipe (failed executions) and the demo producer; a
+  composite "event pipeline unhealthy" alarm; and a dashboard that follows an event from the
+  producer to the consumers.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [BacklogAgeThresholdSeconds, ConsumerErrorThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  BacklogAgeThresholdSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    Description: >-
+      Age of the oldest message in a work queue (seconds) above which the backlog alarm fires. This
+      is the end-to-end latency SLO of the consumer: 5 minutes for fulfillment is generous, an SLA
+      of "notify within 1 minute" would set 60.
+  ConsumerErrorThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Consumer function errors per 5 minutes that trigger the error alarm (partial batch failures count as errors of the record, not of the invocation).
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Bus: did EventBridge manage to hand the event to the target?
+  # FailedInvocations = the target rejected or timed out after all retries and no DLQ took it;
+  # DeadLetterInvocations = the event was parked in the DLQ. Either way a consumer missed an event.
+  # ---------------------------------------------------------------------------
+  DomainEventsRuleFailedInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rule-fanout-failed-invocations'
+      AlarmDescription: EventBridge could not deliver events to the SNS fan-out topic (topic policy, KMS key policy or throttling) - events are being lost or dead-lettered
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DomainEventsRuleName'
+        - Name: EventBusName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DomainEventsRuleDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rule-fanout-dead-lettered'
+      AlarmDescription: Events sent to the rule DLQ after exhausting the retry policy - inspect the ERROR_CODE message attribute and re-publish
+      Namespace: AWS/Events
+      MetricName: DeadLetterInvocations
+      Dimensions:
+        - Name: RuleName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DomainEventsRuleName'
+        - Name: EventBusName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  AuditRuleFailedInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rule-audit-failed-invocations'
+      AlarmDescription: The audit rule cannot write to CloudWatch Logs (resource policy missing or log group deleted)
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AuditRuleName'
+        - Name: EventBusName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The shared rule DLQ also catches webhook (API destination) failures, so one alarm covers every
+  # rule of the bus, including rules added later.
+  RuleDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rule-dlq-not-empty'
+      AlarmDescription: The bus rule DLQ holds events no target accepted (webhook down for > 1 h, topic policy broken). Fix the target, then re-publish from the DLQ or replay from the archive.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RuleDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Fan-out: SNS could not deliver to a queue (queue policy, KMS, queue deleted).
+  # ---------------------------------------------------------------------------
+  FanoutDeliveryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fanout-delivery-failed'
+      AlarmDescription: SNS failed to deliver to one of the subscribed queues - check the subscription's DLQ and the queue policy
+      Namespace: AWS/SNS
+      MetricName: NumberOfNotificationsFailed
+      Dimensions:
+        - Name: TopicName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FanoutTopicName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Queues. Two alarms per work queue:
+  #  * DLQ not empty: at least one message could not be processed after all retries (poison
+  #    message or a downstream outage that lasted longer than the retries).
+  #  * Age of the oldest message: the consumer is not keeping up (throttled, erroring, too slow) -
+  #    this is the metric that says "customers are waiting", depth alone does not.
+  # ---------------------------------------------------------------------------
+  FulfillmentDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fulfillment-dlq-not-empty'
+      AlarmDescription: Orders that could not be fulfilled after 3 attempts - inspect, fix the consumer, redrive from the DLQ (console "Start DLQ redrive" or aws sqs start-message-move-task)
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NotificationsDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-notifications-dlq-not-empty'
+      AlarmDescription: Notifications that failed 5 times (provider outage or poison message) - redrive once the provider is back
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FraudReviewDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fraud-review-dlq-not-empty'
+      AlarmDescription: High-value orders the Pipe could not score after 3 attempts (enrichment errors) - fix the risk scorer, then redrive
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FraudReviewDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProducerScheduleDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-producer-schedule-dlq-not-empty'
+      AlarmDescription: EventBridge Scheduler could not invoke the demo producer after its retries (function throttled or erroring)
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ScheduleDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FulfillmentBacklogAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fulfillment-backlog-age'
+      AlarmDescription: Oldest OrderPlaced message has been waiting longer than the SLO - the fulfillment consumer is throttled, failing or too slow
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentQueueName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref BacklogAgeThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NotificationsBacklogAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-notifications-backlog-age'
+      AlarmDescription: Notifications are queuing up - MaximumConcurrency too low for the load, or the provider is slow
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsQueueName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref BacklogAgeThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FraudReviewBacklogAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fraud-review-backlog-age'
+      AlarmDescription: The fraud-review Pipe is not draining its queue (pipe stopped, enrichment failing, PutEvents throttled)
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FraudReviewQueueName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref BacklogAgeThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Consumers. Errors = invocations that raised (a batch where *every* record failed, or a crash).
+  # Records reported through ReportBatchItemFailures do not count here; they show up as DLQ depth
+  # and in the EventsFailed custom metric on the dashboard.
+  # ---------------------------------------------------------------------------
+  FulfillmentErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fulfillment-errors'
+      AlarmDescription: Fulfillment consumer invocations are failing - check the function log group for the stack trace
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref ConsumerErrorThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NotificationsErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-notifications-errors'
+      AlarmDescription: Notifications consumer invocations are failing
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref ConsumerErrorThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RiskScorerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-risk-scorer-errors'
+      AlarmDescription: The Pipe enrichment function is failing - the pipe retries the batch and eventually the fraud-review DLQ fills
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RiskScorerFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref ConsumerErrorThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ProducerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-producer-errors'
+      AlarmDescription: The demo producer could not publish (PutEvents failures after retries, bus policy, quota)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProducerFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Throttles on an SQS-triggered function mean reserved/account concurrency is lower than what the
+  # poller wants. MaximumConcurrency on the event source (notifications) never causes throttles.
+  ConsumerThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-consumer-throttles'
+      AlarmDescription: Lambda is throttling event consumers - account concurrency limit reached or reserved concurrency too low (messages stay in the queue and age)
+      Metrics:
+        - Id: fulfillment
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Throttles
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: notifications
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Throttles
+              Dimensions:
+                - Name: FunctionName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsFunctionName'
+            Period: 300
+            Stat: Sum
+        - Id: total
+          Label: Consumer throttles
+          ReturnData: true
+          Expression: 'FILL(fulfillment, 0) + FILL(notifications, 0)'
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Pipe: executions that failed in any stage (source, enrichment, target).
+  # ---------------------------------------------------------------------------
+  PipeExecutionFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-pipe-execution-failed'
+      AlarmDescription: The fraud-review Pipe failed executions - see the pipe log group (/<project>/<env>/event-driven/pipes) for the failing stage
+      Namespace: AWS/EventBridge/Pipes
+      MetricName: ExecutionFailed
+      Dimensions:
+        - Name: PipeName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FraudReviewPipeName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: an event was lost, parked or is waiting too long anywhere in the flow.
+  # ---------------------------------------------------------------------------
+  EventPipelineUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-EVENT-PIPELINE-UNHEALTHY'
+      AlarmDescription: Events are being dead-lettered, lost or delayed somewhere between the bus and the consumers
+      AlarmRule: !Sub >-
+        ALARM("${DomainEventsRuleFailedInvocationsAlarm}") OR ALARM("${DomainEventsRuleDeadLetterAlarm}") OR
+        ALARM("${RuleDlqDepthAlarm}") OR ALARM("${FanoutDeliveryFailedAlarm}") OR
+        ALARM("${FulfillmentDlqDepthAlarm}") OR ALARM("${NotificationsDlqDepthAlarm}") OR
+        ALARM("${FraudReviewDlqDepthAlarm}") OR ALARM("${FulfillmentBacklogAgeAlarm}") OR
+        ALARM("${NotificationsBacklogAgeAlarm}") OR ALARM("${FraudReviewBacklogAgeAlarm}") OR
+        ALARM("${PipeExecutionFailedAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read left to right like an event - producer, bus, fan-out, queues, consumers.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-event-driven'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - event-driven architecture. Left to right: producer, bus rules, SNS fan-out, queues, consumers, pipe." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Producer: invocations and errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${ProducerFunction}" ],
+                               [ ".", "Errors", ".", ".", { "color": "#d62728" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Bus: matched events and target invocations (fan-out rule)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Events", "MatchedEvents", "RuleName", "${FanoutRule}", "EventBusName", "${BusName}" ],
+                               [ ".", "Invocations", ".", ".", ".", "." ],
+                               [ ".", "FailedInvocations", ".", ".", ".", ".", { "color": "#d62728" } ],
+                               [ ".", "DeadLetterInvocations", ".", ".", ".", ".", { "color": "#ff7f0e" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Bus: audit rule and webhook DLQ", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Events", "Invocations", "RuleName", "${AuditRule}", "EventBusName", "${BusName}" ],
+                               [ ".", "FailedInvocations", ".", ".", ".", ".", { "color": "#d62728" } ],
+                               [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${RuleDlq}", { "stat": "Maximum", "label": "rule DLQ depth", "color": "#ff7f0e" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "SNS fan-out: published, delivered, filtered out, failed", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/SNS", "NumberOfMessagesPublished", "TopicName", "${FanoutTopic}" ],
+                               [ ".", "NumberOfNotificationsDelivered", ".", "." ],
+                               [ ".", "NumberOfNotificationsFilteredOut", ".", "." ],
+                               [ ".", "NumberOfNotificationsFailed", ".", ".", { "color": "#d62728" } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Queues: visible messages (backlog)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${FulfillmentQueue}" ],
+                               [ "...", "${NotificationsQueue}" ],
+                               [ "...", "${FraudReviewQueue}" ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Queues: age of oldest message (s)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${FulfillmentQueue}" ],
+                               [ "...", "${NotificationsQueue}" ],
+                               [ "...", "${FraudReviewQueue}" ] ],
+                  "annotations": { "horizontal": [ { "label": "backlog SLO", "value": ${BacklogAgeThresholdSeconds} } ] } } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Dead-letter queues: depth", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${FulfillmentDlq}" ],
+                               [ "...", "${NotificationsDlq}" ],
+                               [ "...", "${FraudReviewDlq}" ],
+                               [ "...", "${ScheduleDlq}" ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Consumers: events processed / duplicates skipped / failed (EMF)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "EventsProcessed", "Consumer", "fulfillment" ],
+                               [ "...", "notifications" ],
+                               [ ".", "DuplicatesSkipped", ".", "fulfillment" ],
+                               [ "...", "notifications" ],
+                               [ ".", "EventsFailed", ".", "fulfillment", { "color": "#d62728" } ],
+                               [ "...", "notifications", { "color": "#ff7f0e" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Consumers: concurrent executions", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${FulfillmentFunction}" ],
+                               [ "...", "${NotificationsFunction}" ],
+                               [ "...", "${RiskScorerFunction}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Consumers: errors and throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Errors", "FunctionName", "${FulfillmentFunction}" ],
+                               [ "...", "${NotificationsFunction}" ],
+                               [ "...", "${RiskScorerFunction}" ],
+                               [ ".", "Throttles", ".", "${FulfillmentFunction}" ],
+                               [ "...", "${NotificationsFunction}" ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Consumers: duration p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${FulfillmentFunction}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ "...", "${NotificationsFunction}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Pipe: invocations, failures, enrichment duration", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/EventBridge/Pipes", "Invocations", "PipeName", "${Pipe}", { "stat": "Sum" } ],
+                               [ ".", "ExecutionFailed", ".", ".", { "stat": "Sum", "color": "#d62728" } ],
+                               [ ".", "ExecutionThrottled", ".", ".", { "stat": "Sum", "color": "#ff7f0e" } ],
+                               [ ".", "EnrichmentStageDuration", ".", ".", { "stat": "Average", "yAxis": "right" } ] ] } },
+
+              { "type": "log", "x": 0, "y": 25, "width": 24, "height": 6,
+                "properties": { "title": "Latest events on the bus (audit tap)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${AuditLogGroup}' | fields @timestamp, source, `detail-type`, detail.data.orderId, detail.data.total, detail.metadata.correlationId | sort @timestamp desc | limit 20" } }
+            ]
+          }
+        - ProducerFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProducerFunctionName'
+          BusName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+          FanoutRule:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DomainEventsRuleName'
+          AuditRule:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AuditRuleName'
+          RuleDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RuleDlqName'
+          FanoutTopic:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FanoutTopicName'
+          FulfillmentQueue:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentQueueName'
+          NotificationsQueue:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsQueueName'
+          FraudReviewQueue:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FraudReviewQueueName'
+          FulfillmentDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentDlqName'
+          NotificationsDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsDlqName'
+          FraudReviewDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FraudReviewDlqName'
+          ScheduleDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ScheduleDlqName'
+          FulfillmentFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FulfillmentFunctionName'
+          NotificationsFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationsFunctionName'
+          RiskScorerFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RiskScorerFunctionName'
+          Pipe:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FraudReviewPipeName'
+          AuditLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AuditLogGroupName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref EventPipelineUnhealthyAlarm
+  AlarmCount:
+    Description: Number of individual alarms created by this layer (excluding the composite)
+    Value: '18'

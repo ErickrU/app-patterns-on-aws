@@ -1,0 +1,552 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 08 Real-time streaming | Layer 10 - processing.
+  Scheduled synthetic clickstream producer (PutRecords, partition key = user_id), an enhanced
+  fan-out consumer registered on the stream, and a Lambda consumer that aggregates events in
+  tumbling windows, publishes business metrics in Embedded Metric Format and reports partial
+  batch failures to the SQS on-failure queue of layer 00.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Producer }
+        Parameters: [ProducerSchedule, ProducerEventsPerRun, EnableProducer]
+      - Label: { default: Consumer }
+        Parameters: [ConsumerBatchSize, ParallelizationFactorDev, ParallelizationFactorProd, TumblingWindowSeconds]
+      - Label: { default: Code }
+        Parameters: [CodeRevision]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ProducerSchedule:
+    Type: String
+    Default: rate(1 minute)
+    Description: EventBridge Scheduler expression for the synthetic producer (rate(...), cron(...) or at(...)).
+  ProducerEventsPerRun:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    MaxValue: 5000
+    Description: Clickstream events generated per producer run. 200 per minute is ~3 events/s, far below one shard.
+  EnableProducer:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set to false to pause the synthetic traffic without deleting the schedule.
+  ConsumerBatchSize:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 10000
+    Description: Maximum records per consumer invocation (Lambda also caps a batch at 6 MB of payload).
+  ParallelizationFactorDev:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: Concurrent batches per shard in dev/staging. 1 = one invocation per shard at a time.
+  ParallelizationFactorProd:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 10
+    Description: Concurrent batches per shard in prod (max 10). Ordering per partition key is still preserved.
+  TumblingWindowSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 900
+    Description: Length of the aggregation window in seconds (maximum 900 = 15 minutes).
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: >-
+      Bump this value every time you change the inline function code. It is written into the function
+      descriptions and the CODE_REVISION variable, which forces an update even when CloudFormation
+      would not notice a code difference and lets you correlate log lines with a deployment.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  ProducerOn: !Equals [!Ref EnableProducer, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups created explicitly: encrypted with the pattern's CMK and with a retention, instead
+  # of the unencrypted never-expiring groups Lambda would create on first invocation.
+  # ---------------------------------------------------------------------------
+  ProducerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/streaming/producer'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  ConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/streaming/consumer'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Producer: a scheduled Lambda that writes synthetic clickstream events with PutRecords.
+  # It stands in for the real producers (web/mobile SDKs behind API Gateway, the Kinesis Agent,
+  # the Kinesis Producer Library, Firehose direct PUT) so the pattern demonstrates itself.
+  # ---------------------------------------------------------------------------
+  ProducerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-stream-producer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: stream-producer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ProducerLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: PutRecords
+                Effect: Allow
+                Action: [kinesis:PutRecord, kinesis:PutRecords]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamArn'
+              # The stream is encrypted with the CMK. Kinesis generates the data key with the
+              # producer's credentials, so the producer needs this permission, but only through Kinesis.
+              - Sid: EncryptRecordsViaKinesis
+                Effect: Allow
+                Action: kms:GenerateDataKey
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'kinesis.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ProducerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-stream-producer'
+      Description: !Sub 'Synthetic clickstream producer (revision ${CodeRevision}) - app-patterns-on-aws 08'
+      Runtime: python3.12
+      Architectures: [arm64]           # Graviton: ~20% cheaper per GB-second, usually faster for Python
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 50                      # below the 1-minute schedule so two runs never overlap
+      Role: !GetAtt ProducerRole.Arn
+      TracingConfig: { Mode: Active }  # X-Ray segment for every PutRecords call
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ProducerLogGroup
+      Environment:
+        Variables:
+          STREAM_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+          EVENTS_PER_RUN: !Ref ProducerEventsPerRun
+          CODE_REVISION: !Ref CodeRevision
+      Code:
+        # Inline for a self-contained pattern (4 KB limit). Real producers batch with the KPL or the
+        # SDK's PutRecords and add the AWS Lambda Powertools layer for Logger, Tracer and Metrics.
+        ZipFile: |
+          import json, os, random, time, uuid
+          from datetime import datetime, timezone
+          import boto3
+
+          kinesis = boto3.client("kinesis")
+          STREAM = os.environ["STREAM_NAME"]
+          DEFAULT_COUNT = int(os.environ.get("EVENTS_PER_RUN", "200"))
+          TYPES = ["page_view"] * 6 + ["click"] * 3 + ["add_to_cart", "purchase"]   # realistic funnel mix
+          PAGES = ["/", "/search", "/product/42", "/product/7", "/cart", "/checkout"]
+          COUNTRIES = ["US", "DE", "BR", "IN", "JP", "GB"]
+          DEVICES = ["mobile", "desktop", "tablet"]
+
+
+          def make_event(user, event_type):
+              return {"event_id": str(uuid.uuid4()),
+                      "event_time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                      "user_id": user, "session_id": f"{user}-{int(time.time()) // 1800}",
+                      "event_type": event_type, "page": random.choice(PAGES),
+                      "country": random.choice(COUNTRIES), "device": random.choice(DEVICES)}
+
+
+          def put_batch(records):
+              """PutRecords takes up to 500 records / 5 MB per call and is not atomic: FailedRecordCount
+              says how many were throttled (hot shard) or errored. Retry only those, once, after a pause."""
+              resp = kinesis.put_records(StreamName=STREAM, Records=records)
+              failed = [r for r, res in zip(records, resp["Records"]) if "ErrorCode" in res]
+              if not failed:
+                  return 0, 0
+              time.sleep(0.2)
+              resp = kinesis.put_records(StreamName=STREAM, Records=failed)
+              return len(failed), resp["FailedRecordCount"]
+
+
+          def handler(event, context):
+              event = event or {}
+              count = int(event.get("count", DEFAULT_COUNT))
+              poison = int(event.get("poison", 0))   # failure injection: N events the consumer rejects
+              records, retried, lost = [], 0, 0
+              for i in range(count):
+                  # Pareto-distributed user ids: a few heavy users and a long tail, like real traffic.
+                  user = f"user-{min(int(random.paretovariate(1.5) * 20), 9999):05d}"
+                  evt = make_event(user, "poison" if i < poison else random.choice(TYPES))
+                  # Partition key = user_id: every event of a user hashes to the same shard, so the
+                  # consumer sees them in order (page_view -> add_to_cart -> purchase). Hot-key risk: one
+                  # very active key (a bot, a shared "anonymous" id) can exceed its shard's 1 MB/s while
+                  # other shards idle. If per-user ordering is not needed, spread the key with a suffix:
+                  # f"{user}#{random.randint(0, 9)}" (the consumer then sees a user on up to 10 shards).
+                  # Newline-terminated JSON so Firehose (layer 20) writes valid JSON Lines to S3.
+                  records.append({"Data": (json.dumps(evt) + "\n").encode(), "PartitionKey": user})
+                  if len(records) == 500:
+                      r, l = put_batch(records)
+                      retried, lost, records = retried + r, lost + l, []
+              if records:
+                  r, l = put_batch(records)
+                  retried, lost = retried + r, lost + l
+              print(json.dumps({"stream": STREAM, "events": count, "poison": poison, "retried": retried,
+                                "lost": lost, "requestId": context.aws_request_id}))
+              return {"events": count, "retried": retried, "lost": lost}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # EventBridge Scheduler (not a classic EventBridge rule): schedules are first-class resources with
+  # time zones, flexible windows, retries and a DLQ, and they scale to millions of schedules.
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-producer-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            # Confused-deputy protection: only schedules of this account may assume the role.
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: invoke-producer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeProducer
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ProducerFunction.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  ProducerTrigger:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-stream-producer'
+      Description: Invokes the synthetic clickstream producer so the stream always carries traffic
+      ScheduleExpression: !Ref ProducerSchedule
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: 'OFF'   # exact minute; use FLEXIBLE with a window to spread thousands of schedules
+      State: !If [ProducerOn, ENABLED, DISABLED]
+      Target:
+        Arn: !GetAtt ProducerFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"count": ${ProducerEventsPerRun}}'
+        # One quick retry within the minute; after that just wait for the next tick (a gap of one
+        # minute in synthetic traffic is not worth a dead-letter queue).
+        RetryPolicy:
+          MaximumRetryAttempts: 1
+          MaximumEventAgeInSeconds: 60
+
+  # ---------------------------------------------------------------------------
+  # Enhanced fan-out (EFO) consumer registration.
+  #
+  # Shared throughput: every classic consumer polls GetRecords and they all share one 2 MB/s read
+  # pipe per shard (and 5 GetRecords calls/s), so a second or third application slows everyone
+  # down and adds ~200 ms of polling latency. Enhanced fan-out: each registered consumer gets its
+  # own dedicated 2 MB/s per shard and Kinesis pushes records over a long-lived HTTP/2 connection
+  # (SubscribeToShard), bringing propagation delay to ~70 ms. Up to 20 EFO consumers per stream.
+  # It costs extra (per consumer-shard-hour and per GB retrieved), so use it when there are several
+  # consumers or latency matters; a single Firehose delivery stream (layer 20) can stay on shared
+  # throughput. Lambda supports both: the mapping below points at the consumer ARN instead of the
+  # stream ARN, and that is the only difference.
+  # ---------------------------------------------------------------------------
+  StreamConsumer:
+    Type: AWS::Kinesis::StreamConsumer
+    Properties:
+      ConsumerName: !Sub '${ProjectName}-${Environment}-analytics'
+      StreamARN:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Consumer: Lambda reads the stream through the EFO consumer and aggregates per tumbling window.
+  # ---------------------------------------------------------------------------
+  ConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-stream-consumer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: stream-consumer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ConsumerLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              # The Lambda poller uses this role to discover shards and read records.
+              - Sid: ReadStream
+                Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:DescribeStreamSummary
+                  - kinesis:GetRecords
+                  - kinesis:GetShardIterator
+                  - kinesis:ListShards
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamArn'
+              - Sid: ListStreams
+                Effect: Allow
+                Action: kinesis:ListStreams
+                Resource: '*'   # ListStreams has no resource-level permissions
+              # Enhanced fan-out: subscribe on the consumer ARN, not on the stream ARN.
+              - Sid: EnhancedFanOut
+                Effect: Allow
+                Action: [kinesis:SubscribeToShard, kinesis:DescribeStreamConsumer]
+                Resource: !GetAtt StreamConsumer.ConsumerARN
+              # On-failure destination: Lambda writes the failed batch metadata with this role.
+              - Sid: WriteFailureDestination
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueArn'
+              # Kinesis decrypts records with the consumer's credentials; SQS encrypts the failure
+              # messages with them. Both only through the respective service.
+              - Sid: DecryptRecordsViaKinesis
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'kinesis.${AWS::Region}.amazonaws.com'
+              - Sid: EncryptFailuresViaSqs
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ConsumerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-stream-consumer'
+      Description: !Sub 'Clickstream window aggregator (revision ${CodeRevision}) - app-patterns-on-aws 08'
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60                      # a 100-record batch takes milliseconds; 60 s covers cold starts and retries
+      Role: !GetAtt ConsumerRole.Arn
+      TracingConfig: { Mode: Active }
+      # Text format on purpose: this function prints CloudWatch Embedded Metric Format lines, which
+      # must reach the log group unwrapped to be turned into metrics.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref ConsumerLogGroup
+      Environment:
+        Variables:
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+          POISON_TYPE: poison
+          CODE_REVISION: !Ref CodeRevision
+      Code:
+        # Tumbling window contract: Lambda passes event["state"] (what the previous invocation for the
+        # same shard and window returned, {} at the start of a window) and expects {"state": ...} back
+        # on every invocation, including the last one (isFinalInvokeForWindow), or it counts the
+        # invocation as failed. State is capped at 1 MB per shard. Partial batch failures: records
+        # after a reported failure are redelivered too, so window counts are at-least-once.
+        ZipFile: |
+          import base64, json, os, time
+
+          NAMESPACE = os.environ["METRIC_NAMESPACE"]
+          POISON = os.environ.get("POISON_TYPE", "poison")
+          MAX_USERS = 5000   # window state is capped at 1 MB per shard; keep the id set well below it
+
+
+          def emit(state, window):
+              # Embedded Metric Format: one log line becomes three custom metrics, no PutMetricData call.
+              print(json.dumps({
+                  "_aws": {"Timestamp": int(time.time() * 1000),
+                           "CloudWatchMetrics": [{"Namespace": NAMESPACE, "Dimensions": [["Service"]],
+                                                  "Metrics": [{"Name": "EventsProcessed", "Unit": "Count"},
+                                                              {"Name": "Purchases", "Unit": "Count"},
+                                                              {"Name": "DistinctUsers", "Unit": "Count"}]}]},
+                  "Service": "stream-consumer",
+                  "EventsProcessed": state.get("events", 0),
+                  "Purchases": state.get("purchase", 0),
+                  "DistinctUsers": len(state.get("users", [])),
+                  "byType": {k: v for k, v in state.items() if k not in ("events", "users")},
+                  "window": window}))
+
+
+          def handler(event, context):
+              # state = aggregate so far for this shard and window (see the template comment above).
+              state = event.get("state") or {}
+              users = set(state.get("users", []))
+              failures = []
+              for rec in event.get("Records", []):
+                  k = rec["kinesis"]
+                  try:
+                      evt = json.loads(base64.b64decode(k["data"]))
+                      if evt["event_type"] == POISON:
+                          raise ValueError("poison event")   # failure injection used by the README validation
+                  except Exception as exc:
+                      # Partial batch failure: report only this record. Lambda retries it (bisecting the
+                      # batch) and, after MaximumRetryAttempts, sends its metadata to the SQS destination.
+                      print(json.dumps({"level": "ERROR", "sequenceNumber": k["sequenceNumber"], "error": str(exc)}))
+                      failures.append({"itemIdentifier": k["sequenceNumber"]})
+                      continue
+                  state["events"] = state.get("events", 0) + 1
+                  state[evt["event_type"]] = state.get(evt["event_type"], 0) + 1
+                  if len(users) < MAX_USERS:
+                      users.add(evt["user_id"])   # approximate distinct count: exact until the cap is hit
+              state["users"] = sorted(users)
+              if event.get("isFinalInvokeForWindow"):
+                  emit(state, event.get("window"))
+              # Always return the state (even when the window closes). Real pipelines replace the id set
+              # with a HyperLogLog sketch and keep per-window results in a store (DynamoDB, Timestream).
+              return {"state": state, "batchItemFailures": failures}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Event source mapping: the Lambda-managed poller that turns the stream into invocations.
+  #
+  # IteratorAge (layer 30 alarms on it) is the age of the last record read: it grows when the
+  # function is slower than the producers or keeps failing. Levers, in order: ParallelizationFactor
+  # (up to 10 concurrent batches per shard, records still ordered per partition key because Lambda
+  # routes each key to one of the batches), then BatchSize and MaximumBatchingWindowInSeconds
+  # (fewer, larger invocations), then more shards. BisectBatchOnFunctionError halves a failing batch
+  # and retries the halves until the bad record is isolated, so one poison record costs a few
+  # invocations instead of the whole batch being retried MaximumRetryAttempts times. Tumbling
+  # windows are contiguous, non-overlapping intervals aligned to the clock; the function keeps the
+  # running aggregate in the state object instead of an external database.
+  # ---------------------------------------------------------------------------
+  ConsumerEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt StreamConsumer.ConsumerARN   # consumer ARN = enhanced fan-out
+      FunctionName: !Ref ConsumerFunction
+      Enabled: true
+      StartingPosition: LATEST                  # start with new data; TRIM_HORIZON to replay retention
+      BatchSize: !Ref ConsumerBatchSize
+      MaximumBatchingWindowInSeconds: 5         # wait up to 5 s to fill a batch: fewer, larger invocations
+      ParallelizationFactor: !If [IsProd, !Ref ParallelizationFactorProd, !Ref ParallelizationFactorDev]
+      BisectBatchOnFunctionError: true          # split a failing batch to isolate the poison record
+      MaximumRetryAttempts: 3
+      MaximumRecordAgeInSeconds: 3600           # give up on records older than 1 h rather than block the shard
+      TumblingWindowInSeconds: !Ref TumblingWindowSeconds
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 08-real-time-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  ProducerFunctionName:
+    Description: 'Synthetic clickstream producer (invoke with {"count": N, "poison": M} for tests)'
+    Value: !Ref ProducerFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProducerFunctionName'
+  ProducerScheduleName:
+    Description: EventBridge Scheduler schedule driving the producer
+    Value: !Ref ProducerTrigger
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProducerScheduleName'
+  ConsumerFunctionName:
+    Description: Window aggregator consuming the stream through enhanced fan-out
+    Value: !Ref ConsumerFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConsumerFunctionName'
+  StreamConsumerArn:
+    Description: Enhanced fan-out consumer ARN (dimension ConsumerName for per-consumer metrics)
+    Value: !GetAtt StreamConsumer.ConsumerARN
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StreamConsumerArn'
+  EventSourceMappingId:
+    Description: Event source mapping UUID (aws lambda get-event-source-mapping --uuid ...)
+    Value: !Ref ConsumerEventSourceMapping
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventSourceMappingId'

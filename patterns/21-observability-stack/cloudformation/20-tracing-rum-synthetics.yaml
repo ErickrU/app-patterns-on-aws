@@ -1,0 +1,518 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 21 Observability stack | Layer 20 - tracing, real user monitoring and
+  synthetics. X-Ray group with Insights and sampling rules (keep 5% of traffic, never trace health
+  checks), an EventBridge rule that turns X-Ray Insights into tickets, a CloudWatch RUM app monitor
+  with its Cognito identity pool and guest role, and two Synthetics canaries: an API canary that
+  exercises the sample API from outside and a heartbeat / broken-link canary with a headless browser.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Tracing }
+        Parameters: [TraceSamplingRateProd, TraceSamplingRateDev]
+      - Label: { default: Real user monitoring }
+        Parameters: [RumDomain, RumSessionSampleRateProd]
+      - Label: { default: Synthetics }
+        Parameters: [CanaryRuntimeVersion, ApiCanarySchedule, LinksCanarySchedule, HeartbeatUrl]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  TraceSamplingRateProd:
+    Type: Number
+    Default: 0.05
+    MinValue: 0
+    MaxValue: 1
+    Description: Fraction of requests traced in prod after the first request per second (1 reservoir + 5% is the X-Ray default).
+  TraceSamplingRateDev:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 1
+    Description: Fraction of requests traced in dev/staging (trace everything while you are still learning the service map).
+  RumDomain:
+    Type: String
+    Default: localhost
+    Description: >-
+      Top-level domain the web application is served from (for example www.example.com). Browsers
+      on other domains cannot send events. localhost works for local development.
+  RumSessionSampleRateProd:
+    Type: Number
+    Default: 0.1
+    MinValue: 0
+    MaxValue: 1
+    Description: Fraction of user sessions recorded in prod (RUM is billed per event; 10% of sessions is a common start). Dev records 100%.
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-10.0
+    Description: >-
+      CloudWatch Synthetics runtime. Runtimes are deprecated periodically; check the current list at
+      https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Library.html
+  ApiCanarySchedule:
+    Type: String
+    Default: rate(5 minutes)
+    Description: How often the API canary runs (rate(1 minute) in prod is common; each run is billed).
+  LinksCanarySchedule:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often the heartbeat / broken-link canary loads the page and checks its links.
+  HeartbeatUrl:
+    Type: String
+    Default: ''
+    Description: Page the broken-link canary starts from. Leave empty to use the sample API's /health endpoint (0 links = pure heartbeat).
+
+Mappings:
+  # Canary names are limited to 21 characters. "app-patterns-staging" already uses 20, so canaries
+  # use a one-letter environment code: app-patterns-s-api (18), app-patterns-s-links (20).
+  EnvironmentCode:
+    dev: { Code: d }
+    staging: { Code: s }
+    prod: { Code: p }
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasHeartbeatUrl: !Not [!Equals [!Ref HeartbeatUrl, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # X-Ray. A group is a saved filter expression: the service map and the Insights anomaly
+  # detection run on the group, so on-call sees this service only, not the whole account.
+  # ---------------------------------------------------------------------------
+  TraceGroup:
+    Type: AWS::XRay::Group
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-sample'
+      FilterExpression: !Sub
+        - 'service("${Service}") OR service("${ApiName}/${Stage}")'
+        - Service:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ServiceName'
+          ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          Stage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      # Insights: X-Ray compares fault rates with the recent baseline and opens an "insight" (with an
+      # EventBridge event) when a service degrades. Free, and a good ticket source.
+      InsightsConfiguration:
+        InsightsEnabled: true
+        NotificationsEnabled: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # Sampling rules are evaluated by priority (lower number first). Rule 1: never trace health
+  # checks (they are 20-50% of requests in many services and carry no information). Rule 2: for
+  # this API keep one request per second (reservoir) plus a percentage. Anything else falls back to
+  # the account default rule. Rule names are limited to 32 characters.
+  HealthCheckSamplingRule:
+    Type: AWS::XRay::SamplingRule
+    Properties:
+      SamplingRule:
+        RuleName: !Sub '${ProjectName}-${Environment}-health'
+        Priority: 100
+        Version: 1
+        FixedRate: 0
+        ReservoirSize: 0
+        ServiceName: '*'
+        ServiceType: '*'
+        Host: '*'
+        HTTPMethod: '*'
+        URLPath: '/*/health'   # API Gateway paths include the stage: /v1/health
+        ResourceARN: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ApiSamplingRule:
+    Type: AWS::XRay::SamplingRule
+    Properties:
+      SamplingRule:
+        RuleName: !Sub '${ProjectName}-${Environment}-api'
+        Priority: 1000
+        Version: 1
+        FixedRate: !If [IsProd, !Ref TraceSamplingRateProd, !Ref TraceSamplingRateDev]
+        ReservoirSize: 1   # one traced request per second is guaranteed even at 0% fixed rate
+        ServiceName: !Sub
+          - '${ApiName}/${Stage}'
+          - ApiName:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+            Stage:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+        ServiceType: 'AWS::ApiGateway::Stage'
+        Host: '*'
+        HTTPMethod: '*'
+        URLPath: '*'
+        ResourceARN: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # X-Ray Insights publish state changes to EventBridge; forward them to the ticket topic.
+  InsightsToTicketRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-xray-insights'
+      Description: X-Ray Insights opened or updated an anomaly in the sample service group
+      State: ENABLED
+      EventPattern:
+        source: [aws.xray]
+        detail-type: [AWS X-Ray Insight Update]
+        detail:
+          GroupName: [!Ref TraceGroup]
+      Targets:
+        - Id: ticket-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TicketTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch RUM: a JavaScript snippet in the web page reports page loads, Core Web Vitals,
+  # JavaScript errors and HTTP calls from real browsers. The browser needs AWS credentials to
+  # call PutRumEvents; a Cognito identity pool hands out short-lived *guest* credentials bound to
+  # a role that can do exactly that one thing.
+  # ---------------------------------------------------------------------------
+  RumIdentityPool:
+    Type: AWS::Cognito::IdentityPool
+    Properties:
+      IdentityPoolName: !Sub '${ProjectName}-${Environment}-rum'
+      AllowUnauthenticatedIdentities: true   # guests: anonymous visitors must be able to report
+      AllowClassicFlow: false
+      IdentityPoolTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+  RumGuestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-rum-guest'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: cognito-identity.amazonaws.com }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                'cognito-identity.amazonaws.com:aud': !Ref RumIdentityPool
+              ForAnyValue:StringLike:
+                'cognito-identity.amazonaws.com:amr': unauthenticated
+      Policies:
+        - PolicyName: put-rum-events
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: rum:PutRumEvents
+                Resource: !Sub 'arn:${AWS::Partition}:rum:${AWS::Region}:${AWS::AccountId}:appmonitor/${ProjectName}-${Environment}-web'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  RumIdentityPoolRoles:
+    Type: AWS::Cognito::IdentityPoolRoleAttachment
+    Properties:
+      IdentityPoolId: !Ref RumIdentityPool
+      Roles:
+        unauthenticated: !GetAtt RumGuestRole.Arn
+
+  RumAppMonitor:
+    Type: AWS::RUM::AppMonitor
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-web'
+      Domain: !Ref RumDomain
+      CwLogEnabled: true   # copy raw events to CloudWatch Logs (RUMService_* log group) for Logs Insights
+      CustomEvents:
+        Status: ENABLED    # allow recordEvent() from the page (e.g. "checkout_completed")
+      AppMonitorConfiguration:
+        IdentityPoolId: !Ref RumIdentityPool
+        GuestRoleArn: !GetAtt RumGuestRole.Arn
+        AllowCookies: true         # user/session cookies make "unique visitors" and "session" metrics possible
+        EnableXRay: true           # browser HTTP calls get a trace header so client and server traces join up
+        SessionSampleRate: !If [IsProd, !Ref RumSessionSampleRateProd, 1]
+        Telemetries: [errors, performance, http]
+        FavoritePages: ['/', '/checkout']
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # JavaScript errors per 5 minutes seen by real users. Ticket, not page: a JS error rarely stops
+  # every user, and the fix is a deploy, not a restart.
+  RumJsErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-rum-js-errors'
+      AlarmDescription: More than 50 JavaScript errors reported by browsers in 5 minutes. Open the RUM console, Errors tab, group by message and browser.
+      Namespace: AWS/RUM
+      MetricName: JsErrorCount
+      Dimensions:
+        - { Name: application_name, Value: !Ref RumAppMonitor }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TicketTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Synthetics. Canaries are Lambda functions run on a schedule from outside your VPC, so they see
+  # DNS, TLS, API Gateway and the function the way a user does. Artifacts (HAR files, screenshots,
+  # logs) go to S3.
+  # ---------------------------------------------------------------------------
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-canary-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 31
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  CanaryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-canary'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: canary-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets   # required by the Synthetics runtime; the API has no resource-level scope
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': CloudWatchSynthetics }
+              - Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]   # ActiveTracing: canary runs appear in the service map
+                Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # API canary: three HTTP steps against the sample API. Each step is a row in the run report and
+  # fails on any non-2xx status. A correlation id is sent so a failed run can be traced in the logs.
+  ApiCanary:
+    Type: AWS::Synthetics::Canary
+    Properties:
+      Name: !Sub
+        - '${ProjectName}-${Code}-api'
+        - Code: !FindInMap [EnvironmentCode, !Ref Environment, Code]
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/api'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref ApiCanarySchedule
+      RunConfig:
+        TimeoutInSeconds: 60
+        ActiveTracing: true
+        EnvironmentVariables:
+          API_URL:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiUrl'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          // Build http.request options from a URL and add the headers every real client sends.
+          const request = (url, method, correlationId) => {
+            const u = new URL(url);
+            return { hostname: u.hostname, protocol: u.protocol, port: 443, path: u.pathname + u.search, method,
+                     headers: { 'X-Correlation-Id': correlationId, 'X-User-Id': 'canary', 'User-Agent': 'CloudWatchSynthetics' } };
+          };
+
+          exports.handler = async () => {
+            const base = process.env.API_URL;
+            const cid = `canary-${Date.now()}`;
+            log.info(`Probing ${base} with correlation id ${cid}`);
+            // executeHttpStep records timing per step and fails the step on a non-2xx status.
+            await synthetics.executeHttpStep('health', request(`${base}/health`, 'GET', cid));
+            await synthetics.executeHttpStep('checkout', request(`${base}/checkout`, 'POST', cid));
+            await synthetics.executeHttpStep('inventory', request(`${base}/inventory/sku-canary`, 'GET', cid));
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # Heartbeat / broken-link canary: loads a page in headless Chromium, collects every link on it and
+  # follows each one. With a start page that has no links (the API /health JSON) it is a heartbeat.
+  LinksCanary:
+    Type: AWS::Synthetics::Canary
+    Properties:
+      Name: !Sub
+        - '${ProjectName}-${Code}-links'
+        - Code: !FindInMap [EnvironmentCode, !Ref Environment, Code]
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/links'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref LinksCanarySchedule
+      RunConfig:
+        TimeoutInSeconds: 120
+        EnvironmentVariables:
+          START_URL: !If
+            - HasHeartbeatUrl
+            - !Ref HeartbeatUrl
+            - !Sub
+              - '${ApiUrl}/health'
+              - ApiUrl:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiUrl'
+          MAX_LINKS: '20'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          exports.handler = async () => {
+            const start = process.env.START_URL;
+            const max = parseInt(process.env.MAX_LINKS || '20', 10);
+            const page = await synthetics.getPage();
+            let response;
+            await synthetics.executeStep('load-start-page', async () => {
+              response = await page.goto(start, { waitUntil: 'domcontentloaded', timeout: 30000 });
+              if (!response || response.status() >= 400) {
+                throw new Error(`start page returned ${response ? response.status() : 'no response'}`);
+              }
+            });
+            // Collect absolute http(s) links, de-duplicate, cap the number checked per run.
+            const hrefs = await page.$$eval('a[href]', (anchors) => anchors.map((a) => a.href));
+            const links = [...new Set(hrefs.filter((h) => /^https?:/.test(h)))].slice(0, max);
+            log.info(`${links.length} link(s) to check from ${start}`);
+            const broken = [];
+            for (const href of links) {
+              const r = await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null);
+              if (!r || r.status() >= 400) broken.push(`${href} -> ${r ? r.status() : 'no response'}`);
+            }
+            await synthetics.executeStep('check-links', async () => {
+              if (broken.length) throw new Error(`broken links: ${broken.join(', ')}`);
+            });
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # The API canary is the outside-in symptom: if it fails, users are failing too. Page.
+  ApiCanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-canary-failed'
+      AlarmDescription: The sample API is failing from outside AWS (DNS, TLS, API Gateway or the function). Users are affected.
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - { Name: CanaryName, Value: !Ref ApiCanary }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching   # a canary that stops reporting is itself a problem
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PageTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PageTopicArn'
+  LinksCanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-links-canary-failed'
+      AlarmDescription: The heartbeat page did not load or one of its links is broken. Check the canary report (screenshots + HAR) in the console.
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - { Name: CanaryName, Value: !Ref LinksCanary }
+      Statistic: Average
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TicketTopicArn'
+
+Outputs:
+  TraceGroupName:
+    Value: !Ref TraceGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TraceGroupName'
+  RumAppMonitorName:
+    Description: RUM app monitor (paste its JavaScript snippet from the console into the web page)
+    Value: !Ref RumAppMonitor
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RumAppMonitorName'
+  RumAppMonitorId:
+    Value: !GetAtt RumAppMonitor.Id
+  RumIdentityPoolId:
+    Value: !Ref RumIdentityPool
+  RumGuestRoleArn:
+    Value: !GetAtt RumGuestRole.Arn
+  ApiCanaryName:
+    Value: !Ref ApiCanary
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiCanaryName'
+  LinksCanaryName:
+    Value: !Ref LinksCanary
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LinksCanaryName'
+  ApiCanaryAlarmName:
+    Value: !Ref ApiCanaryFailedAlarm
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiCanaryAlarmName'
+  ServiceMapUrl:
+    Description: X-Ray service map filtered to this pattern's group
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#xray:service-map/map?group=${TraceGroup}'

@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "OrdersImage", "ParameterValue": "123456789012.dkr.ecr.us-east-1.amazonaws.com/app-patterns-prod/orders:REPLACE-WITH-IMAGE-TAG" },
+  { "ParameterKey": "CatalogImage", "ParameterValue": "123456789012.dkr.ecr.us-east-1.amazonaws.com/app-patterns-prod/catalog:REPLACE-WITH-IMAGE-TAG" },
+  { "ParameterKey": "TaskCpu", "ParameterValue": "1024" },
+  { "ParameterKey": "TaskMemory", "ParameterValue": "2048" },
+  { "ParameterKey": "DesiredCountProd", "ParameterValue": "3" },
+  { "ParameterKey": "MaxCountProd", "ParameterValue": "30" }
+]

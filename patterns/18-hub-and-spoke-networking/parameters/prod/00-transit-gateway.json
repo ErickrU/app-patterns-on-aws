@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "netops@example.com" },
+  { "ParameterKey": "OrganizationArn", "ParameterValue": "arn:aws:organizations::123456789012:organization/o-REPLACE-WITH-ORG-ID" },
+  { "ParameterKey": "EnableIpam", "ParameterValue": "true" },
+  { "ParameterKey": "IpamRegionalCidr", "ParameterValue": "10.0.0.0/12" }
+]

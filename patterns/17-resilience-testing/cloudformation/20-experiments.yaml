@@ -1,0 +1,628 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 17 Resilience testing | Layer 20 - experiments.
+  AWS Fault Injection Service (FIS): a least-privilege experiment role that can only act on
+  resources tagged ChaosReady=true, a CloudWatch Logs group for experiment logs, and five experiment
+  templates (stop the instances of one AZ, CPU stress through SSM, network latency through SSM, RDS
+  reboot with failover, AZ power interruption: subnets cut off plus instances stopped), each with
+  the steady-state composite alarm from layer 10 as stop condition and a fixed duration. Optional
+  EventBridge Scheduler runs the CPU-stress experiment on a schedule in non-prod.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Experiment shape }
+        Parameters: [ExperimentDurationMinutes, StopInstancesPercent, InstanceAction, NetworkInterface, NetworkDelayMilliseconds]
+      - Label: { default: Recurring experiment (non-prod only) }
+        Parameters: [EnableRecurringExperiment, RecurringSchedule]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ExperimentDurationMinutes:
+    Type: String
+    Default: '5'
+    AllowedValues: ['2', '3', '5', '10', '15', '30']
+    Description: >-
+      How long each fault is applied (stopped instances are restarted, network disruption and
+      latency are removed after this). Long enough for alarms to evaluate (3 x 1 min), short enough
+      to stay cheap and reversible. Fixed choices because CloudFormation cannot do arithmetic and the
+      SSM documents need the same value in seconds (see the Durations mapping).
+  StopInstancesPercent:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 100
+    Description: >-
+      Percentage of the ChaosReady instances in AZ "a" that experiment (a) stops. 100 = the whole AZ
+      (dev runs one instance per AZ, so anything less would round to zero targets).
+  InstanceAction:
+    Type: String
+    Default: stop
+    AllowedValues: [stop, terminate]
+    Description: >-
+      stop: instances are stopped and restarted after the duration (Auto Scaling usually replaces
+      them first). terminate: instances are terminated for good, the closer simulation of a host loss.
+  NetworkInterface:
+    Type: String
+    Default: ens5
+    Description: Network interface name on the instances for the latency experiment (ens5 on Nitro instances with Amazon Linux 2023, eth0 on older images).
+  NetworkDelayMilliseconds:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    MaxValue: 10000
+    Description: Added one-way latency on the instances' network interface during experiment (c).
+  EnableRecurringExperiment:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Run the CPU-stress experiment automatically on RecurringSchedule. Ignored in prod (recurring prod experiments should be a deliberate, later step).
+  RecurringSchedule:
+    Type: String
+    Default: cron(0 10 ? * TUE *)
+    Description: EventBridge Scheduler expression for the recurring experiment (default Tuesdays 10:00 UTC).
+
+Mappings:
+  # Minutes -> seconds (SSM document parameter) and minutes + 1 (the FIS action duration must
+  # outlast the document, which needs up to a minute to install its dependencies and start).
+  Durations:
+    '2': { Seconds: '120', PlusOne: '3' }
+    '3': { Seconds: '180', PlusOne: '4' }
+    '5': { Seconds: '300', PlusOne: '6' }
+    '10': { Seconds: '600', PlusOne: '11' }
+    '15': { Seconds: '900', PlusOne: '16' }
+    '30': { Seconds: '1800', PlusOne: '31' }
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  TerminateInstances: !Equals [!Ref InstanceAction, terminate]
+  RunRecurring: !And
+    - !Equals [!Ref EnableRecurringExperiment, 'true']
+    - !Not [!Equals [!Ref Environment, prod]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Experiment logs. FIS writes one JSON event per action state change (the "experiment
+  # timeline" on the dashboard in layer 30). Delivery uses the vended-logs service, which needs a
+  # resource policy on the log group; the console adds it silently, CloudFormation does not.
+  # ---------------------------------------------------------------------------
+  ExperimentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/resilience-testing/fis-experiments'
+      RetentionInDays: !If [IsProd, 365, 90]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ExperimentLogDeliveryPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-fis-log-delivery'
+      PolicyDocument: !Sub >-
+        {"Version":"2012-10-17","Statement":[{"Sid":"AllowFisLogDelivery","Effect":"Allow",
+        "Principal":{"Service":"delivery.logs.amazonaws.com"},
+        "Action":["logs:CreateLogStream","logs:PutLogEvents"],
+        "Resource":"arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ExperimentLogGroup}:log-stream:*",
+        "Condition":{"StringEquals":{"aws:SourceAccount":"${AWS::AccountId}"},
+        "ArnLike":{"aws:SourceArn":"arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*"}}}]}
+
+  # ---------------------------------------------------------------------------
+  # The experiment role. FIS assumes it to perform the actions. Least privilege here means:
+  #   * only the API calls the five templates need,
+  #   * on EC2 instances and RDS instances only when they carry ChaosReady=true,
+  #   * SSM only with the AWSFIS-Run-* documents,
+  #   * network ACLs only when they carry the managedByFIS tag FIS puts on the ones it creates.
+  # Describe* calls have no resource-level permissions in these services, hence the '*'.
+  # ---------------------------------------------------------------------------
+  ExperimentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-fis-experiment'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: fis.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:fis:${AWS::Region}:${AWS::AccountId}:experiment/*' }
+      Policies:
+        - PolicyName: ec2-instances
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DescribeToResolveTargets
+                Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: '*'
+              - Sid: StopStartTerminateChaosReadyOnly
+                Effect: Allow
+                Action: [ec2:StopInstances, ec2:StartInstances, ec2:TerminateInstances]
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals: { 'aws:ResourceTag/ChaosReady': 'true' }
+        - PolicyName: ssm-documents
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: SendFisDocumentsToChaosReadyInstances
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals: { 'aws:ResourceTag/ChaosReady': 'true' }
+              - Sid: OnlyTheFisManagedDocuments
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWSFIS-Run-*'
+              - Sid: TrackAndCancelCommands
+                Effect: Allow
+                Action: [ssm:ListCommands, ssm:CancelCommand]
+                Resource: '*'   # ListCommands has no resource-level permissions; CancelCommand is needed to roll back on stop
+        - PolicyName: rds-instances
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DescribeToResolveTargets
+                Effect: Allow
+                Action: rds:DescribeDBInstances
+                Resource: '*'
+              - Sid: RebootChaosReadyOnly
+                Effect: Allow
+                Action: rds:RebootDBInstance
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:*'
+                Condition:
+                  StringEquals: { 'aws:ResourceTag/ChaosReady': 'true' }
+        - PolicyName: network-disruption
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # aws:network:disrupt-connectivity works by creating a deny-all network ACL tagged
+              # managedByFIS=true, swapping it onto the target subnets, and swapping the original
+              # back at the end. The statements mirror that sequence.
+              - Sid: DescribeNetwork
+                Effect: Allow
+                Action: [ec2:DescribeNetworkAcls, ec2:DescribeSubnets, ec2:DescribeVpcs, ec2:DescribeManagedPrefixLists]
+                Resource: '*'
+              - Sid: CreateFisNetworkAcl
+                Effect: Allow
+                Action: ec2:CreateNetworkAcl
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-acl/*'
+                Condition:
+                  StringEquals: { 'aws:RequestTag/managedByFIS': 'true' }
+              - Sid: CreateNetworkAclInTheVpc
+                Effect: Allow
+                Action: ec2:CreateNetworkAcl
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}'
+                  - VpcId:
+                      Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+              - Sid: TagOnlyAtCreation
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-acl/*'
+                Condition:
+                  StringEquals:
+                    'ec2:CreateAction': CreateNetworkAcl
+                    'aws:RequestTag/managedByFIS': 'true'
+              - Sid: ManageOnlyFisNetworkAcls
+                Effect: Allow
+                Action: [ec2:CreateNetworkAclEntry, ec2:DeleteNetworkAcl]
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-acl/*'
+                Condition:
+                  StringEquals: { 'ec2:ResourceTag/managedByFIS': 'true' }
+              - Sid: SwapAclsOnChaosReadySubnetsOnly
+                Effect: Allow
+                Action: ec2:ReplaceNetworkAclAssociation
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
+                Condition:
+                  StringEquals: { 'ec2:ResourceTag/ChaosReady': 'true' }
+              - Sid: SwapAclsAnyAclOfThisAccount
+                Effect: Allow
+                Action: ec2:ReplaceNetworkAclAssociation
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-acl/*'   # the original ACL is swapped back at the end; it is not tagged by FIS
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 17-resilience-testing }
+
+  # ---------------------------------------------------------------------------
+  # (a) Stop (or terminate) the application instances of one AZ.
+  # Proves: the ALB stops routing to dead targets within ~30 s, Auto Scaling replaces them, and
+  # the surviving AZ carries the load. Pattern 01 claims "losing an AZ costs at most half the
+  # capacity, not availability"; this is the test of that claim.
+  # ---------------------------------------------------------------------------
+  StopAzInstancesExperiment:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: !Sub '(a) ${InstanceAction} ${StopInstancesPercent}% of the ChaosReady instances in one AZ; steady state = 5xx rate, healthy targets, p99 and canary hold'
+      RoleArn: !GetAtt ExperimentRole.Arn
+      Targets:
+        InstancesInAzA:
+          ResourceType: aws:ec2:instance
+          # Two gates: the tag (never touch anything else) and the AZ (the failure domain).
+          ResourceTags:
+            ChaosReady: 'true'
+            Project: !Ref ProjectName
+            Environment: !Ref Environment
+          Filters:
+            - Path: Placement.AvailabilityZone
+              Values:
+                - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzA'
+            - Path: State.Name
+              Values: [running]
+          SelectionMode: !Sub 'PERCENT(${StopInstancesPercent})'
+      Actions:
+        StopInstances:
+          ActionId: !If [TerminateInstances, aws:ec2:terminate-instances, aws:ec2:stop-instances]
+          Description: Stop or terminate the selected instances
+          Parameters: !If
+            - TerminateInstances
+            - !Ref AWS::NoValue
+            - startInstancesAfterDuration: !Sub 'PT${ExperimentDurationMinutes}M'
+              # Auto Scaling (ELB health check) usually terminates a stopped instance before the
+              # restart; tell FIS that is a success, not a failure.
+              completeIfInstancesTerminated: 'true'
+          Targets:
+            Instances: InstancesInAzA
+      StopConditions:
+        - Source: aws:cloudwatch:alarm
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+      LogConfiguration:
+        CloudWatchLogsConfiguration:
+          LogGroupArn: !GetAtt ExperimentLogGroup.Arn
+        LogSchemaVersion: 2
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail       # no matching instance = misconfiguration, not a pass
+      Tags:
+        Name: !Sub '${ProjectName}-${Environment}-a-stop-az-instances'
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 17-resilience-testing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # (b) CPU stress on one instance through SSM (AWSFIS-Run-CPU-Stress).
+  # Proves: a grey failure (slow, not dead) is caught by the p99 alarm, and target tracking
+  # scales the group out. The instance stays "healthy" the whole time: /health is a local check.
+  # ---------------------------------------------------------------------------
+  CpuStressExperiment:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: !Sub '(b) 100% CPU on one ChaosReady instance for ${ExperimentDurationMinutes} min via SSM; steady state = p99 latency and 5xx rate hold, Auto Scaling scales out'
+      RoleArn: !GetAtt ExperimentRole.Arn
+      Targets:
+        OneInstance:
+          ResourceType: aws:ec2:instance
+          ResourceTags:
+            ChaosReady: 'true'
+            Project: !Ref ProjectName
+            Environment: !Ref Environment
+          Filters:
+            - Path: State.Name
+              Values: [running]
+          SelectionMode: COUNT(1)
+      Actions:
+        StressCpu:
+          ActionId: aws:ssm:send-command
+          Description: Run the AWSFIS-Run-CPU-Stress document (all vCPUs at 100%)
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWSFIS-Run-CPU-Stress'
+            documentParameters: !Sub
+              - '{"DurationSeconds":"${Seconds}","CPU":"0","LoadPercent":"100","InstallDependencies":"True"}'
+              - Seconds: !FindInMap [Durations, !Ref ExperimentDurationMinutes, Seconds]
+            duration: !Sub
+              - 'PT${PlusOne}M'   # SSM needs a minute to install stress-ng and start
+              - PlusOne: !FindInMap [Durations, !Ref ExperimentDurationMinutes, PlusOne]
+          Targets:
+            Instances: OneInstance
+      StopConditions:
+        - Source: aws:cloudwatch:alarm
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+      LogConfiguration:
+        CloudWatchLogsConfiguration:
+          LogGroupArn: !GetAtt ExperimentLogGroup.Arn
+        LogSchemaVersion: 2
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      Tags:
+        Name: !Sub '${ProjectName}-${Environment}-b-cpu-stress'
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 17-resilience-testing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # (c) Network latency on one instance through SSM (AWSFIS-Run-Network-Latency, tc netem).
+  # Proves: how the ALB's least-outstanding-requests algorithm and the target response time alarm
+  # react to one slow node, and whether client timeouts are set sensibly.
+  # ---------------------------------------------------------------------------
+  NetworkLatencyExperiment:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: !Sub '(c) +${NetworkDelayMilliseconds} ms of network latency on one ChaosReady instance for ${ExperimentDurationMinutes} min via SSM; steady state = p99 latency holds'
+      RoleArn: !GetAtt ExperimentRole.Arn
+      Targets:
+        OneInstance:
+          ResourceType: aws:ec2:instance
+          ResourceTags:
+            ChaosReady: 'true'
+            Project: !Ref ProjectName
+            Environment: !Ref Environment
+          Filters:
+            - Path: State.Name
+              Values: [running]
+          SelectionMode: COUNT(1)
+      Actions:
+        AddLatency:
+          ActionId: aws:ssm:send-command
+          Description: Run the AWSFIS-Run-Network-Latency document on the primary interface
+          Parameters:
+            documentArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWSFIS-Run-Network-Latency'
+            documentParameters: !Sub
+              - '{"DurationSeconds":"${Seconds}","Interface":"${NetworkInterface}","DelayMilliseconds":"${NetworkDelayMilliseconds}","JitterMilliseconds":"10","InstallDependencies":"True"}'
+              - Seconds: !FindInMap [Durations, !Ref ExperimentDurationMinutes, Seconds]
+            duration: !Sub
+              - 'PT${PlusOne}M'
+              - PlusOne: !FindInMap [Durations, !Ref ExperimentDurationMinutes, PlusOne]
+          Targets:
+            Instances: OneInstance
+      StopConditions:
+        - Source: aws:cloudwatch:alarm
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+      LogConfiguration:
+        CloudWatchLogsConfiguration:
+          LogGroupArn: !GetAtt ExperimentLogGroup.Arn
+        LogSchemaVersion: 2
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      Tags:
+        Name: !Sub '${ProjectName}-${Environment}-c-network-latency'
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 17-resilience-testing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # (d) Reboot the database with failover (prod: Multi-AZ, the standby is promoted; dev: a plain
+  # reboot, because forceFailover is rejected on a single-AZ instance).
+  # Proves: the application reconnects after the 60-120 s DNS flip, connection pools recover,
+  # and the error budget spent is what pattern 01 promised ("writes pause 60-120 s").
+  # ---------------------------------------------------------------------------
+  RdsFailoverExperiment:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: !If
+        - IsProd
+        - '(d) Reboot the ChaosReady RDS instance WITH failover to the Multi-AZ standby; steady state = 5xx rate and canary hold within the failover window'
+        - '(d) Reboot the ChaosReady RDS instance (single-AZ in dev: no standby, expect an outage of about a minute); steady state = recovery without human action'
+      RoleArn: !GetAtt ExperimentRole.Arn
+      Targets:
+        Database:
+          ResourceType: aws:rds:db
+          ResourceTags:
+            ChaosReady: 'true'
+            Project: !Ref ProjectName
+            Environment: !Ref Environment
+          SelectionMode: ALL
+      Actions:
+        RebootWithFailover:
+          ActionId: aws:rds:reboot-db-instances
+          Description: Reboot (and fail over when Multi-AZ)
+          Parameters:
+            forceFailover: !If [IsProd, 'true', 'false']
+          Targets:
+            DBInstances: Database
+      StopConditions:
+        - Source: aws:cloudwatch:alarm
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+      LogConfiguration:
+        CloudWatchLogsConfiguration:
+          LogGroupArn: !GetAtt ExperimentLogGroup.Arn
+        LogSchemaVersion: 2
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      Tags:
+        Name: !Sub '${ProjectName}-${Environment}-d-rds-failover'
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 17-resilience-testing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # (e) AZ availability: power interruption. The closest simulation of "AZ a is gone": every subnet
+  # in AZ a is cut off (deny-all network ACL, in and out), the instances there are stopped, and in
+  # prod the database is failed over at the same time (its primary may well be in that AZ).
+  # Proves: the whole stack, not one tier, survives an AZ loss. In dev it also proves the opposite
+  # about the single NAT gateway in AZ a: the surviving instances lose egress (SSM, patches),
+  # which is exactly why pattern 01 runs one NAT per AZ in prod.
+  # ---------------------------------------------------------------------------
+  AzPowerInterruptionExperiment:
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: !Sub '(e) AZ power interruption for ${ExperimentDurationMinutes} min - disrupt all connectivity of the AZ a subnets, stop the AZ a instances, fail over RDS (prod); steady state = customers keep being served from AZ b'
+      RoleArn: !GetAtt ExperimentRole.Arn
+      Targets:
+        SubnetsInAzA:
+          ResourceType: aws:ec2:subnet
+          # Explicit ARNs from layer 00 (public, app and data subnet of AZ a).
+          ResourceArns:
+            - !Sub
+              - 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${Id}'
+              - Id:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzAPublicSubnetId'
+            - !Sub
+              - 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${Id}'
+              - Id:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzAAppSubnetId'
+            - !Sub
+              - 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${Id}'
+              - Id:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzADataSubnetId'
+          SelectionMode: ALL
+        InstancesInAzA:
+          ResourceType: aws:ec2:instance
+          ResourceTags:
+            ChaosReady: 'true'
+            Project: !Ref ProjectName
+            Environment: !Ref Environment
+          Filters:
+            - Path: Placement.AvailabilityZone
+              Values:
+                - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzA'
+            - Path: State.Name
+              Values: [running]
+          SelectionMode: ALL
+        Database: !If
+          - IsProd
+          - ResourceType: aws:rds:db
+            ResourceTags:
+              ChaosReady: 'true'
+              Project: !Ref ProjectName
+              Environment: !Ref Environment
+            SelectionMode: ALL
+          - !Ref AWS::NoValue
+      Actions:
+        # Actions without StartAfter run in parallel: the power goes out everywhere at once.
+        DisruptAzANetwork:
+          ActionId: aws:network:disrupt-connectivity
+          Description: Deny all traffic in and out of the AZ a subnets
+          Parameters:
+            scope: all
+            duration: !Sub 'PT${ExperimentDurationMinutes}M'
+          Targets:
+            Subnets: SubnetsInAzA
+        StopAzAInstances:
+          ActionId: aws:ec2:stop-instances
+          Description: Power off the AZ a instances
+          Parameters:
+            startInstancesAfterDuration: !Sub 'PT${ExperimentDurationMinutes}M'
+            completeIfInstancesTerminated: 'true'
+          Targets:
+            Instances: InstancesInAzA
+        FailoverDatabase: !If
+          - IsProd
+          - ActionId: aws:rds:reboot-db-instances
+            Description: Fail the Multi-AZ database over (its primary may be in AZ a)
+            Parameters:
+              forceFailover: 'true'
+            Targets:
+              DBInstances: Database
+          - !Ref AWS::NoValue
+      StopConditions:
+        - Source: aws:cloudwatch:alarm
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+      LogConfiguration:
+        CloudWatchLogsConfiguration:
+          LogGroupArn: !GetAtt ExperimentLogGroup.Arn
+        LogSchemaVersion: 2
+      ExperimentOptions:
+        AccountTargeting: single-account
+        EmptyTargetResolutionMode: fail
+      Tags:
+        Name: !Sub '${ProjectName}-${Environment}-e-az-power-interruption'
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 17-resilience-testing
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Optional: run experiment (b) on a schedule in non-prod. Continuous verification, the
+  # "vary real-world events, automate experiments to run continuously" principle. The scheduler
+  # role can only start THIS template. Prod scheduling is a deliberate decision, not a default.
+  # ---------------------------------------------------------------------------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: RunRecurring
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-fis-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start-cpu-stress-experiment
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: fis:StartExperiment
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:fis:${AWS::Region}:${AWS::AccountId}:experiment-template/${CpuStressExperiment}'
+                  - !Sub 'arn:${AWS::Partition}:fis:${AWS::Region}:${AWS::AccountId}:experiment/*'   # StartExperiment needs both
+  RecurringExperimentSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: RunRecurring
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-fis-cpu-stress'
+      Description: Recurring CPU-stress experiment against the target application (non-prod)
+      ScheduleExpression: !Ref RecurringSchedule
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: ENABLED
+      Target:
+        # Universal target: any AWS API. The execution id is the idempotency token FIS requires.
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:fis:startExperiment'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ExperimentTemplateId": "${CpuStressExperiment}", "ClientToken": "<aws.scheduler.execution-id>"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 0        # a missed run is skipped, never doubled
+
+Outputs:
+  ExperimentRoleArn:
+    Value: !GetAtt ExperimentRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FisRoleArn'
+  ExperimentLogGroupName:
+    Value: !Ref ExperimentLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FisLogGroupName'
+  StopAzInstancesExperimentId:
+    Description: 'aws fis start-experiment --experiment-template-id <id>'
+    Value: !Ref StopAzInstancesExperiment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExperimentStopAzInstances'
+  CpuStressExperimentId:
+    Value: !Ref CpuStressExperiment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExperimentCpuStress'
+  NetworkLatencyExperimentId:
+    Value: !Ref NetworkLatencyExperiment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExperimentNetworkLatency'
+  RdsFailoverExperimentId:
+    Value: !Ref RdsFailoverExperiment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExperimentRdsFailover'
+  AzPowerInterruptionExperimentId:
+    Value: !Ref AzPowerInterruptionExperiment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExperimentAzPowerInterruption'
+  RecurringSchedule:
+    Value: !If [RunRecurring, !Ref RecurringSchedule, 'disabled']

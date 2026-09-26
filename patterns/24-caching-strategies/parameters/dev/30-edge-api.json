@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ApiCacheEnabled", "ParameterValue": "true" },
+  { "ParameterKey": "ApiCacheTtlSeconds", "ParameterValue": "60" },
+  { "ParameterKey": "EdgeDefaultTtlSeconds", "ParameterValue": "60" }
+]

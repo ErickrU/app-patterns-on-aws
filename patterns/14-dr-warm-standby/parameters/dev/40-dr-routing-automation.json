@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "EnableArc", "ParameterValue": "false" },
+  { "ParameterKey": "EnableScheduledDrill", "ParameterValue": "true" },
+  { "ParameterKey": "DrillHoldMinutes", "ParameterValue": "10" },
+  { "ParameterKey": "CanarySchedule", "ParameterValue": "rate(10 minutes)" }
+]

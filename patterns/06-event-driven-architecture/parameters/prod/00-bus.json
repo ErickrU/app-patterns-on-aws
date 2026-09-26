@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "ArchiveRetentionDays", "ParameterValue": "0" },
+  { "ParameterKey": "AllowedPublisherOrgId", "ParameterValue": "" },
+  { "ParameterKey": "ProducerEnabled", "ParameterValue": "true" },
+  { "ParameterKey": "ProducerScheduleExpression", "ParameterValue": "rate(1 minute)" },
+  { "ParameterKey": "EventsPerRun", "ParameterValue": "20" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" }
+]

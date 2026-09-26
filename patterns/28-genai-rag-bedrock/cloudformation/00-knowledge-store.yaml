@@ -1,0 +1,309 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 28 Generative AI with RAG on Amazon Bedrock | Layer 00 - knowledge store.
+  Customer-managed KMS key, SNS alarm topic, the S3 documents bucket (versioned, KMS, EventBridge
+  notifications so uploads trigger ingestion) and the vector store: an Amazon S3 Vectors bucket
+  and vector index sized for the embedding model, with the non-filterable metadata keys that
+  Bedrock Knowledge Bases requires.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Vector store }
+        Parameters: [EmbeddingDimensions, DistanceMetric]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  EmbeddingDimensions:
+    Type: Number
+    Default: 1024
+    AllowedValues: [256, 512, 1024]
+    Description: >-
+      Vector length produced by the embedding model. Amazon Titan Text Embeddings V2 supports 256,
+      512 and 1024; the knowledge base (layer 10) is configured with the same value. 1024 gives the
+      best retrieval quality, 256 is 4x cheaper to store and search. Cannot be changed after creation.
+  DistanceMetric:
+    Type: String
+    Default: cosine
+    AllowedValues: [cosine, euclidean]
+    Description: Similarity metric of the index. Cosine is the usual choice for text embeddings (direction matters, magnitude does not).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for documents, vectors, transient ingestion data, SNS, SQS and
+  # log groups. With a CMK every decrypt of your knowledge is in CloudTrail and access can be
+  # revoked by policy: the property that "bring your own data to a model" reviews ask about first.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} RAG knowledge store key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # Lets IAM policies in this account (the knowledge base role, Lambda roles) use the key.
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (Lambda, API access, knowledge base
+          # ingestion logs, model invocation logs).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS, CloudWatch Alarms and EventBridge (S3 -> ingestion rule, DLQ) publish encrypted messages.
+          - Sid: AllowSnsCloudWatchAndEventBridge
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 28-genai-rag-bedrock }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm of the pattern publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Documents bucket: the source of truth for the knowledge base. Upload PDFs, Markdown, HTML,
+  # DOCX, CSV, TXT (optionally with <file>.metadata.json side files for filterable attributes).
+  # EventBridge notifications are on so every upload/delete becomes an event that layer 10 turns
+  # into an ingestion job. Versioning keeps the previous document when someone overwrites it.
+  # ---------------------------------------------------------------------------
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-documents-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true   # "Object Created" / "Object Deleted" events on the default bus
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !If [IsProd, 90, 30]
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 28-genai-rag-bedrock }
+        - { Key: ManagedBy, Value: cloudformation }
+  DocumentsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DocumentsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt DocumentsBucket.Arn
+              - !Sub '${DocumentsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+          # Documents must arrive encrypted with the pattern's key (no accidental SSE-S3 uploads).
+          - Sid: DenyUnencryptedUploads
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${DocumentsBucket.Arn}/*'
+            Condition:
+              StringNotEqualsIfExists:
+                's3:x-amz-server-side-encryption': aws:kms
+
+  # ---------------------------------------------------------------------------
+  # Vector store: Amazon S3 Vectors. A vector bucket holds vector indexes; an index holds vectors
+  # of a fixed dimension with metadata. It is serverless and priced per GB stored and per query,
+  # which fits a knowledge base whose query volume is bursty. Bedrock writes the embeddings,
+  # the chunk text (AMAZON_BEDROCK_TEXT) and its bookkeeping (AMAZON_BEDROCK_METADATA) as
+  # non-filterable metadata; your own <file>.metadata.json attributes stay filterable.
+  #
+  # Alternative (documented in the README): an Amazon OpenSearch Serverless VECTORSEARCH
+  # collection, which adds hybrid (keyword + semantic) search and lower latency at a fixed
+  # hourly cost (minimum 2 OCUs), plus an AWS::OpenSearchServerless::Index for the vector index.
+  # ---------------------------------------------------------------------------
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      VectorBucketName: !Sub '${ProjectName}-${Environment}-vectors-${AWS::AccountId}-${AWS::Region}'
+      EncryptionConfiguration:
+        SseType: aws:kms
+        KmsKeyArn: !GetAtt KmsKey.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 28-genai-rag-bedrock }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+      IndexName: knowledge-base
+      DataType: float32              # S3 Vectors stores float32 only (no binary embeddings)
+      Dimension: !Ref EmbeddingDimensions
+      DistanceMetric: !Ref DistanceMetric
+      MetadataConfiguration:
+        # Required by Bedrock Knowledge Bases: the chunk text and Bedrock's own metadata are large
+        # and must not count against the filterable-metadata size limit.
+        NonFilterableMetadataKeys:
+          - AMAZON_BEDROCK_TEXT
+          - AMAZON_BEDROCK_METADATA
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 28-genai-rag-bedrock }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  DocumentsBucketName:
+    Description: Upload knowledge documents here (aws s3 cp doc.pdf s3://<bucket>/ --sse aws:kms --sse-kms-key-id <key>)
+    Value: !Ref DocumentsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DocumentsBucketName'
+  DocumentsBucketArn:
+    Value: !GetAtt DocumentsBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DocumentsBucketArn'
+  VectorBucketArn:
+    Value: !GetAtt VectorBucket.VectorBucketArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VectorBucketArn'
+  VectorIndexArn:
+    Description: Storage configuration target of the knowledge base (layer 10)
+    Value: !GetAtt VectorIndex.IndexArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VectorIndexArn'
+  VectorIndexName:
+    Value: knowledge-base   # Ref on AWS::S3Vectors::Index returns the ARN, so the name is spelled out
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VectorIndexName'
+  EmbeddingDimensions:
+    Description: Must match the embedding model configuration of the knowledge base
+    Value: !Ref EmbeddingDimensions
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EmbeddingDimensions'

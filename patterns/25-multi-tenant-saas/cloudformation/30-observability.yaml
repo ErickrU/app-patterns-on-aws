@@ -1,0 +1,501 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 25 Multi-tenant SaaS | Layer 30 - observability.
+  Alarms on the API (5xx, p99 latency, function errors and throttles), on sign-in (pre-token
+  trigger), on the control plane (onboarding workflow, tier-change DLQ, metering job), on the pooled
+  table and on WAF; a Contributor Insights rule that ranks tenants by request volume and the
+  noisy-neighbour alarm built on it; one composite alarm for on-call and a per-tenant dashboard.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [NoisyNeighbourPercent, LatencyP99ThresholdMs]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  NoisyNeighbourPercent:
+    Type: Number
+    Default: 40
+    MinValue: 1
+    MaxValue: 100
+    Description: >-
+      Share of all API requests (%) a single tenant may take over 5 minutes before the noisy-neighbour
+      alarm fires. Only evaluated when the API served more than 100 requests in the window.
+  LatencyP99ThresholdMs:
+    Type: Number
+    Default: 1500
+    MinValue: 100
+    Description: API Gateway p99 latency (ms) above which the latency alarm fires.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # API alarms (customer-facing impact). Dimensions ApiName + Stage come from layer 10.
+  # ---------------------------------------------------------------------------
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-api-5xx'
+      AlarmDescription: The API returned more than 5 server errors in 5 minutes (function bug, DynamoDB or STS failure, integration timeout)
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-api-latency-p99'
+      AlarmDescription: p99 API latency above the threshold in 2 of 3 five-minute windows (cold starts, STS/DynamoDB slowness, a tenant with huge items)
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      ExtendedStatistic: p99
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref LatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-api-function-errors'
+      AlarmDescription: The API function raised unhandled errors in 3 of the last 5 minutes
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiFunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-api-function-throttles'
+      AlarmDescription: Lambda throttled the API function (account concurrency exhausted - every tenant is affected, not just the busy one)
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Identity: a failing pre-token trigger means Cognito rejects every sign-in and token refresh.
+  # Layer 00 exports the function ARN; the FunctionName dimension is its last ':' segment.
+  # ---------------------------------------------------------------------------
+  PreTokenErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-pre-token-errors'
+      AlarmDescription: The Cognito pre-token-generation trigger failed - sign-ins and token refreshes are being rejected for every tenant
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Select
+            - 6
+            - Fn::Split:
+                - ':'
+                - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PreTokenFunctionArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Control plane (layer 20): onboarding workflow, tier-change consumer, metering job.
+  # ---------------------------------------------------------------------------
+  OnboardingFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-onboarding-failed'
+      AlarmDescription: A tenant onboarding execution failed (see the registry record with status=failed and the execution history)
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnboardingStateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  MeteringErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-metering-errors'
+      AlarmDescription: The daily metering job failed - yesterday's usage records are missing; re-run it with {"date":"YYYY-MM-DD"}
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MeteringFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  TierChangeDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-tier-change-dlq'
+      AlarmDescription: A tier change could not be applied after retries - the tenant's API key may still be on the old usage plan
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TierChangeDlqName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Data: on-demand tables still throttle when one partition (one hot tenant) exceeds its limits.
+  # FILL turns "no throttles" (missing datapoint) into 0 so the sum is defined every minute.
+  # ---------------------------------------------------------------------------
+  PooledTableThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-pooled-table-throttles'
+      AlarmDescription: Read or write throttling on the pooled table - usually one tenant hammering a single partition key
+      Metrics:
+        - Id: reads
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: ReadThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PooledTableName'
+            Period: 60
+            Stat: Sum
+        - Id: writes
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/DynamoDB
+              MetricName: WriteThrottleEvents
+              Dimensions:
+                - Name: TableName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PooledTableName'
+            Period: 60
+            Stat: Sum
+        - Id: throttles
+          Expression: FILL(reads, 0) + FILL(writes, 0)
+          Label: Throttled requests
+          ReturnData: true
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Edge: a spike of blocked requests is an attack or a broken client hammering the API.
+  # WebACL dimension = the Name of the regional web ACL in layer 10; Rule=ALL aggregates every rule.
+  # ---------------------------------------------------------------------------
+  WafBlockedSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-waf-blocked-spike'
+      AlarmDescription: WAF blocked more than 1000 requests in 5 minutes (rate limit, IP reputation or common rule set)
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - Name: WebACL
+          Value: !Sub '${ProjectName}-${Environment}-saas-api-acl'
+        - Name: Region
+          Value: !Ref AWS::Region
+        - Name: Rule
+          Value: ALL
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Noisy neighbour. Alarms cannot use SEARCH, so "which tenant is the busiest and how big is its
+  # share" comes from a Contributor Insights rule over the API access logs (one JSON line per
+  # request with the tenantId from the verified token, layer 10). The rule counts log events per
+  # tenantId; unauthenticated requests log "-" and are excluded. The same rule could run over the
+  # API function log group with Keys ["$.Tenant"] (the EMF lines), but access logs also count
+  # requests that API Gateway throttled before the function ran.
+  # ---------------------------------------------------------------------------
+  NoisyNeighbourRule:
+    Type: AWS::CloudWatch::InsightRule
+    Properties:
+      RuleName: !Sub '${ProjectName}-${Environment}-saas-requests-by-tenant'
+      RuleState: ENABLED
+      RuleBody: !Sub |
+        {
+          "Schema": { "Name": "CloudWatchLogRule", "Version": 1 },
+          "LogGroupNames": [ "/${ProjectName}/${Environment}/saas/api-access" ],
+          "LogFormat": "JSON",
+          "Contribution": {
+            "Keys": [ "$.tenantId" ],
+            "Filters": [ { "Match": "$.tenantId", "NotIn": [ "-", "" ] } ]
+          },
+          "AggregateOn": "Count"
+        }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # MaxContributorValue = requests of the busiest tenant, Sum = requests of all tenants. The IF
+  # guard keeps a quiet API (or a single-tenant dev stack with a handful of calls) from alarming:
+  # below 100 requests per 5 minutes the share is reported as 0.
+  NoisyNeighbourAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-saas-noisy-neighbour'
+      AlarmDescription: !Sub 'One tenant took more than ${NoisyNeighbourPercent}% of all API requests in 2 of 3 five-minute windows - check the Contributor Insights report, consider throttling its API key or moving it to a silo'
+      Metrics:
+        - Id: top
+          Expression: !Sub 'INSIGHT_RULE_METRIC("${NoisyNeighbourRule.RuleName}", "MaxContributorValue")'
+          Period: 300
+          ReturnData: false
+        - Id: total
+          Expression: !Sub 'INSIGHT_RULE_METRIC("${NoisyNeighbourRule.RuleName}", "Sum")'
+          Period: 300
+          ReturnData: false
+        - Id: share
+          Expression: IF(total > 100, top / total * 100, 0)
+          Label: Share of API requests taken by the busiest tenant (%)
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref NoisyNeighbourPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: the API is failing, throttled, or nobody can sign in. The control-plane
+  # and noisy-neighbour alarms notify the same topic but are handled in business hours.
+  # ---------------------------------------------------------------------------
+  SaasUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SAAS-UNHEALTHY'
+      AlarmDescription: Customer-facing impact detected (API 5xx, API function errors or throttles, sign-in trigger failing)
+      AlarmRule: !Sub >-
+        ALARM("${Api5xxAlarm}") OR ALARM("${ApiFunctionErrorsAlarm}") OR
+        ALARM("${PreTokenErrorsAlarm}") OR ALARM("${ApiFunctionThrottlesAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard. Row 1 is per tenant (SEARCH over the Tenant dimension of the EMF metrics - allowed
+  # in dashboards, not in alarms), row 2 the API and the top-tenant report, then the control plane,
+  # the data layer, the edge and the alarm board.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-saas'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - multi-tenant SaaS. Per-tenant metrics come from the EMF lines of the API function (namespace ${ProjectName}/${Environment})." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Requests per tenant (5 min)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 300,
+                  "metrics": [ [ { "expression": "SEARCH('{\"${ProjectName}/${Environment}\",Tenant} MetricName=\"Requests\"', 'Sum', 300)", "id": "req" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "p99 latency per tenant (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ { "expression": "SEARCH('{\"${ProjectName}/${Environment}\",Tenant} MetricName=\"LatencyMs\"', 'p99', 300)", "id": "lat" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Requests by tier (5 min)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 300,
+                  "metrics": [ [ { "expression": "SUM(SEARCH('{\"${ProjectName}/${Environment}\",Tenant,Tier} MetricName=\"Requests\" Tier=\"basic\"', 'Sum', 300))", "id": "basic", "label": "basic" } ],
+                               [ { "expression": "SUM(SEARCH('{\"${ProjectName}/${Environment}\",Tenant,Tier} MetricName=\"Requests\" Tier=\"premium\"', 'Sum', 300))", "id": "premium", "label": "premium" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "API requests / 4xx / 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${StageName}" ],
+                               [ ".", "4XXError", ".", ".", ".", "." ],
+                               [ ".", "5XXError", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "API latency p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${StageName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "IntegrationLatency", ".", ".", ".", ".", { "stat": "p99", "label": "IntegrationLatency p99" } ] ],
+                  "annotations": { "horizontal": [ { "label": "p99 alarm threshold", "value": ${LatencyP99ThresholdMs} } ] } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Top tenants by requests (Contributor Insights)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60, "stacked": false,
+                  "insightRule": { "maxContributorCount": 10, "orderBy": "Sum", "ruleName": "${NoisyNeighbourRule.RuleName}" },
+                  "legend": { "position": "right" } } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Busiest tenant share of requests (%)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ { "expression": "INSIGHT_RULE_METRIC(\"${NoisyNeighbourRule.RuleName}\", \"MaxContributorValue\")", "id": "top", "visible": false } ],
+                               [ { "expression": "INSIGHT_RULE_METRIC(\"${NoisyNeighbourRule.RuleName}\", \"Sum\")", "id": "total", "visible": false } ],
+                               [ { "expression": "IF(total > 100, top / total * 100, 0)", "id": "share", "label": "busiest tenant %" } ],
+                               [ { "expression": "INSIGHT_RULE_METRIC(\"${NoisyNeighbourRule.RuleName}\", \"UniqueContributors\")", "id": "tenants", "label": "active tenants", "yAxis": "right" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 100 } },
+                  "annotations": { "horizontal": [ { "label": "noisy neighbour threshold", "value": ${NoisyNeighbourPercent} } ] } } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Errors per tenant (5xx from the function)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "period": 300,
+                  "metrics": [ [ { "expression": "SEARCH('{\"${ProjectName}/${Environment}\",Tenant} MetricName=\"Errors\"', 'Sum', 300)", "id": "err" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Tenant onboarding executions", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/States", "ExecutionsStarted", "StateMachineArn", "${StateMachineArn}" ],
+                               [ ".", "ExecutionsSucceeded", ".", "." ],
+                               [ ".", "ExecutionsFailed", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Metering runs (daily)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${MeteringFunctionName}" ],
+                               [ ".", "Errors", ".", "." ],
+                               [ ".", "Duration", ".", ".", { "stat": "Maximum", "yAxis": "right", "label": "Duration max (ms)" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Pooled table: consumed capacity and throttles", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${PooledTableName}" ],
+                               [ ".", "ConsumedWriteCapacityUnits", ".", "." ],
+                               [ ".", "ReadThrottleEvents", ".", ".", { "yAxis": "right" } ],
+                               [ ".", "WriteThrottleEvents", ".", ".", { "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "WAF allowed vs blocked", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/WAFV2", "AllowedRequests", "WebACL", "${ProjectName}-${Environment}-saas-api-acl", "Region", "${AWS::Region}", "Rule", "ALL" ],
+                               [ ".", "BlockedRequests", ".", ".", ".", ".", ".", "." ] ] } },
+
+              { "type": "alarm", "x": 0, "y": 25, "width": 24, "height": 3,
+                "properties": { "title": "Alarm board",
+                  "alarms": [ "${SaasUnhealthyAlarm.Arn}", "${Api5xxAlarm.Arn}", "${ApiLatencyP99Alarm.Arn}", "${ApiFunctionErrorsAlarm.Arn}",
+                              "${ApiFunctionThrottlesAlarm.Arn}", "${PreTokenErrorsAlarm.Arn}", "${NoisyNeighbourAlarm.Arn}", "${OnboardingFailedAlarm.Arn}",
+                              "${TierChangeDlqAlarm.Arn}", "${MeteringErrorsAlarm.Arn}", "${PooledTableThrottlesAlarm.Arn}", "${WafBlockedSpikeAlarm.Arn}" ] } }
+            ]
+          }
+        - ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          StageName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          StateMachineArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnboardingStateMachineArn'
+          MeteringFunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MeteringFunctionName'
+          PooledTableName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PooledTableName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref SaasUnhealthyAlarm
+  NoisyNeighbourRuleName:
+    Description: Contributor Insights rule ranking tenants by API requests (aws cloudwatch get-insight-rule-report)
+    Value: !GetAtt NoisyNeighbourRule.RuleName

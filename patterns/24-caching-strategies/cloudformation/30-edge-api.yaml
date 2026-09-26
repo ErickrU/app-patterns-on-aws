@@ -1,0 +1,524 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 24 Caching strategies | Layer 30 - edge and API caches.
+  Regional API Gateway REST API in front of the cache-aside Lambda with a stage cache (encrypted,
+  per-method TTL, cache key parameters, authorised invalidation) and a CloudFront distribution in
+  front of the API with a custom cache policy (TTLs, query-string allowlist, Accept-Encoding
+  normalisation, no cookies), a viewer-request CloudFront Function that normalises the cache key,
+  Origin Shield in prod and additional CloudFront metrics (CacheHitRate).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: API Gateway }
+        Parameters: [StageName, ApiCacheEnabled, ApiCacheClusterSize, ApiCacheTtlSeconds, ThrottleRateLimit, ThrottleBurstLimit]
+      - Label: { default: CloudFront }
+        Parameters: [EdgeDefaultTtlSeconds, EdgeMaxTtlSeconds, PriceClass, OriginShieldRegion]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: API stage name (first path segment of the invoke URL, CloudFront origin path).
+  ApiCacheEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Provision the API Gateway stage cache. The smallest cache (0.5 GB) costs about USD 15/month
+      whether or not it is used; set to false when you only want the edge and application layers.
+  ApiCacheClusterSize:
+    Type: String
+    Default: '0.5'
+    AllowedValues: ['0.5', '1.6', '6.1', '13.5', '28.4', '58.2', '118', '237']
+    Description: Stage cache size in GB. Size for the working set of cacheable responses, not for traffic.
+  ApiCacheTtlSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 3600
+    Description: TTL of cached GET responses in the API Gateway cache (0-3600 s).
+  ThrottleRateLimit:
+    Type: Number
+    Default: 200
+    Description: Stage-level steady-state requests per second.
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 400
+    Description: Stage-level burst (token bucket size).
+  EdgeDefaultTtlSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    Description: TTL CloudFront uses when the origin sends no Cache-Control header.
+  EdgeMaxTtlSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 0
+    Description: Upper bound CloudFront applies even if the origin asks for a longer max-age.
+  PriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: Edge locations to use. PriceClass_100 = North America and Europe (cheapest).
+  OriginShieldRegion:
+    Type: String
+    Default: ''
+    Description: >-
+      Region of the Origin Shield layer (prod only). Leave empty to use the deployment Region; set
+      it explicitly when deploying in a Region that does not offer Origin Shield (pick the closest
+      one from the CloudFront documentation).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  CacheEnabled: !Equals [!Ref ApiCacheEnabled, 'true']
+  HasOriginShieldRegion: !Not [!Equals [!Ref OriginShieldRegion, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # API access log group
+  # ---------------------------------------------------------------------------
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/caching/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # API Gateway (REST, regional). REST rather than HTTP API because only REST APIs have a
+  # built-in response cache, per-method cache settings and cache key parameters.
+  # ---------------------------------------------------------------------------
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-caching-api'
+      Description: Cache-aside demo API with stage caching (app-patterns-on-aws 24)
+      EndpointConfiguration:
+        Types: [REGIONAL]   # CloudFront below is the edge; an EDGE endpoint would add a second CDN hop
+      MinimumCompressionSize: 1024
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ApiFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionArn'
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
+
+  # --- resources -------------------------------------------------------------
+  HealthResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: health
+  ItemsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: items
+  ItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref ItemsResource
+      PathPart: '{id}'
+
+  # --- methods ---------------------------------------------------------------
+  # GET /health: never cached (see the stage method settings and the CloudFront behaviour).
+  HealthGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref HealthResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations'
+          - FunctionArn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionArn'
+        TimeoutInMillis: 10000
+
+  # GET /items/{id}: public read, cached by API Gateway and CloudFront.
+  #
+  # CACHE KEY. API Gateway keys cached responses on the method's resource path *template*
+  # (/items/{id}) plus the request parameters you list in CacheKeyParameters. Forgetting the path
+  # parameter here is the classic mistake: every id would be served the first id's response.
+  # The optional "v" query string is included so a client (or you) can bust the cache for one
+  # item by changing it (?v=2), without flushing the whole stage.
+  ItemGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.id: true
+        method.request.querystring.v: false
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations'
+          - FunctionArn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionArn'
+        CacheNamespace: items
+        CacheKeyParameters:
+          - method.request.path.id
+          - method.request.querystring.v
+        TimeoutInMillis: 10000
+
+  # PUT / DELETE /items/{id}: writes are administrative in this demo and require SigV4 (AWS_IAM).
+  # They are never cached, and they bypass CloudFront (writes go to the regional endpoint).
+  ItemPut:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: PUT
+      AuthorizationType: AWS_IAM
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations'
+          - FunctionArn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionArn'
+        TimeoutInMillis: 10000
+  ItemDelete:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: DELETE
+      AuthorizationType: AWS_IAM
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub
+          - 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations'
+          - FunctionArn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiFunctionArn'
+        TimeoutInMillis: 10000
+
+  # --- deployment and stage --------------------------------------------------
+  # A Deployment is a snapshot of the API. CloudFormation only creates a new one when the logical
+  # id changes, so after adding or changing methods rename this resource (ApiDeployment2, ...).
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [HealthGet, ItemGet, ItemPut, ItemDelete]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: initial deployment
+
+  # API Gateway needs an account-level role to write logs to CloudWatch. This setting is a singleton
+  # per account and Region: if another stack already manages it, remove this resource and the
+  # DependsOn on the stage.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  # The stage cache is a dedicated, encrypted in-memory cache sized in GB and billed per hour.
+  # It sits between CloudFront and Lambda: a CloudFront miss (first request at a given edge, or a
+  # PoP that has never seen the item) is still served without invoking Lambda if any other edge
+  # already asked for the same key within the TTL.
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      Description: !Sub '${Environment} stage'
+      TracingEnabled: true
+      CacheClusterEnabled: !If [CacheEnabled, true, false]
+      CacheClusterSize: !If [CacheEnabled, !Ref ApiCacheClusterSize, !Ref AWS::NoValue]
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        # $context.responseLatency vs $context.integrationLatency: a cache hit has no integration
+        # latency at all, which is how you spot hits in the access log.
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime",
+          "method":"$context.httpMethod","path":"$context.path","status":"$context.status",
+          "responseLength":"$context.responseLength","latency":"$context.responseLatency",
+          "integrationLatency":"$context.integrationLatency","integrationStatus":"$context.integrationStatus",
+          "userAgent":"$context.identity.userAgent","error":"$context.error.message","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        # Defaults for every method: metrics, logs, throttling, caching OFF.
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true
+          LoggingLevel: !If [IsProd, ERROR, INFO]
+          DataTraceEnabled: false
+          ThrottlingRateLimit: !Ref ThrottleRateLimit
+          ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+          CachingEnabled: false
+        # GET /items/{id}: caching ON. ResourcePath encodes "/" as "~1".
+        - ResourcePath: '/~1items~1{id}'
+          HttpMethod: GET
+          MetricsEnabled: true
+          LoggingLevel: !If [IsProd, ERROR, INFO]
+          DataTraceEnabled: false
+          CachingEnabled: !If [CacheEnabled, true, false]
+          CacheTtlInSeconds: !Ref ApiCacheTtlSeconds
+          CacheDataEncrypted: true
+          # Per-entry invalidation: a client may refresh one cache entry by sending
+          # "Cache-Control: max-age=0", but only if the request is SigV4-signed by a principal
+          # allowed execute-api:InvalidateCache (see CacheInvalidationPolicy below). Unauthorised
+          # attempts are served from the cache with a Cache-Control response header saying so.
+          # These are the API's defaults (requireAuthorizationForCacheControl=true,
+          # unauthorizedCacheControlHeaderStrategy=SUCCEED_WITH_RESPONSE_HEADER); CloudFormation
+          # does not expose the two settings, change them with `aws apigateway update-stage` if needed.
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Attach this policy to an operator role or a deployment pipeline to allow per-entry cache
+  # invalidation (Cache-Control: max-age=0 on a signed GET). Full flushes use
+  # `aws apigateway flush-stage-cache`, which is an apigateway:DELETE on the stage's cache/data
+  # resource (API Gateway control-plane permissions are HTTP verbs on resource paths).
+  CacheInvalidationPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-api-cache-invalidation'
+      Description: Allows invalidating entries of the API Gateway stage cache and flushing the stage cache
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: InvalidateSingleEntries
+            Effect: Allow
+            Action: execute-api:InvalidateCache
+            Resource: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/${StageName}/GET/items/*'
+          - Sid: FlushWholeStage
+            Effect: Allow
+            Action: apigateway:DELETE
+            Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RestApi}/stages/${StageName}/cache/data'
+
+  # ---------------------------------------------------------------------------
+  # CloudFront: the edge cache.
+  # ---------------------------------------------------------------------------
+  # Custom cache policy. The cache key is the URL path plus ONLY what is listed here:
+  #   * query strings: allowlist ["v"] - anything else (utm_*, fbclid, random cache busters) is
+  #     dropped from the key, so a scraper cannot fragment the cache
+  #   * headers: none. Accept-Encoding is NOT listed as a header: the two Enable* flags below make
+  #     CloudFront normalise it (gzip / br / identity) and compress at the edge, which is the
+  #     documented way to handle it
+  #   * cookies: none - a cookie in the key would give every user a private copy (and per-user data
+  #     must never be cached at a shared layer anyway)
+  # TTLs: MinTTL 0 lets the origin opt out with Cache-Control: no-store (writes, health, errors);
+  # DefaultTTL applies when the origin is silent; MaxTTL caps whatever the origin asks for.
+  ApiCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-api-cache-policy'
+        Comment: Public API reads - path + v query string, no cookies, normalised Accept-Encoding
+        MinTTL: 0
+        DefaultTTL: !Ref EdgeDefaultTtlSeconds
+        MaxTTL: !Ref EdgeMaxTtlSeconds
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          CookiesConfig: { CookieBehavior: none }
+          HeadersConfig: { HeaderBehavior: none }
+          QueryStringsConfig:
+            # "whitelist" is the CloudFront API enum value for "only these query strings";
+            # it is the required literal, not a naming choice.
+            QueryStringBehavior: whitelist
+            QueryStrings: [v]
+
+  # Viewer-request function: normalises the cache key before CloudFront looks it up. Query string
+  # names are lower-cased, non-allowlisted parameters removed and the rest sorted, so
+  # "?V=2&utm_source=mail" and "?v=2" are the same object. Runs in < 1 ms at every edge location.
+  NormaliseKeyFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-normalise-key'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Normalise query strings for the cache key (allowlist, lowercase, sort)
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        // Cache key normalisation: keep only the parameters the API understands, lower-case their
+        // names and sort them. Everything else (tracking parameters, random cache busters) is
+        // removed before CloudFront computes the cache key and before the request reaches the origin.
+        var ALLOW = ['v'];
+        function handler(event) {
+            var request = event.request;
+            var incoming = request.querystring;
+            var kept = {};
+            Object.keys(incoming).sort().forEach(function (name) {
+                var key = name.toLowerCase();
+                if (ALLOW.indexOf(key) !== -1) {
+                    kept[key] = incoming[name];
+                }
+            });
+            request.querystring = kept;
+            return request;
+        }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${ProjectName}-${Environment} caching strategies - API edge cache'
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: !Ref PriceClass
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: api
+            DomainName: !Sub '${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+            OriginPath: !Sub '/${StageName}'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              HTTPSPort: 443
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+              OriginKeepaliveTimeout: 5
+            # Origin Shield: one more caching layer in a single Region between all the edge
+            # locations and the origin. Many PoPs asking for the same object collapse into one
+            # origin request. Worth its per-request fee when the origin is expensive or rate
+            # limited; not worth it for a dev stack, hence prod only.
+            OriginShield:
+              Enabled: !If [IsProd, true, false]
+              OriginShieldRegion: !If
+                - IsProd
+                - !If [HasOriginShieldRegion, !Ref OriginShieldRegion, !Ref AWS::Region]
+                - !Ref AWS::NoValue
+        DefaultCacheBehavior:
+          TargetOriginId: api
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: !Ref ApiCachePolicy
+          # Managed policies (global ids documented by AWS):
+          #   AllViewerExceptHostHeader - forward viewer headers/query/cookies but keep the origin's
+          #                               Host (API Gateway rejects requests for a foreign host)
+          #   SecurityHeadersPolicy     - HSTS, X-Content-Type-Options, X-Frame-Options, Referrer-Policy
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt NormaliseKeyFunction.FunctionARN
+        CacheBehaviors:
+          # /health is a liveness probe: never serve it from a cache (managed CachingDisabled).
+          - PathPattern: '/health'
+            TargetOriginId: api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+        CustomErrorResponses:
+          # 404 = negatively cached at the edge for 10 s (the API's own negative cache lasts 30 s);
+          # 5xx for 1 s so a recovering origin is retried almost immediately.
+          - ErrorCode: 404
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 500
+            ErrorCachingMinTTL: 1
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 1
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 1
+          - ErrorCode: 504
+            ErrorCachingMinTTL: 1
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Additional CloudFront metrics (CacheHitRate, OriginLatency, per-status error rates). Billed as
+  # custom metrics (~USD 2-3/month); without them there is no hit-rate metric to alarm on.
+  DistributionMonitoring:
+    Type: AWS::CloudFront::MonitoringSubscription
+    Properties:
+      DistributionId: !Ref Distribution
+      MonitoringSubscription:
+        RealtimeMetricsSubscriptionConfig:
+          RealtimeMetricsSubscriptionStatus: Enabled
+
+Outputs:
+  ApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiId'
+  ApiName:
+    Description: Dimension value for AWS/ApiGateway metrics
+    Value: !Sub '${ProjectName}-${Environment}-caching-api'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiName'
+  ApiStageName:
+    Value: !Ref StageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiStageName'
+  ApiUrl:
+    Description: Regional invoke URL (use for writes and for authorised cache invalidation)
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiUrl'
+  DistributionId:
+    Value: !Ref Distribution
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionId'
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionDomainName'
+  SiteUrl:
+    Description: Edge URL for reads (CloudFront -> API Gateway cache -> Lambda -> Valkey -> DynamoDB)
+    Value: !Sub 'https://${Distribution.DomainName}/'
+  CacheInvalidationPolicyArn:
+    Description: Attach to a principal that must invalidate API Gateway cache entries
+    Value: !Ref CacheInvalidationPolicy

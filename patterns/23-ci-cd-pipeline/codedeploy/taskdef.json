@@ -1,0 +1,53 @@
+{
+  "family": "__TASK_FAMILY__",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": { "cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX" },
+  "executionRoleArn": "__TASK_EXECUTION_ROLE_ARN__",
+  "taskRoleArn": "__TASK_ROLE_ARN__",
+  "volumes": [{ "name": "tmp" }],
+  "containerDefinitions": [
+    {
+      "name": "app",
+      "image": "<IMAGE1_NAME>",
+      "essential": true,
+      "portMappings": [{ "containerPort": 8080, "protocol": "tcp" }],
+      "environment": [
+        { "name": "APP_VERSION", "value": "__APP_VERSION__" },
+        { "name": "APP_COLOR", "value": "__APP_COLOR__" }
+      ],
+      "command": [
+        "/bin/sh",
+        "-c",
+        "printf '%s\\n' 'worker_processes auto; pid /tmp/nginx.pid; error_log /dev/stderr warn; events { worker_connections 1024; }' 'http { client_body_temp_path /tmp/cb; proxy_temp_path /tmp/p; fastcgi_temp_path /tmp/f; uwsgi_temp_path /tmp/u; scgi_temp_path /tmp/s; access_log /dev/stdout; default_type application/json;' 'server { listen 8080; location = /health { access_log off; return 200 \"{\\\"status\\\":\\\"ok\\\",\\\"version\\\":\\\"__V__\\\"}\"; } location / { return 200 \"{\\\"version\\\":\\\"__V__\\\",\\\"color\\\":\\\"__C__\\\",\\\"task\\\":\\\"$hostname\\\"}\"; } } }' > /tmp/nginx.conf && sed -i \"s|__V__|$APP_VERSION|g; s|__C__|$APP_COLOR|g\" /tmp/nginx.conf && exec nginx -c /tmp/nginx.conf -g 'daemon off;'"
+      ],
+      "readonlyRootFilesystem": true,
+      "mountPoints": [{ "sourceVolume": "tmp", "containerPath": "/tmp", "readOnly": false }],
+      "linuxParameters": { "initProcessEnabled": true },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/health || exit 1"],
+        "interval": 15,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 10
+      },
+      "stopTimeout": 30,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "__LOG_GROUP__",
+          "awslogs-region": "__AWS_REGION__",
+          "awslogs-stream-prefix": "app"
+        }
+      }
+    }
+  ],
+  "tags": [
+    { "key": "Project", "value": "__PROJECT_NAME__" },
+    { "key": "Environment", "value": "__ENVIRONMENT__" },
+    { "key": "Pattern", "value": "23-ci-cd-pipeline" },
+    { "key": "ManagedBy", "value": "codepipeline" }
+  ]
+}

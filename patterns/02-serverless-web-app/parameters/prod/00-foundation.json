@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "UserPoolTier", "ParameterValue": "PLUS" },
+  { "ParameterKey": "CallbackUrls", "ParameterValue": "https://app.example.com/,https://app.example.com/callback" },
+  { "ParameterKey": "LogoutUrls", "ParameterValue": "https://app.example.com/" },
+  { "ParameterKey": "CreateHostedUiDomain", "ParameterValue": "true" }
+]

@@ -1,0 +1,656 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 28 Generative AI with RAG on Amazon Bedrock | Layer 10 - knowledge base.
+  Amazon Bedrock Knowledge Base (vector, Titan Text Embeddings V2) on the S3 Vectors index, an S3
+  data source with a selectable chunking strategy, a least-privilege service role, an ingestion
+  Lambda triggered by S3 object events (with a concurrency guard) and by a catch-up schedule,
+  knowledge base ingestion logs with metric filters for failed jobs/documents, and a Bedrock
+  Guardrail (content filters, denied topics, PII handling, word filters, contextual grounding)
+  published as an immutable version.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Knowledge base }
+        Parameters: [EmbeddingModelId, DocumentPrefix, ChunkingStrategy, ChunkMaxTokens, ChunkOverlapPercentage, SyncScheduleExpression]
+      - Label: { default: Guardrail }
+        Parameters: [GroundingThreshold, RelevanceThreshold, GuardrailRevision]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    Description: >-
+      Embedding model id. Titan Text Embeddings V2 (1024/512/256 dimensions, 8k tokens input, ~USD
+      0.00002 per 1k tokens) is the default; cohere.embed-multilingual-v3 (1024) for many languages.
+      Must be enabled under Model access in the Bedrock console and match EmbeddingDimensions in layer 00.
+  DocumentPrefix:
+    Type: String
+    Default: ''
+    Description: Optional key prefix inside the documents bucket to index (for example knowledge/). Empty = whole bucket.
+  ChunkingStrategy:
+    Type: String
+    Default: FIXED_SIZE
+    AllowedValues: [FIXED_SIZE, HIERARCHICAL, SEMANTIC, NONE]
+    Description: >-
+      How documents are split before embedding. FIXED_SIZE = N tokens with overlap (predictable, cheap).
+      HIERARCHICAL = small child chunks for matching, large parent chunks returned to the model (better
+      context). SEMANTIC = split where meaning changes (uses an embedding model at ingestion, costs
+      more). NONE = one chunk per document (only for short documents). Cannot be changed later: replace
+      the data source and re-sync.
+  ChunkMaxTokens:
+    Type: Number
+    Default: 300
+    MinValue: 20
+    MaxValue: 8192
+    Description: FIXED_SIZE and SEMANTIC only. 300 tokens (~1,200 characters) balances precision of retrieval and context per chunk.
+  ChunkOverlapPercentage:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    MaxValue: 99
+    Description: FIXED_SIZE only. Overlap keeps sentences that straddle a boundary retrievable from both chunks.
+  SyncScheduleExpression:
+    Type: String
+    Default: rate(6 hours)
+    Description: Catch-up sync schedule. Uploads that arrive while a job is already running are picked up here.
+  GroundingThreshold:
+    Type: Number
+    Default: 0.6
+    MinValue: 0
+    MaxValue: 1
+    Description: Contextual grounding - block answers whose grounding score in the retrieved chunks is below this (0 = off, 0.99 = very strict).
+  RelevanceThreshold:
+    Type: Number
+    Default: 0.5
+    MinValue: 0
+    MaxValue: 1
+    Description: Contextual grounding - block answers not relevant to the question below this score.
+  GuardrailRevision:
+    Type: String
+    Default: '1'
+    Description: Bump to publish a new immutable guardrail version after changing the guardrail (versions are what the API layer pins).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasPrefix: !Not [!Equals [!Ref DocumentPrefix, '']]
+  ChunkFixed: !Equals [!Ref ChunkingStrategy, FIXED_SIZE]
+  ChunkHierarchical: !Equals [!Ref ChunkingStrategy, HIERARCHICAL]
+  ChunkSemantic: !Equals [!Ref ChunkingStrategy, SEMANTIC]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Service role assumed by Bedrock Knowledge Bases (the trust policy pins it to knowledge bases
+  # of this account and Region). It can: read the documents bucket, call the embedding model,
+  # read/write the vector index, and use the pattern's key (documents are SSE-KMS, vectors are
+  # SSE-KMS, transient ingestion data is SSE-KMS). Nothing else.
+  # ---------------------------------------------------------------------------
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-knowledge-base'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*'
+      Policies:
+        - PolicyName: knowledge-base
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: EmbedWithTitan
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}'
+              - Sid: ListModels   # required by the service when validating the embedding model; list calls have no resource scope
+                Effect: Allow
+                Action: [bedrock:ListFoundationModels, bedrock:ListCustomModels]
+                Resource: '*'
+              - Sid: ListDocuments
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DocumentsBucketArn'
+                Condition:
+                  StringEquals: { 'aws:ResourceAccount': !Ref AWS::AccountId }
+              - Sid: ReadDocuments
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - '${BucketArn}/*'
+                  - BucketArn:
+                      Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DocumentsBucketArn'
+                Condition:
+                  StringEquals: { 'aws:ResourceAccount': !Ref AWS::AccountId }
+              - Sid: VectorIndexReadWrite
+                Effect: Allow
+                Action:
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:DeleteVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:GetIndex
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VectorIndexArn'
+              # One statement, three uses of the same key: decrypt documents (via S3), encrypt and
+              # decrypt vectors (via S3 Vectors) and transient ingestion data (Bedrock). No
+              # kms:ViaService condition because the three services differ; the key ARN is the scope.
+              - Sid: UsePatternKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The knowledge base: "given a question, return the most similar chunks". Bedrock embeds each
+  # chunk with the embedding model at ingestion, stores vector + text in the index, and at query
+  # time embeds the question with the same model and runs a nearest-neighbour search.
+  # ---------------------------------------------------------------------------
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-kb'
+      Description: !Sub '${ProjectName} ${Environment} document knowledge base (app-patterns-on-aws 28)'
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}'
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EmbeddingDimensions'
+              EmbeddingDataType: FLOAT32   # S3 Vectors does not store binary embeddings
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          IndexArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VectorIndexArn'
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 28-genai-rag-bedrock
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Data source: where the documents come from and how they are chunked. Chunking is the single
+  # most influential retrieval setting: too small and chunks lose context, too large and the
+  # relevant sentence is diluted by its neighbours (and costs more tokens per answer).
+  # ---------------------------------------------------------------------------
+  DataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !Ref KnowledgeBase
+      Name: !Sub '${ProjectName}-${Environment}-documents'
+      Description: Documents bucket (S3)
+      # DELETE removes vectors when the data source is deleted (clean dev teardown); RETAIN keeps
+      # them in prod so an accidental stack deletion does not erase weeks of ingestion.
+      DataDeletionPolicy: !If [IsProd, RETAIN, DELETE]
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DocumentsBucketArn'
+          BucketOwnerAccountId: !Ref AWS::AccountId
+          InclusionPrefixes: !If [HasPrefix, [!Ref DocumentPrefix], !Ref AWS::NoValue]
+      # Intermediate data produced while parsing/chunking is encrypted with the pattern's key.
+      ServerSideEncryptionConfiguration:
+        KmsKeyArn:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      VectorIngestionConfiguration:
+        ChunkingConfiguration: !If
+          - ChunkFixed
+          - ChunkingStrategy: FIXED_SIZE
+            FixedSizeChunkingConfiguration:
+              MaxTokens: !Ref ChunkMaxTokens
+              OverlapPercentage: !Ref ChunkOverlapPercentage
+          - !If
+            - ChunkHierarchical
+            # Parent chunks (1,500 tokens) are what the model reads; child chunks (300) are what is
+            # embedded and matched. With S3 Vectors keep parents moderate: parent text travels as
+            # non-filterable metadata and very large parents can exceed the per-vector metadata limit.
+            - ChunkingStrategy: HIERARCHICAL
+              HierarchicalChunkingConfiguration:
+                LevelConfigurations:
+                  - MaxTokens: 1500
+                  - MaxTokens: 300
+                OverlapTokens: 60
+            - !If
+              - ChunkSemantic
+              # Splits where the embedding of consecutive sentences changes sharply (95th percentile).
+              - ChunkingStrategy: SEMANTIC
+                SemanticChunkingConfiguration:
+                  MaxTokens: !Ref ChunkMaxTokens
+                  BufferSize: 1
+                  BreakpointPercentileThreshold: 95
+              - ChunkingStrategy: NONE
+        # Not enabled (cost): ParsingConfiguration with a foundation model or Bedrock Data
+        # Automation extracts text from tables, charts and scanned pages; see README.
+
+  # ---------------------------------------------------------------------------
+  # Ingestion trigger. Uploads/deletes in the bucket become EventBridge events; the function
+  # starts an ingestion job (an incremental sync: only new/changed/deleted objects are processed).
+  # Guard rails against a burst of 500 uploads starting 500 jobs: reserved concurrency of 1
+  # serialises invocations, the function skips when a job is already running, and a scheduled
+  # catch-up sync picks up anything that arrived while a job was crawling.
+  # ---------------------------------------------------------------------------
+  IngestionFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/genai-rag/kb-ingestion'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  IngestionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-kb-ingestion-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  IngestionDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref IngestionDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeRules
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt IngestionDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn':
+                  - !GetAtt DocumentEventsRule.Arn
+                  - !GetAtt ScheduledSyncRule.Arn
+
+  IngestionFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-kb-ingestion'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: kb-ingestion
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt IngestionFunctionLogGroup.Arn
+              - Sid: ManageIngestionJobs
+                Effect: Allow
+                Action:
+                  - bedrock:StartIngestionJob
+                  - bedrock:ListIngestionJobs
+                  - bedrock:GetIngestionJob
+                Resource: !GetAtt KnowledgeBase.KnowledgeBaseArn
+              - Sid: SendToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngestionDeadLetterQueue.Arn
+              - Sid: UseKeyViaSqs
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  IngestionFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-kb-ingestion'
+      Description: Starts Bedrock Knowledge Base ingestion jobs on document changes - app-patterns-on-aws 28
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      ReservedConcurrentExecutions: 1     # serialise: one StartIngestionJob decision at a time
+      Role: !GetAtt IngestionFunctionRole.Arn
+      # Text format on purpose: the function prints Embedded Metric Format lines that must reach
+      # the log group unwrapped to become metrics.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref IngestionFunctionLogGroup
+      DeadLetterConfig:
+        TargetArn: !GetAtt IngestionDeadLetterQueue.Arn
+      Environment:
+        Variables:
+          KB_ID: !Ref KnowledgeBase
+          DS_ID: !GetAtt DataSource.DataSourceId
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+      Code:
+        ZipFile: |
+          import json, logging, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          AGENT = boto3.client("bedrock-agent")
+          KB_ID, DS_ID = os.environ["KB_ID"], os.environ["DS_ID"]
+          NAMESPACE = os.environ["METRIC_NAMESPACE"]
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def emf(**values):
+              # Embedded Metric Format: this one log line becomes custom metrics, no API call needed.
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000),
+                                         "CloudWatchMetrics": [{"Namespace": NAMESPACE, "Dimensions": [["Service"]],
+                                                                "Metrics": [{"Name": k, "Unit": "Count"} for k in values]}]},
+                                "Service": "kb-ingestion", **values}))
+
+
+          def running_job():
+              r = AGENT.list_ingestion_jobs(knowledgeBaseId=KB_ID, dataSourceId=DS_ID, maxResults=1,
+                                            filters=[{"attribute": "STATUS", "operator": "EQ",
+                                                      "values": ["STARTING", "IN_PROGRESS"]}])
+              return (r.get("ingestionJobSummaries") or [None])[0]
+
+
+          def handler(event, context):
+              trigger = event.get("source", "schedule")                  # aws.s3 or schedule
+              key = ((event.get("detail") or {}).get("object") or {}).get("key")
+              job = running_job()
+              if job:
+                  # A running job crawls the whole prefix, so it already covers objects present when it
+                  # started; anything uploaded after that is caught by the scheduled catch-up sync.
+                  log.info(json.dumps({"event": "skipped", "runningJob": job["ingestionJobId"], "trigger": trigger, "key": key}))
+                  emf(IngestionJobsSkipped=1)
+                  return {"status": "skipped", "runningJob": job["ingestionJobId"]}
+              try:
+                  r = AGENT.start_ingestion_job(knowledgeBaseId=KB_ID, dataSourceId=DS_ID,
+                                                description=f"trigger={trigger} key={key}"[:200])
+              except ClientError as e:
+                  if e.response["Error"]["Code"] == "ConflictException":   # lost a race with another starter
+                      emf(IngestionJobsSkipped=1)
+                      return {"status": "skipped", "reason": "conflict"}
+                  emf(IngestionJobStartErrors=1)
+                  raise
+              job_id = r["ingestionJob"]["ingestionJobId"]
+              log.info(json.dumps({"event": "started", "jobId": job_id, "trigger": trigger, "key": key}))
+              emf(IngestionJobsStarted=1)
+              return {"status": "started", "jobId": job_id}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 28-genai-rag-bedrock }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # S3 -> EventBridge -> Lambda. Filtering on the bucket (and prefix) happens in the rule, so
+  # unrelated buckets in the account never invoke the function.
+  DocumentEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-kb-document-events'
+      Description: Start a knowledge base sync when documents are added, replaced or deleted
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created, Object Deleted]
+        detail:
+          bucket:
+            name:
+              - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DocumentsBucketName'
+          object: !If
+            - HasPrefix
+            - key:
+                - prefix: !Ref DocumentPrefix
+            - !Ref AWS::NoValue
+      Targets:
+        - Id: kb-ingestion
+          Arn: !GetAtt IngestionFunction.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 4
+            MaximumEventAgeInSeconds: 3600
+          DeadLetterConfig:
+            Arn: !GetAtt IngestionDeadLetterQueue.Arn
+  DocumentEventsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IngestionFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DocumentEventsRule.Arn
+
+  # Catch-up sync: incremental, so it costs almost nothing when there is nothing new.
+  ScheduledSyncRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-kb-scheduled-sync'
+      Description: Periodic incremental sync of the knowledge base data source
+      State: ENABLED
+      ScheduleExpression: !Ref SyncScheduleExpression
+      Targets:
+        - Id: kb-ingestion
+          Arn: !GetAtt IngestionFunction.Arn
+          Input: '{"source": "schedule"}'
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+            MaximumEventAgeInSeconds: 1800
+          DeadLetterConfig:
+            Arn: !GetAtt IngestionDeadLetterQueue.Arn
+  ScheduledSyncPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IngestionFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduledSyncRule.Arn
+
+  # ---------------------------------------------------------------------------
+  # Knowledge base ingestion logs (vended logs). One JSON line per job status change and per
+  # document status change (EMBEDDING_FAILED, INDEXED, RESOURCE_IGNORED...). Bedrock does not
+  # publish ingestion job events to EventBridge (only model customisation and batch inference
+  # jobs), so metric filters on these logs are how layer 30 alarms on failed syncs.
+  # ---------------------------------------------------------------------------
+  KnowledgeBaseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/genai-rag/knowledge-base'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KnowledgeBaseLogDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-knowledge-base'
+      LogType: APPLICATION_LOGS
+      ResourceArn: !GetAtt KnowledgeBase.KnowledgeBaseArn
+  KnowledgeBaseLogDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-knowledge-base-logs'
+      DestinationResourceArn: !GetAtt KnowledgeBaseLogGroup.Arn
+      OutputFormat: json
+  KnowledgeBaseLogDelivery:
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Ref KnowledgeBaseLogDeliverySource
+      DeliveryDestinationArn: !GetAtt KnowledgeBaseLogDeliveryDestination.Arn
+
+  IngestionJobsFailedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref KnowledgeBaseLogGroup
+      FilterName: kb-ingestion-jobs-failed
+      FilterPattern: '{ $.event.ingestion_job_status = "FAILED" }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: KbIngestionJobsFailed
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+  DocumentsFailedMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref KnowledgeBaseLogGroup
+      FilterName: kb-documents-failed
+      FilterPattern: '{ ($.event.status = "EMBEDDING_FAILED") || ($.event.status = "INDEXING_FAILED") || ($.event.status = "DELETION_FAILED") || ($.event.status = "FAILED") }'
+      MetricTransformations:
+        - MetricNamespace: !Sub '${ProjectName}/${Environment}'
+          MetricName: KbDocumentsFailed
+          MetricValue: '1'
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------------------------------------------------------------------------
+  # Guardrail: policy enforced on the user's question (input) and on the model's answer (output),
+  # independently of the model. Applied by the API layer through RetrieveAndGenerate. Contextual
+  # grounding is the RAG-specific part: an answer that is not supported by the retrieved chunks
+  # (a hallucination) or not relevant to the question is blocked.
+  # ---------------------------------------------------------------------------
+  Guardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-guardrail'
+      Description: Content, topic, PII, word and grounding policies for the document assistant
+      BlockedInputMessaging: Sorry, I can only help with questions about our documentation. That request was blocked by our content policy.
+      BlockedOutputsMessaging: Sorry, I cannot provide that answer because it did not pass our content and grounding checks.
+      ContentPolicyConfig:
+        FiltersConfig:
+          - { Type: SEXUAL, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: VIOLENCE, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: HATE, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: INSULTS, InputStrength: HIGH, OutputStrength: HIGH }
+          - { Type: MISCONDUCT, InputStrength: MEDIUM, OutputStrength: MEDIUM }
+          # Prompt attacks (jailbreaks, "ignore your instructions") are detected on input only.
+          - { Type: PROMPT_ATTACK, InputStrength: HIGH, OutputStrength: NONE }
+      TopicPolicyConfig:
+        TopicsConfig:
+          - Name: FinancialAdvice
+            Type: DENY
+            Definition: Requests for personalised investment, tax or financial planning advice, including recommendations to buy, sell or hold specific financial products.
+            Examples:
+              - Should I move my savings into cryptocurrency?
+              - Which stocks should I buy this month?
+          - Name: LegalAdvice
+            Type: DENY
+            Definition: Requests for legal opinions or advice on a specific personal or business legal situation, as opposed to explaining what a company policy document says.
+            Examples:
+              - Can I sue my landlord for this?
+              - Is this contract clause enforceable in my case?
+      WordPolicyConfig:
+        ManagedWordListsConfig:
+          - Type: PROFANITY
+        # Custom words: the usual use is internal code names that must never leak into answers.
+        WordsConfig:
+          - Text: project-nightingale
+          - Text: codename-aurora
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          # ANONYMIZE replaces the value with a tag ({EMAIL}) so the answer stays useful;
+          # BLOCK refuses the whole request/response for data that must never pass through.
+          - { Type: EMAIL, Action: ANONYMIZE }
+          - { Type: PHONE, Action: ANONYMIZE }
+          - { Type: US_SOCIAL_SECURITY_NUMBER, Action: BLOCK }
+          - { Type: CREDIT_DEBIT_CARD_NUMBER, Action: BLOCK }
+          - { Type: AWS_ACCESS_KEY, Action: BLOCK }
+          - { Type: AWS_SECRET_KEY, Action: BLOCK }
+          - { Type: PASSWORD, Action: BLOCK }
+        RegexesConfig:
+          - Name: employee-id
+            Description: Internal employee identifiers (EMP-123456)
+            Pattern: 'EMP-[0-9]{6}'
+            Action: ANONYMIZE
+      ContextualGroundingPolicyConfig:
+        FiltersConfig:
+          - { Type: GROUNDING, Threshold: !Ref GroundingThreshold }
+          - { Type: RELEVANCE, Threshold: !Ref RelevanceThreshold }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 28-genai-rag-bedrock }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Versions are immutable snapshots; the API pins a version so a guardrail edit (DRAFT) never
+  # changes production behaviour until you publish and redeploy. Description is create-only:
+  # changing GuardrailRevision publishes a new version.
+  GuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt Guardrail.GuardrailId
+      Description: !Sub 'revision ${GuardrailRevision}'
+
+Outputs:
+  KnowledgeBaseId:
+    Value: !Ref KnowledgeBase
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KnowledgeBaseId'
+  KnowledgeBaseArn:
+    Value: !GetAtt KnowledgeBase.KnowledgeBaseArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KnowledgeBaseArn'
+  DataSourceId:
+    Description: aws bedrock-agent start-ingestion-job --knowledge-base-id <kb> --data-source-id <this>
+    Value: !GetAtt DataSource.DataSourceId
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataSourceId'
+  KnowledgeBaseRoleArn:
+    Value: !GetAtt KnowledgeBaseRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KnowledgeBaseRoleArn'
+  GuardrailId:
+    Value: !GetAtt Guardrail.GuardrailId
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GuardrailId'
+  GuardrailArn:
+    Value: !GetAtt Guardrail.GuardrailArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GuardrailArn'
+  GuardrailVersion:
+    Description: Published version the API layer applies (DRAFT is never used at runtime)
+    Value: !GetAtt GuardrailVersion.Version
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GuardrailVersion'
+  IngestionFunctionName:
+    Value: !Ref IngestionFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KbIngestionFunctionName'
+  IngestionDeadLetterQueueName:
+    Value: !GetAtt IngestionDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KbIngestionDlqName'
+  KnowledgeBaseLogGroupName:
+    Value: !Ref KnowledgeBaseLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KbLogGroupName'

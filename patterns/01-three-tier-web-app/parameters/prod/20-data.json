@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "DbInstanceClassProd", "ParameterValue": "db.r7g.large" },
+  { "ParameterKey": "DbAllocatedStorageGb", "ParameterValue": "100" },
+  { "ParameterKey": "CacheNodeTypeProd", "ParameterValue": "cache.r7g.large" }
+]

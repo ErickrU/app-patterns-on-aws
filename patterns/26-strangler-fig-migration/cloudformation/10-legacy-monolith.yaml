@@ -1,0 +1,875 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (snapshot in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 26 Strangler fig migration | Layer 10 - legacy monolith.
+  The system being strangled: internet-facing ALB with a single HTTP listener whose default
+  action forwards everything to an Auto Scaling group of EC2 instances (nginx standing in for
+  the monolith, answering JSON on /legacy, /api/orders and /api/customers) and an RDS for MySQL
+  8.0 instance with binary logging configured for change data capture. Layer 30 adds weighted
+  listener rules that move routes to the new service; layer 40 replicates the data with DMS.
+
+# ---------------------------------------------------------------------------------------------
+# POST-DEPLOY MANUAL STEPS (README author: these belong in the "Deployment" section)
+#
+# 1. Binary log retention. RDS for MySQL purges binary logs as soon as they are in the automated
+#    backup, which is too aggressive for a DMS CDC task that starts later or falls behind. There
+#    is no CloudFormation property for this; connect from a monolith instance with Session
+#    Manager (`aws ssm start-session --target <instance-id>`), read the credentials from the
+#    secret exported as DbSecretArn, then run:
+#      mysql -h <DbEndpointAddress> -u admin_user -p <DbName>
+#      CALL mysql.rds_set_configuration('binlog retention hours', 24);
+#      CALL mysql.rds_show_configuration;
+#    24 hours is enough for a lab; production migrations usually keep 48-72 hours so a DMS task
+#    can be restarted after a weekend incident without a new full load.
+#
+# 2. Seed the legacy schema (customers, orders tables and a few rows) so the DMS full load in
+#    layer 40 has something to copy and the CDC phase has something to replicate.
+#
+# 3. prod only: pick a DbInstanceClass of at least db.t3.medium (or db.m6g.large). Performance
+#    Insights is skipped automatically on *.micro and *.small classes because RDS does not
+#    support it there; the default db.t3.small is sized for dev/staging.
+# ---------------------------------------------------------------------------------------------
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Monolith compute }
+        Parameters: [LatestAmiId, InstanceType, DesiredCapacity]
+      - Label: { default: Monolith database }
+        Parameters: [DbInstanceClass, DbEngineVersion, DbName]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LatestAmiId:
+    # Resolved at deploy time from the public SSM parameter, so every deployment gets the latest
+    # patched Amazon Linux 2023 image without editing the template.
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: SSM parameter path of the AMI (x86_64 Amazon Linux 2023).
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for the monolith instances (x86_64 to match the AMI parameter).
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+    Description: Number of monolith instances. Two gives one per AZ.
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.small
+    Description: >-
+      RDS instance class. db.t3.small supports Multi-AZ and MySQL 8.0 at the lowest price;
+      use db.t3.medium or larger in prod so Performance Insights can be enabled.
+  DbEngineVersion:
+    Type: String
+    Default: '8.0'
+    Description: MySQL major version. RDS picks the latest minor version and auto-upgrades minors.
+  DbName:
+    Type: String
+    Default: legacy
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,63}$'
+    Description: Initial database (schema) name of the monolith.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  # RDS rejects Performance Insights on the smallest burstable classes (db.*.micro, db.*.small),
+  # so it is only enabled when prod AND the class supports it. The class name is split on '.'
+  # and the third token (the size) is checked.
+  DbClassSupportsPi: !Not
+    - !Or
+      - !Equals [!Select [2, !Split ['.', !Ref DbInstanceClass]], micro]
+      - !Equals [!Select [2, !Split ['.', !Ref DbInstanceClass]], small]
+  EnablePi: !And [!Condition IsProd, !Condition DbClassSupportsPi]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the whole pattern (RDS storage, the RDS-managed secret,
+  # EBS volumes, SNS, CloudWatch Logs, and later the DynamoDB table and DMS storage). A CMK
+  # gives key rotation, a CloudTrail audit trail and the ability to revoke access.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} strangler fig data encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (this account and region only).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS and CloudWatch Alarms publish encrypted messages to the alarm topic.
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+          # EBS volumes launched by the Auto Scaling group are encrypted with this key. The
+          # Auto Scaling service-linked role cannot receive permissions through IAM policies, and
+          # naming it here would fail on accounts where it does not exist yet, so the grant is
+          # expressed the way the AWS-managed aws/ebs key does it: any principal of THIS account,
+          # but only when EC2/EBS makes the call on its behalf (kms:ViaService).
+          - Sid: AllowEbsUseOnBehalfOfAccountPrincipals
+            Effect: Allow
+            Principal: { AWS: '*' }
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'kms:CallerAccount': !Ref AWS::AccountId
+                'kms:ViaService': !Sub 'ec2.${AWS::Region}.amazonaws.com'
+          - Sid: AllowEbsGrantsOnBehalfOfAccountPrincipals
+            Effect: Allow
+            Principal: { AWS: '*' }
+            Action:
+              - kms:CreateGrant
+              - kms:ListGrants
+              - kms:RevokeGrant
+            Resource: '*'
+            Condition:
+              Bool: { 'kms:GrantIsForAWSResource': 'true' }
+              StringEquals:
+                'kms:CallerAccount': !Ref AWS::AccountId
+                'kms:ViaService': !Sub 'ec2.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-strangler-fig'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm of the pattern (layer 50) publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+
+  # ---------------------------------------------------------------------------
+  # Log group for the monolith instances (nginx access/error logs, user-data log).
+  # ---------------------------------------------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/strangler-fig/monolith'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Security groups: each tier only accepts traffic from the tier in front of it. Referencing
+  # security groups (not CIDRs) means the rules follow the instances as they scale.
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-alb-sg'
+      GroupDescription: Internet-facing ALB shared by the monolith and the new service - HTTP/HTTPS from anywhere
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from the internet (lab listener)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS from the internet (for an optional TLS listener added with a certificate)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-alb-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+  # Egress rule is a separate resource so it can reference InstanceSecurityGroup without a cycle.
+  # Lambda targets (layer 30) are reached through the ALB service network, not through this SG.
+  AlbToInstanceEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      DestinationSecurityGroupId: !Ref InstanceSecurityGroup
+      Description: ALB to monolith instances only
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-monolith-sg'
+      GroupDescription: Monolith instances - HTTP only from the ALB, no SSH (Session Manager)
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: HTTP from the ALB
+      SecurityGroupEgress:
+        # Outbound HTTPS for OS packages, CloudWatch agent, cfn-signal and the SSM / Secrets Manager
+        # interface endpoints; HTTP for the dnf repositories.
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS APIs and package repositories
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP to package repositories
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-monolith-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+  InstanceToDbEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref InstanceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref DbSecurityGroup
+      Description: MySQL to the monolith database
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-legacy-db-sg'
+      GroupDescription: Monolith database - MySQL from the monolith instances and from the VPC (DMS)
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref InstanceSecurityGroup
+          Description: MySQL from the monolith instances
+        # The DMS replication instance (layer 40) reads the binary log of this database. Its
+        # security group does not exist when this layer is deployed, so the rule is scoped to the
+        # VPC CIDR and port 3306. Tighten it to the DMS security group once layer 40 is deployed
+        # if the migration runs for a long time.
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcCidr'
+          Description: MySQL from inside the VPC for the DMS replication instance (layer 40)
+      SecurityGroupEgress:
+        # Databases initiate no outbound connections; a deny-all egress rule is expressed by
+        # allowing only an unroutable loopback destination (CloudFormation needs at least one rule
+        # to override the default allow-all).
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: No outbound traffic
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-legacy-db-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Application Load Balancer: the single front door of the strangler fig. Today its default
+  # action sends 100% of traffic to the monolith. Layer 30 adds listener rules with weighted
+  # target groups per route (for example /api/orders 90% monolith / 10% new service) and moves
+  # the weights until the monolith target group receives nothing.
+  # ---------------------------------------------------------------------------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-alb'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnetIds'
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: routing.http.x_amzn_tls_version_and_cipher_suite.enabled, Value: 'true' }
+        - { Key: deletion_protection.enabled, Value: !If [IsProd, 'true', 'false'] }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  LegacyTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-legacy'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      TargetType: instance
+      Protocol: HTTP
+      Port: 80
+      ProtocolVersion: HTTP1
+      # Health checks: an instance is pulled out after 3 failures (45s) and added back after 2 successes.
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /legacy
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        # Connection draining: in-flight requests get 30s to finish before an instance is removed.
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+        # The monolith keeps sessions in memory (that is part of why it is being replaced), so a
+        # returning user must land on the same instance. The cutover layer also relies on target
+        # group stickiness so one user does not flip between monolith and new service mid-session.
+        - { Key: stickiness.enabled, Value: 'true' }
+        - { Key: stickiness.type, Value: lb_cookie }
+        - { Key: stickiness.lb_cookie.duration_seconds, Value: '86400' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # HTTP :80. Default action = monolith. Layer 30 attaches path-based rules with weighted
+  # forward actions to this listener (hence the exported ARN); the default action is never
+  # changed, it is simply reached by fewer and fewer paths.
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref LegacyTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # IAM for the instances: SSM Session Manager (no SSH), CloudWatch agent, read the DB secret.
+  # ---------------------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+      Policies:
+        - PolicyName: monolith-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDatabaseSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt DbInstance.MasterUserSecret.SecretArn
+              - Sid: DecryptSecretWithPatternKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt KmsKey.Arn
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------------------------------------------------------------------------
+  # Launch template: the "golden" definition of a monolith instance. nginx stands in for the
+  # monolith and answers JSON on every route so the README can prove, header by header, which
+  # system served a request (X-Served-By: monolith vs the new service).
+  # ---------------------------------------------------------------------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-monolith'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds: [!Ref InstanceSecurityGroup]
+        # IMDSv2 only: blocks the SSRF-to-credentials attack path (SEC 6). No key pair: access is
+        # through Session Manager.
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        Monitoring:
+          Enabled: !If [IsProd, true, false]   # 1-minute EC2 metrics in prod
+        EbsOptimized: true
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              KmsKeyId: !GetAtt KmsKey.Arn
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-monolith' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Pattern, Value: 26-strangler-fig-migration }
+              - { Key: ManagedBy, Value: cloudformation }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-monolith' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Pattern, Value: 26-strangler-fig-migration }
+              - { Key: ManagedBy, Value: cloudformation }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -uxo pipefail
+              exec > >(tee /var/log/user-data.log | logger -t user-data) 2>&1
+
+              dnf install -y nginx amazon-cloudwatch-agent aws-cfn-bootstrap mariadb105 jq
+
+              # --- instance identity (IMDSv2 only; IMDSv1 is disabled in the launch template) ---
+              TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+              INSTANCE_ID=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+              AZ=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+
+              # --- runtime configuration the real monolith would read ---------------------------
+              cat > /etc/app.env <<ENV
+              DB_HOST=${DbEndpoint}
+              DB_PORT=${DbPort}
+              DB_NAME=${DbName}
+              DB_SECRET_ARN=${DbSecretArn}
+              ENV
+              chmod 640 /etc/app.env
+
+              # --- database connectivity check (non-fatal; the result is surfaced in /health) ----
+              # Tracing is switched off around the secret so the password never reaches the logs.
+              DB_STATUS=unreachable
+              set +x
+              SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DbSecretArn} --query SecretString --output text 2>/dev/null || echo '{}')
+              DB_USER=$(echo "$SECRET" | jq -r .username)
+              DB_PASS=$(echo "$SECRET" | jq -r .password)
+              if mysql --ssl --connect-timeout=5 -h ${DbEndpoint} -P ${DbPort} -u "$DB_USER" -p"$DB_PASS" -e 'SELECT 1' >/dev/null 2>&1; then
+                DB_STATUS=ok
+              fi
+              unset DB_PASS SECRET
+              set -x
+
+              # --- the "monolith": nginx answering JSON for every route the ALB still sends here --
+              # $request_uri is escaped so nginx (not bash) expands it; $INSTANCE_ID, $AZ and
+              # $DB_STATUS are expanded now, at boot.
+              cat > /etc/nginx/default.d/monolith.conf <<NGINX
+              # Strangler fig: everything the ALB still routes here is answered by the monolith.
+              add_header X-Served-By monolith always;
+              add_header Cache-Control no-store always;
+
+              location = /health {
+                  access_log off;
+                  default_type application/json;
+                  return 200 '{"status":"ok","source":"monolith","instance":"$INSTANCE_ID","db":"$DB_STATUS"}';
+              }
+              location = /legacy {
+                  default_type application/json;
+                  return 200 '{"source":"monolith","path":"\$request_uri","instance":"$INSTANCE_ID","az":"$AZ"}';
+              }
+              location /api/orders {
+                  default_type application/json;
+                  return 200 '{"source":"monolith","path":"\$request_uri","instance":"$INSTANCE_ID","az":"$AZ"}';
+              }
+              location /api/customers {
+                  default_type application/json;
+                  return 200 '{"source":"monolith","path":"\$request_uri","instance":"$INSTANCE_ID","az":"$AZ"}';
+              }
+              # Catch-all: routes that have not been migrated yet stay with the monolith.
+              location / {
+                  default_type application/json;
+                  return 200 '{"source":"monolith","path":"\$request_uri","instance":"$INSTANCE_ID","az":"$AZ"}';
+              }
+              NGINX
+              nginx -t
+              systemctl enable --now nginx
+
+              # --- CloudWatch agent: memory/disk metrics + nginx logs -----------------------------
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWA
+              {
+                "agent": { "metrics_collection_interval": 60 },
+                "metrics": {
+                  "namespace": "${ProjectName}/${Environment}",
+                  "append_dimensions": { "AutoScalingGroupName": "\${!aws:AutoScalingGroupName}" },
+                  "aggregation_dimensions": [["AutoScalingGroupName"]],
+                  "metrics_collected": {
+                    "mem": { "measurement": ["mem_used_percent"] },
+                    "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+                  }
+                },
+                "logs": {
+                  "logs_collected": { "files": { "collect_list": [
+                    { "file_path": "/var/log/nginx/access.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-access", "timezone": "UTC" },
+                    { "file_path": "/var/log/nginx/error.log",  "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-error",  "timezone": "UTC" },
+                    { "file_path": "/var/log/user-data.log",    "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/user-data",    "timezone": "UTC" }
+                  ] } }
+                }
+              }
+              CWA
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+              # --- tell CloudFormation this instance is ready (rolling updates wait for it) -------
+              curl -sf http://localhost/legacy
+              /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AutoScalingGroup --region ${AWS::Region}
+            - DbEndpoint: !GetAtt DbInstance.Endpoint.Address
+              DbPort: !GetAtt DbInstance.Endpoint.Port
+              DbSecretArn: !GetAtt DbInstance.MasterUserSecret.SecretArn
+
+  # ---------------------------------------------------------------------------
+  # Auto Scaling group: stateless-ish instances spread across both AZs, replaced when unhealthy.
+  # ---------------------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # Wait for each instance to run cfn-signal before considering the stack created/updated.
+    CreationPolicy:
+      ResourceSignal:
+        Count: !Ref DesiredCapacity
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: true
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-${Environment}-monolith-asg'
+      VPCZoneIdentifier:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: '1'
+      MaxSize: '4'
+      DesiredCapacity: !Ref DesiredCapacity
+      TargetGroupARNs: [!Ref LegacyTargetGroup]
+      # ELB health checks: an instance that fails /legacy is terminated and replaced, even if EC2 says it is fine.
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+      TerminationPolicies: [OldestLaunchTemplate, OldestInstance]
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-monolith', PropagateAtLaunch: true }
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: true }
+        - { Key: Environment, Value: !Ref Environment, PropagateAtLaunch: true }
+        - { Key: Pattern, Value: 26-strangler-fig-migration, PropagateAtLaunch: true }
+        - { Key: ManagedBy, Value: cloudformation, PropagateAtLaunch: true }
+
+  # Target tracking keeps average CPU near 60%: headroom for spikes without paying for idle capacity.
+  # As routes migrate to the new service the monolith scales itself down towards MinSize.
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60
+
+  # ---------------------------------------------------------------------------
+  # Monolith database: Amazon RDS for MySQL 8.0, the DMS source of layer 40.
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-legacy-db-subnets'
+      DBSubnetGroupDescription: Isolated data subnets for the monolith database
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # DMS change data capture reads the MySQL binary log, which must be row based, carry full row
+  # images and have checksums disabled (AWS DMS "using a MySQL-compatible database as a source"
+  # prerequisites). Binary logging itself is switched on by RDS as soon as automated backups
+  # are enabled (BackupRetentionPeriod >= 1). Retention of the binlogs is NOT a parameter: see
+  # the post-deploy steps at the top of this file (mysql.rds_set_configuration).
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub '${ProjectName}-${Environment}-legacy-mysql8-cdc'
+      Description: MySQL 8.0 with row-based binary logging for DMS change data capture
+      Family: mysql8.0
+      Parameters:
+        binlog_format: ROW
+        binlog_row_image: FULL
+        binlog_checksum: NONE
+        # Log queries slower than 1s so the slow query log export is useful, not noisy.
+        slow_query_log: '1'
+        long_query_time: '1'
+        log_output: FILE
+        # require_secure_transport is left at its default (off) on purpose: a legacy monolith
+        # rarely speaks TLS to its database, and DMS needs SslMode=require on its source endpoint
+        # before it can be switched on. Set it to '1' once every remaining client uses TLS.
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Enhanced Monitoring: OS-level metrics (per-process CPU, memory, file system) at 60s granularity.
+  DbMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: monitoring.rds.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  DbInstance:
+    Type: AWS::RDS::DBInstance
+    # Keep a final snapshot in prod; in dev just delete so cleanup is cheap and fast.
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-legacy-mysql'
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      DBName: !Ref DbName
+      # RDS creates and rotates the admin password in Secrets Manager (encrypted with the pattern
+      # key). No password ever passes through a template, a parameter file or a CI log.
+      MasterUsername: admin_user
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId: !Ref KmsKey
+      # Storage: gp3 gives a 3000 IOPS / 125 MiB/s baseline regardless of size.
+      StorageType: gp3
+      AllocatedStorage: 20
+      MaxAllocatedStorage: !If [IsProd, 200, 50]     # storage autoscaling ceiling
+      StorageEncrypted: true
+      KmsKeyId: !Ref KmsKey
+      # Availability: synchronous standby in another AZ in prod, automatic failover (~60-120s).
+      MultiAZ: !If [IsProd, true, false]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      PubliclyAccessible: false
+      DBParameterGroupName: !Ref DbParameterGroup
+      # Backups: automated backups are what enable the binary log that DMS reads, so the
+      # retention period is never 0. prod keeps a week for point-in-time recovery.
+      BackupRetentionPeriod: !If [IsProd, 7, 1]
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:30-sun:05:30
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: !If [IsProd, false, true]
+      DeletionProtection: !If [IsProd, true, false]
+      AutoMinorVersionUpgrade: true
+      # Observability: OS metrics, Performance Insights (prod, supported classes only), engine
+      # logs to CloudWatch Logs.
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: !If [EnablePi, true, false]
+      PerformanceInsightsRetentionPeriod: !If [EnablePi, 7, !Ref AWS::NoValue]
+      PerformanceInsightsKMSKeyId: !If [EnablePi, !Ref KmsKey, !Ref AWS::NoValue]
+      EnableCloudwatchLogsExports: [error, slowquery]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  AlbDnsName:
+    Description: Public DNS name of the shared load balancer
+    Value: !GetAtt Alb.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbArn:
+    Description: Full ARN of the load balancer
+    Value: !Ref Alb
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbArn'
+  AlbFullName:
+    Description: Dimension value (LoadBalancer) for AWS/ApplicationELB metrics
+    Value: !GetAtt Alb.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbSecurityGroupId'
+  HttpListenerArn:
+    Description: HTTP listener that layer 30 attaches weighted routing rules to
+    Value: !Ref HttpListener
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-HttpListenerArn'
+  LegacyTargetGroupArn:
+    Description: Target group of the monolith instances (one side of the weighted forward)
+    Value: !Ref LegacyTargetGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupArn'
+  LegacyTargetGroupFullName:
+    Description: Dimension value (TargetGroup) for AWS/ApplicationELB metrics
+    Value: !GetAtt LegacyTargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LegacyTargetGroupFullName'
+  InstanceSecurityGroupId:
+    Value: !Ref InstanceSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InstanceSecurityGroupId'
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AutoScalingGroupName'
+  MonolithLogGroupName:
+    Description: CloudWatch Logs group with nginx and user-data logs of the monolith instances
+    Value: !Ref AppLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MonolithLogGroupName'
+  DbEndpointAddress:
+    Description: Writer endpoint of the monolith MySQL instance (DMS source)
+    Value: !GetAtt DbInstance.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpointAddress'
+  DbEndpointPort:
+    Value: !GetAtt DbInstance.Endpoint.Port
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpointPort'
+  DbSecretArn:
+    Description: Secrets Manager secret (managed by RDS) with username/password
+    Value: !GetAtt DbInstance.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+  DbName:
+    Value: !Ref DbName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbName'
+  DbInstanceIdentifier:
+    Description: Instance identifier for AWS/RDS metrics and CLI commands
+    Value: !Ref DbInstance
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+  DbSecurityGroupId:
+    Value: !Ref DbSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecurityGroupId'
+  KmsKeyArn:
+    Description: Customer-managed key shared by every layer of the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Description: SNS topic every alarm of the pattern publishes to
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MonolithUrl:
+    Description: Direct URL of the monolith through the shared ALB
+    Value: !Sub 'http://${Alb.DNSName}/legacy'

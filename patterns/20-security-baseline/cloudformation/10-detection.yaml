@@ -1,0 +1,565 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 20 Security baseline | Layer 10 - detection.
+  Amazon GuardDuty (all protection plans), AWS Security Hub with the Foundational Security Best
+  Practices and CIS 3.0 standards, IAM Access Analyzer (external access, plus unused access in
+  prod), optional Amazon Macie, a KMS-encrypted findings topic, EventBridge routing of high-severity
+  GuardDuty findings, CRITICAL Security Hub findings and Access Analyzer findings to the topic,
+  every GuardDuty finding to CloudWatch Logs (for metrics), and an optional Lambda that quarantines
+  an EC2 instance named in a high-severity finding by swapping its security groups.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Services (disable what the account already has) }
+        Parameters: [CreateGuardDutyDetector, EnableSecurityHub, CreateAccessAnalyzer, EnableMacie]
+      - Label: { default: Response }
+        Parameters: [FindingsEmail, GuardDutySeverityThreshold, EnableAutoIsolation]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  CreateGuardDutyDetector:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: An account has exactly one GuardDuty detector per Region. Set to false if GuardDuty is already enabled (for example by a delegated administrator).
+  EnableSecurityHub:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable Security Hub and subscribe to FSBP + CIS 3.0. Set to false if Security Hub is already enabled in this account/Region.
+  CreateAccessAnalyzer:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: One external-access analyzer is allowed per account/Region. Set to false if one exists.
+  EnableMacie:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable Amazon Macie (S3 sensitive-data discovery). Billed per bucket monitored and per GB scanned; off by default.
+  FindingsEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail subscribed to the findings topic (security on-call).
+  GuardDutySeverityThreshold:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 9
+    Description: GuardDuty severity (1-8.9) at or above which findings are notified and, optionally, auto-remediated. 7 = HIGH.
+  EnableAutoIsolation:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Deploy the Lambda that isolates an EC2 instance named in a high-severity GuardDuty finding
+      (replaces its security groups with an empty quarantine group and tags it). Read the function
+      before enabling it in an account with production instances.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  GuardDuty: !Equals [!Ref CreateGuardDutyDetector, 'true']
+  SecurityHub: !Equals [!Ref EnableSecurityHub, 'true']
+  AccessAnalyzer: !Equals [!Ref CreateAccessAnalyzer, 'true']
+  UnusedAccessAnalyzer: !And [!Condition AccessAnalyzer, !Condition IsProd]
+  Macie: !Equals [!Ref EnableMacie, 'true']
+  HasFindingsEmail: !Not [!Equals [!Ref FindingsEmail, '']]
+  AutoIsolation: !Equals [!Ref EnableAutoIsolation, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # GuardDuty: threat detection from CloudTrail, VPC flow logs and DNS logs (always on) plus the
+  # protection plans: S3 data events, EKS audit logs, EBS malware scans, RDS login activity,
+  # Lambda network activity and Runtime Monitoring (agent-based, process-level, for EC2/ECS/EKS).
+  # Each plan is billed separately; agent auto-management is enabled in prod only.
+  # ---------------------------------------------------------------------------
+  GuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: GuardDuty
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:
+        - { Name: S3_DATA_EVENTS, Status: ENABLED }
+        - { Name: EKS_AUDIT_LOGS, Status: ENABLED }
+        - { Name: EBS_MALWARE_PROTECTION, Status: ENABLED }
+        - { Name: RDS_LOGIN_EVENTS, Status: ENABLED }
+        - { Name: LAMBDA_NETWORK_LOGS, Status: ENABLED }
+        - Name: RUNTIME_MONITORING
+          Status: ENABLED
+          AdditionalConfiguration:
+            - { Name: EC2_AGENT_MANAGEMENT, Status: !If [IsProd, ENABLED, DISABLED] }
+            - { Name: ECS_FARGATE_AGENT_MANAGEMENT, Status: !If [IsProd, ENABLED, DISABLED] }
+            - { Name: EKS_ADDON_MANAGEMENT, Status: !If [IsProd, ENABLED, DISABLED] }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Security Hub: aggregates findings (GuardDuty, Inspector, Macie, Access Analyzer, Config, AWS
+  # Firewall Manager, partners) and runs its own controls. Consolidated control findings
+  # (SECURITY_CONTROL) de-duplicate a control that appears in several standards.
+  # ---------------------------------------------------------------------------
+  SecurityHubHub:
+    Type: AWS::SecurityHub::Hub
+    Condition: SecurityHub
+    Properties:
+      EnableDefaultStandards: false    # standards are chosen explicitly below
+      ControlFindingGenerator: SECURITY_CONTROL
+      AutoEnableControls: true         # new controls in a subscribed standard turn on automatically
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 20-security-baseline
+  FoundationalBestPracticesStandard:
+    Type: AWS::SecurityHub::Standard
+    Condition: SecurityHub
+    DependsOn: SecurityHubHub
+    Properties:
+      StandardsArn: !Sub 'arn:${AWS::Partition}:securityhub:${AWS::Region}::standards/aws-foundational-security-best-practices/v/1.0.0'
+  CisStandard:
+    Type: AWS::SecurityHub::Standard
+    Condition: SecurityHub
+    DependsOn: SecurityHubHub
+    Properties:
+      StandardsArn: !Sub 'arn:${AWS::Partition}:securityhub:${AWS::Region}::standards/cis-aws-foundations-benchmark/v/3.0.0'
+
+  # ---------------------------------------------------------------------------
+  # IAM Access Analyzer. External access: which S3 buckets, KMS keys, roles, queues, secrets can
+  # be reached from outside the account (free). Unused access (prod): roles, users, keys and
+  # permissions unused for 90 days (billed per IAM role/user analysed per month).
+  # ---------------------------------------------------------------------------
+  ExternalAccessAnalyzer:
+    Type: AWS::AccessAnalyzer::Analyzer
+    Condition: AccessAnalyzer
+    Properties:
+      AnalyzerName: !Sub '${ProjectName}-${Environment}-external-access'
+      Type: ACCOUNT
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  UnusedAccessAnalyzer:
+    Type: AWS::AccessAnalyzer::Analyzer
+    Condition: UnusedAccessAnalyzer
+    Properties:
+      AnalyzerName: !Sub '${ProjectName}-${Environment}-unused-access'
+      Type: ACCOUNT_UNUSED_ACCESS
+      AnalyzerConfiguration:
+        UnusedAccessConfiguration:
+          UnusedAccessAge: 90
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Macie (optional): discovers sensitive data (PII, credentials, financial data) in S3 buckets
+  # and publishes findings to Security Hub. Amazon Inspector (vulnerability scanning of EC2,
+  # ECR images, Lambda) has no CloudFormation enablement resource: see the README for the CLI.
+  # ---------------------------------------------------------------------------
+  MacieSession:
+    Type: AWS::Macie::Session
+    Condition: Macie
+    Properties:
+      Status: ENABLED
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+
+  # ---------------------------------------------------------------------------
+  # Findings topic: high-severity findings go here (security on-call, chat, ticketing).
+  # Separate from the alarm topic of layer 00 so CIS alarms and threat findings can be routed
+  # to different people.
+  # ---------------------------------------------------------------------------
+  FindingsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-security-findings'
+      DisplayName: !Sub '${ProjectName} ${Environment} security findings'
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  FindingsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref FindingsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridge
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref FindingsTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  FindingsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasFindingsEmail
+    Properties:
+      TopicArn: !Ref FindingsTopic
+      Protocol: email
+      Endpoint: !Ref FindingsEmail
+
+  # ---------------------------------------------------------------------------
+  # Every GuardDuty finding to a log group: searchable history and the source of the
+  # findings-by-severity metrics used by the dashboard (layer 30).
+  # ---------------------------------------------------------------------------
+  GuardDutyFindingsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/security/guardduty-findings'
+      RetentionInDays: !If [IsProd, 365, 90]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  GuardDutyFindingsLogPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-eventbridge-to-guardduty-findings'
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Sid": "AllowEventBridgeDelivery",
+            "Effect": "Allow",
+            "Principal": { "Service": ["events.amazonaws.com", "delivery.logs.amazonaws.com"] },
+            "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+            "Resource": "${GuardDutyFindingsLogGroup.Arn}:*",
+            "Condition": { "StringEquals": { "aws:SourceAccount": "${AWS::AccountId}" } }
+          }]
+        }
+  GuardDutyAllFindingsRule:
+    Type: AWS::Events::Rule
+    DependsOn: GuardDutyFindingsLogPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-guardduty-findings-to-logs'
+      Description: Every GuardDuty finding to CloudWatch Logs
+      State: ENABLED
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+      Targets:
+        - Id: findings-log-group
+          Arn: !GetAtt GuardDutyFindingsLogGroup.Arn
+
+  HighSeverityMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref GuardDutyFindingsLogGroup
+      FilterPattern: '{ $.detail.severity >= 7 }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: GuardDutyHighSeverityFindings, MetricValue: '1', DefaultValue: 0 }
+  MediumSeverityMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref GuardDutyFindingsLogGroup
+      FilterPattern: '{ ($.detail.severity >= 4) && ($.detail.severity < 7) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: GuardDutyMediumSeverityFindings, MetricValue: '1', DefaultValue: 0 }
+  LowSeverityMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref GuardDutyFindingsLogGroup
+      FilterPattern: '{ $.detail.severity < 4 }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: GuardDutyLowSeverityFindings, MetricValue: '1', DefaultValue: 0 }
+
+  # ---------------------------------------------------------------------------
+  # Routing rules. EventBridge patterns are JSON; the severity threshold is a number, so the
+  # pattern is built with Fn::Sub instead of YAML (a Ref would insert a string).
+  # ---------------------------------------------------------------------------
+  GuardDutyHighSeverityRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-guardduty-high-severity'
+      Description: !Sub 'GuardDuty findings with severity >= ${GuardDutySeverityThreshold} to the findings topic (and the isolation function when enabled)'
+      State: ENABLED
+      EventPattern: !Sub '{"source":["aws.guardduty"],"detail-type":["GuardDuty Finding"],"detail":{"severity":[{"numeric":[">=",${GuardDutySeverityThreshold}]}]}}'
+      Targets:
+        - Id: findings-topic
+          Arn: !Ref FindingsTopic
+          InputTransformer:
+            InputPathsMap:
+              severity: $.detail.severity
+              type: $.detail.type
+              title: $.detail.title
+              description: $.detail.description
+              account: $.detail.accountId
+              region: $.detail.region
+              resourceType: $.detail.resource.resourceType
+              id: $.detail.id
+            InputTemplate: |
+              "GuardDuty <type> (severity <severity>) in <account>/<region> on <resourceType>: <title>. <description> Finding id: <id>"
+        - !If
+          - AutoIsolation
+          - Id: isolate-instance
+            Arn: !GetAtt IsolationFunction.Arn
+            DeadLetterConfig:
+              Arn: !GetAtt IsolationDeadLetterQueue.Arn
+            RetryPolicy:
+              MaximumRetryAttempts: 3
+              MaximumEventAgeInSeconds: 3600
+          - !Ref AWS::NoValue
+
+  SecurityHubCriticalRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-securityhub-critical'
+      Description: New, active CRITICAL Security Hub findings to the findings topic
+      State: ENABLED
+      EventPattern:
+        source: [aws.securityhub]
+        detail-type: [Security Hub Findings - Imported]
+        detail:
+          findings:
+            Severity:
+              Label: [CRITICAL]
+            Workflow:
+              Status: [NEW]
+            RecordState: [ACTIVE]
+      Targets:
+        - Id: findings-topic
+          Arn: !Ref FindingsTopic
+          InputTransformer:
+            InputPathsMap:
+              title: $.detail.findings[0].Title
+              product: $.detail.findings[0].ProductName
+              account: $.detail.findings[0].AwsAccountId
+              resource: $.detail.findings[0].Resources[0].Id
+              description: $.detail.findings[0].Description
+            InputTemplate: |
+              "Security Hub CRITICAL from <product> in <account>: <title> on <resource>. <description>"
+
+  AccessAnalyzerFindingsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-access-analyzer-findings'
+      Description: Active IAM Access Analyzer findings (resources shared outside the account) to the findings topic
+      State: ENABLED
+      EventPattern:
+        source: [aws.access-analyzer]
+        detail-type: [Access Analyzer Finding]
+        detail:
+          status: [ACTIVE]
+      Targets:
+        - Id: findings-topic
+          Arn: !Ref FindingsTopic
+          InputTransformer:
+            InputPathsMap:
+              resource: $.detail.resource
+              resourceType: $.detail.resourceType
+              principal: $.detail.principal
+              isPublic: $.detail.isPublic
+              action: $.detail.action
+            InputTemplate: |
+              "Access Analyzer: <resourceType> <resource> is accessible by <principal> (public: <isPublic>) for <action>"
+
+  # ---------------------------------------------------------------------------
+  # Optional automatic containment. On a high-severity EC2 finding of a compromise type, replace
+  # the instance's security groups with an empty "quarantine" group (created per VPC on demand)
+  # and tag the instance. Nothing is stopped or deleted, so forensics (memory, disk) stay
+  # possible. Failed invocations land in a dead-letter queue with an alarm.
+  # ---------------------------------------------------------------------------
+  IsolationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: AutoIsolation
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-isolation-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  IsolationDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: AutoIsolation
+    Properties:
+      Queues: [!Ref IsolationDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt IsolationDeadLetterQueue.Arn
+            Condition:
+              ArnEquals: { 'aws:SourceArn': !GetAtt GuardDutyHighSeverityRule.Arn }
+  IsolationDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: AutoIsolation
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-isolation-dlq-not-empty'
+      AlarmDescription: An automatic isolation failed (see the DLQ message and the function log); contain the instance manually
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt IsolationDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The function writes to a pattern-named, KMS-encrypted group (LoggingConfig) instead of the
+  # default /aws/lambda/<name>, so the layer 00 key policy covers it and the security-team role
+  # can query it with the other security logs.
+  IsolationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: AutoIsolation
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/security/isolate-instance'
+      RetentionInDays: !If [IsProd, 365, 90]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  IsolationRole:
+    Type: AWS::IAM::Role
+    Condition: AutoIsolation
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: quarantine-instances
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Describe
+                Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeSecurityGroups, ec2:DescribeNetworkInterfaces]
+                Resource: '*'   # Describe* calls have no resource-level scope
+              - Sid: CreateQuarantineGroup
+                Effect: Allow
+                Action: [ec2:CreateSecurityGroup, ec2:RevokeSecurityGroupEgress, ec2:CreateTags]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*'
+              - Sid: SwapGroupsAndTag
+                Effect: Allow
+                Action: [ec2:ModifyNetworkInterfaceAttribute, ec2:CreateTags]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt IsolationLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  IsolationFunction:
+    Type: AWS::Lambda::Function
+    Condition: AutoIsolation
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-isolate-instance'
+      Description: Quarantines an EC2 instance named in a high-severity GuardDuty finding
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt IsolationRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      LoggingConfig:
+        LogGroup: !Ref IsolationLogGroup
+      Environment:
+        Variables:
+          PROJECT: !Sub '${ProjectName}-${Environment}'
+          # Finding type prefixes that justify isolation (compromise, not reconnaissance).
+          ISOLATE_TYPES: 'Backdoor:EC2,CryptoCurrency:EC2,Trojan:EC2,UnauthorizedAccess:EC2,Impact:EC2,Execution:EC2'
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+
+          ec2 = boto3.client("ec2")
+          TAG = "SecurityQuarantine"
+          PREFIXES = os.environ["ISOLATE_TYPES"].split(",")
+
+          def quarantine_group(vpc_id):
+              name = f"{os.environ['PROJECT']}-quarantine-{vpc_id}"
+              found = ec2.describe_security_groups(Filters=[
+                  {"Name": "vpc-id", "Values": [vpc_id]}, {"Name": "group-name", "Values": [name]}])["SecurityGroups"]
+              if found:
+                  return found[0]["GroupId"]
+              sg = ec2.create_security_group(GroupName=name, VpcId=vpc_id,
+                                             Description="Quarantine - no ingress, no egress")["GroupId"]
+              # A new group allows all egress by default; remove it so the instance is fully isolated.
+              ec2.revoke_security_group_egress(GroupId=sg, IpPermissions=[
+                  {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}])
+              ec2.create_tags(Resources=[sg], Tags=[{"Key": "Name", "Value": name}, {"Key": TAG, "Value": "true"}])
+              return sg
+
+          def handler(event, context):
+              d = event["detail"]
+              ftype = d.get("type", "")
+              res = d.get("resource", {})
+              inst = res.get("instanceDetails", {}).get("instanceId")
+              if res.get("resourceType") != "Instance" or not inst or not any(ftype.startswith(p) for p in PREFIXES):
+                  print(json.dumps({"action": "ignored", "type": ftype, "resourceType": res.get("resourceType")}))
+                  return {"action": "ignored"}
+              info = ec2.describe_instances(InstanceIds=[inst])["Reservations"][0]["Instances"][0]
+              if any(t["Key"] == TAG for t in info.get("Tags", [])):
+                  return {"action": "already-quarantined", "instance": inst}
+              sg = quarantine_group(info["VpcId"])
+              for eni in info["NetworkInterfaces"]:   # every interface, not only the primary one
+                  ec2.modify_network_interface_attribute(NetworkInterfaceId=eni["NetworkInterfaceId"], Groups=[sg])
+              ec2.create_tags(Resources=[inst], Tags=[
+                  {"Key": TAG, "Value": ftype}, {"Key": "GuardDutyFindingId", "Value": d.get("id", "")}])
+              print(json.dumps({"action": "quarantined", "instance": inst, "finding": ftype,
+                                "severity": d.get("severity"), "securityGroup": sg}))
+              return {"action": "quarantined", "instance": inst, "securityGroup": sg}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  IsolationPermission:
+    Type: AWS::Lambda::Permission
+    Condition: AutoIsolation
+    Properties:
+      FunctionName: !Ref IsolationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GuardDutyHighSeverityRule.Arn
+
+Outputs:
+  FindingsTopicArn:
+    Description: SNS topic receiving high-severity GuardDuty, CRITICAL Security Hub and Access Analyzer findings
+    Value: !Ref FindingsTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SecurityFindingsTopicArn'
+  GuardDutyDetectorId:
+    Value: !If [GuardDuty, !Ref GuardDutyDetector, 'existing']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GuardDutyDetectorId'
+  GuardDutyFindingsLogGroupName:
+    Value: !Ref GuardDutyFindingsLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GuardDutyFindingsLogGroupName'
+  SecurityHubArn:
+    Value: !If [SecurityHub, !Ref SecurityHubHub, 'existing']
+  ExternalAccessAnalyzerArn:
+    Value: !If [AccessAnalyzer, !Ref ExternalAccessAnalyzer, 'existing']
+  IsolationFunctionArn:
+    Value: !If [AutoIsolation, !GetAtt IsolationFunction.Arn, 'disabled']

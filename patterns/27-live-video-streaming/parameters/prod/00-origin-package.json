@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "event-control-room@example.com" },
+  { "ParameterKey": "SegmentDurationSeconds", "ParameterValue": "4" },
+  { "ParameterKey": "ManifestWindowSeconds", "ParameterValue": "120" },
+  { "ParameterKey": "TimeDelaySeconds", "ParameterValue": "60" }
+]

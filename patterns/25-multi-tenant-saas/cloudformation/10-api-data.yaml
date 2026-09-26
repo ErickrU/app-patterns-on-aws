@@ -1,0 +1,821 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 25 Multi-tenant SaaS | Layer 10 - API and pooled data.
+  Pooled DynamoDB table (one table, tenant id as the leading key), a tenant-scoped IAM role that the
+  API Lambda assumes with a per-request session policy (dynamic tenant isolation), the API Lambda
+  itself (CRUD + per-tenant metrics), an API Gateway REST API with a Cognito authorizer, per-tier
+  usage plans and a regional WAF.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: API }
+        Parameters: [StageName, ThrottleRateLimit, ThrottleBurstLimit, WafRateLimitPer5Minutes]
+      - Label: { default: Release }
+        Parameters: [CodeRevision]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,32}$'
+    Description: API Gateway stage name; also the first path segment of the API URL (/v1/items).
+  ThrottleRateLimit:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: Stage-wide steady-state requests per second (the backstop above every usage plan).
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    Description: Stage-wide burst (token bucket size).
+  WafRateLimitPer5Minutes:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+    Description: Requests per source IP per 5 minutes before the WAF rate rule triggers (count in dev, block in prod).
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: >-
+      Bump on every code change. It is written into the API deployment description so a new deployment
+      is created and the stage picks up the new methods/integration; the value itself is irrelevant.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Pooled table: every tenant's data in ONE table.
+  #   pk = TENANT#<tenantId>   sk = ITEM#<uuid>                 (items of a tenant; Query pk lists them)
+  #   gsi1pk = TENANT#<tenantId>   gsi1sk = <createdAt>#<uuid>  (same items ordered by creation time)
+  # The tenant id is the LEADING key on purpose: IAM's dynamodb:LeadingKeys condition key can only
+  # constrain the partition key, so putting the tenant there is what makes the tenant-scoped role
+  # below enforceable. gsi1pk is tenant-prefixed for the same reason: on an index query LeadingKeys
+  # is the index partition key, and an un-prefixed GSI would be a hole in the isolation.
+  # Trade-off ("hot tenant"): one large tenant lands on a small set of partitions and can consume
+  # the per-partition throughput (3,000 RCU / 1,000 WCU) while smaller tenants on the same partition
+  # get throttled. On-demand capacity absorbs most of it; Contributor Insights (prod) shows which
+  # tenant it is; the fix is moving that tenant to a silo table (see the README variations).
+  # ---------------------------------------------------------------------------
+  PooledTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-pooled'
+      BillingMode: PAY_PER_REQUEST     # tenants arrive with no traffic forecast; pay per request
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }   # ALL avoids a second read; costs storage, not RCUs
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: !If [IsProd, 35, 7]
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      # Contributor Insights answers "which partition key is hot?" - i.e. which tenant. Billed per
+      # rule, so prod only.
+      ContributorInsightsSpecification:
+        Enabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Log groups are created explicitly so retention and encryption are under our control.
+  # ---------------------------------------------------------------------------
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/api-function'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saas/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # IAM: dynamic tenant isolation with two roles.
+  #
+  #  1. ApiFunctionRole - the Lambda execution role. It can NOT touch the pooled table at all. It
+  #     may only assume the tenant-scoped role (and tag the session) plus write logs/traces.
+  #  2. TenantScopedRole - the CEILING. Its permissions policy allows the item-level DynamoDB
+  #     actions on the pooled table and its indexes, for ANY partition key. At AssumeRole time the
+  #     Lambda passes a SESSION POLICY that adds
+  #        Condition: ForAllValues:StringEquals dynamodb:LeadingKeys = ["TENANT#<tenantId>"]
+  #     Effective permissions of the returned credentials = role policy INTERSECT session policy:
+  #     a session policy can only remove permissions, never add them. So a bug in the handler (wrong
+  #     pk, tenant id taken from the URL instead of the token) fails with AccessDenied instead of
+  #     leaking another tenant's rows, and no per-tenant IAM role has to exist (IAM caps roles at
+  #     5,000 per account - far below a SaaS tenant count).
+  #     Scan and the table-level actions are deliberately absent from the ceiling: LeadingKeys is
+  #     only present for item operations, so a Scan could not be tenant-restricted.
+  # ---------------------------------------------------------------------------
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-saas-api-function'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: api-function
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ApiFunctionLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              # The tenant role ARN is spelled out (not !GetAtt) to avoid a circular dependency: the
+              # tenant role's trust policy references THIS role by !GetAtt.
+              - Sid: AssumeTenantScopedRole
+                Effect: Allow
+                Action: [sts:AssumeRole, sts:TagSession]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-${Environment}-tenant-scoped'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  TenantScopedRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-tenant-scoped'
+      Description: Ceiling for tenant data access; always assumed with a session policy that pins the tenant
+      MaxSessionDuration: 3600          # the Lambda asks for 900 s (the STS minimum) and caches for 600 s
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Only the API function's role may assume this role. sts:TagSession is needed because the
+          # Lambda attaches a tenantId session tag (visible in CloudTrail for every DynamoDB call).
+          - Effect: Allow
+            Principal: { AWS: !GetAtt ApiFunctionRole.Arn }
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: pooled-table-item-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ItemLevelAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt PooledTable.Arn
+                  - !Sub '${PooledTable.Arn}/index/*'
+              # DynamoDB decrypts the table key on behalf of the caller, so the session needs the
+              # CMK too, but only through DynamoDB. The session policy allows the same two actions;
+              # otherwise the intersection would drop them and every read would fail.
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # API function. Tenant context comes ONLY from the JWT claims that API Gateway verified
+  # (event.requestContext.authorizer.claims.tenantId/tier/role) - never from a header, query string
+  # or body. Per request it: assumes the tenant-scoped role with the session policy (credentials
+  # cached per tenant for 10 minutes in a module-level dict, so STS is called once per tenant per
+  # container), serves the CRUD routes with those credentials, and prints one CloudWatch Embedded
+  # Metric Format line (Requests, Errors, LatencyMs, DataWrittenBytes by Tenant and Tenant+Tier)
+  # plus one JSON request log line. RoleSessionName = tenantId, so CloudTrail shows which tenant
+  # made every DynamoDB call (tenant ids must be 2-64 chars of [A-Za-z0-9+=,.@-]).
+  # LogFormat is Text on purpose: the JSON log format would wrap stdout in a "message" field and
+  # CloudWatch would no longer recognise the EMF lines as metrics.
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-saas-api'
+      Description: Multi-tenant items API with per-tenant scoped credentials - app-patterns-on-aws 25
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt ApiFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref ApiFunctionLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PooledTable
+          TENANT_ROLE_ARN: !GetAtt TenantScopedRole.Arn
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+      Code:
+        ZipFile: |
+          import json, os, time, uuid, boto3
+
+          TABLE = os.environ['TABLE_NAME']
+          ROLE = os.environ['TENANT_ROLE_ARN']
+          NS = os.environ['METRIC_NAMESPACE']
+          sts = boto3.client('sts')
+          _cache = {}
+          H = {'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*'}
+
+
+          def _ddb(tid):
+              now, hit = time.time(), _cache.get(tid)
+              if hit and hit[0] > now:
+                  return hit[1]
+              # Session policy: narrows the role policy to one tenant prefix.
+              pol = {'Version': '2012-10-17', 'Statement': [{'Effect': 'Allow', 'Resource': '*',
+                     'Action': ['dynamodb:*', 'kms:Decrypt', 'kms:GenerateDataKey'],
+                     'Condition': {'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['TENANT#' + tid]}}}]}
+              c = sts.assume_role(RoleArn=ROLE, RoleSessionName=tid[:64], Policy=json.dumps(pol),
+                  DurationSeconds=900, Tags=[{'Key': 'tenantId', 'Value': tid}])['Credentials']
+              d = boto3.client('dynamodb', aws_access_key_id=c['AccessKeyId'],
+                  aws_secret_access_key=c['SecretAccessKey'], aws_session_token=c['SessionToken'])
+              _cache[tid] = (now + 600, d)
+              return d
+
+
+          def _item(i):
+              return {'id': i['sk']['S'][5:], 'name': i['name']['S'], 'createdAt': i['createdAt']['S'],
+                      'attributes': json.loads(i.get('attrs', {}).get('S', '{}'))}
+
+
+          def _route(d, tid, m, iid, body):
+              pk = {'S': 'TENANT#' + tid}
+              if m == 'GET' and not iid:
+                  r = d.query(TableName=TABLE, KeyConditionExpression='pk = :p AND begins_with(sk, :s)',
+                      ExpressionAttributeValues={':p': pk, ':s': {'S': 'ITEM#'}}, Limit=100)
+                  return 200, {'items': [_item(i) for i in r['Items']]}
+              if m == 'POST':
+                  b, iid = json.loads(body or '{}'), str(uuid.uuid4())
+                  ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                  d.put_item(TableName=TABLE, ConditionExpression='attribute_not_exists(pk)', Item={
+                      'pk': pk, 'sk': {'S': 'ITEM#' + iid}, 'name': {'S': b['name']}, 'createdAt': {'S': ts},
+                      'attrs': {'S': json.dumps(b.get('attributes', {}))}, 'gsi1pk': pk, 'gsi1sk': {'S': ts + '#' + iid}})
+                  return 201, {'id': iid}
+              key = {'pk': pk, 'sk': {'S': 'ITEM#' + iid}}
+              if m == 'GET':
+                  r = d.get_item(TableName=TABLE, Key=key)
+                  return (200, _item(r['Item'])) if 'Item' in r else (404, {'message': 'not found'})
+              if m == 'DELETE':
+                  d.delete_item(TableName=TABLE, Key=key)
+                  return 204, None
+              return 405, {'message': 'method not allowed'}
+
+
+          def handler(event, context):
+              t0 = time.time()
+              cl = ((event.get('requestContext') or {}).get('authorizer') or {}).get('claims') or {}
+              tid, tier, m = cl.get('tenantId'), cl.get('tier', 'basic'), event.get('httpMethod', '')
+              route = m + ' ' + event.get('resource', '')
+              code, out = 403, {'message': 'token has no tenantId claim'}
+              if tid:
+                  try:
+                      code, out = _route(_ddb(tid), tid, m, (event.get('pathParameters') or {}).get('id'), event.get('body'))
+                  except Exception as e:
+                      code = 403 if 'AccessDenied' in str(e) else 500
+                      out = {'message': 'forbidden' if code == 403 else 'internal error'}
+                      print(json.dumps({'event': 'error', 'tenantId': tid, 'error': str(e)[:300]}))
+              ms, tid = int((time.time() - t0) * 1000), tid or 'unknown'
+              wb = len(event.get('body') or '') if m == 'POST' and code < 300 else 0
+              print(json.dumps({'_aws': {'Timestamp': int(time.time() * 1000), 'CloudWatchMetrics': [{
+                  'Namespace': NS, 'Dimensions': [['Tenant'], ['Tenant', 'Tier']], 'Metrics': [
+                      {'Name': 'Requests', 'Unit': 'Count'}, {'Name': 'Errors', 'Unit': 'Count'},
+                      {'Name': 'LatencyMs', 'Unit': 'Milliseconds'}, {'Name': 'DataWrittenBytes', 'Unit': 'Bytes'}]}]},
+                  'Tenant': tid, 'Tier': tier, 'Requests': 1, 'Errors': int(code >= 500), 'LatencyMs': ms, 'DataWrittenBytes': wb}))
+              print(json.dumps({'event': 'request', 'tenantId': tid, 'tier': tier, 'route': route, 'status': code, 'ms': ms}))
+              return {'statusCode': code, 'headers': H, 'body': '' if out is None else json.dumps(out)}
+
+  # Lets this API (any stage/method) invoke the function; scoped to the REST API id.
+  ApiFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
+
+  # ---------------------------------------------------------------------------
+  # API Gateway REST API. Regional endpoint (put CloudFront in front if you need edge termination),
+  # Cognito authorizer, request validation, per-tier usage plans, WAF.
+  # ---------------------------------------------------------------------------
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-saas-api'
+      Description: Multi-tenant SaaS API (app-patterns-on-aws 25)
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      MinimumCompressionSize: 1024
+      ApiKeySourceType: HEADER      # x-api-key header; see the usage plans for the trade-off
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Cognito authorizer: API Gateway verifies the JWT signature, expiry, issuer and scope, caches the
+  # result for 5 minutes and rejects bad tokens with 401 before any Lambda is invoked. The verified
+  # claims (including tenantId/tier/role added by the pre-token trigger) reach the Lambda in
+  # requestContext.authorizer.claims and the access log as $context.authorizer.claims.*.
+  CognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: cognito
+      RestApiId: !Ref RestApi
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-UserPoolArn'
+      AuthorizerResultTtlInSeconds: 300
+
+  # Request validation: malformed bodies are rejected with 400 by API Gateway, for free.
+  RequestValidator:
+    Type: AWS::ApiGateway::RequestValidator
+    Properties:
+      Name: validate-body-and-parameters
+      RestApiId: !Ref RestApi
+      ValidateRequestBody: true
+      ValidateRequestParameters: true
+  ItemModel:
+    Type: AWS::ApiGateway::Model
+    Properties:
+      RestApiId: !Ref RestApi
+      Name: Item
+      ContentType: application/json
+      Schema:
+        $schema: 'http://json-schema.org/draft-04/schema#'
+        title: Item
+        type: object
+        required: [name]
+        additionalProperties: false
+        properties:
+          name: { type: string, minLength: 1, maxLength: 200 }
+          attributes: { type: object }   # free-form tenant-defined fields, stored as a JSON string
+
+  # --- resources -------------------------------------------------------------
+  ItemsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: items
+  ItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref ItemsResource
+      PathPart: '{id}'
+
+  # --- methods ---------------------------------------------------------------
+  # Every data method: Cognito access token (scope aws.cognito.signin.user.admin, which Cognito puts
+  # on every access token it issues) AND a per-tenant API key (see the usage plans).
+  ItemsGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunction.Arn}/invocations'
+        TimeoutInMillis: 10000
+  ItemsPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: true
+      RequestValidatorId: !Ref RequestValidator
+      RequestModels:
+        application/json: !Ref ItemModel
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunction.Arn}/invocations'
+        TimeoutInMillis: 10000
+  ItemGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: true
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunction.Arn}/invocations'
+        TimeoutInMillis: 10000
+  ItemDelete:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: DELETE
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]
+      ApiKeyRequired: true
+      RequestParameters:
+        method.request.path.id: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunction.Arn}/invocations'
+        TimeoutInMillis: 10000
+
+  # CORS pre-flight (MOCK integration, no Lambda invocation, no auth: browsers send OPTIONS without
+  # credentials). Allow-Origin is * because every tenant serves the app from its own origin and the
+  # API authenticates with a bearer token, not cookies; tighten to your front-end origins if you can.
+  ItemsOptions:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: '200'
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,X-Api-Key'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+              method.response.header.Access-Control-Max-Age: "'600'"
+      MethodResponses:
+        - StatusCode: '200'
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Max-Age: true
+  ItemOptions:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ItemResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: '200'
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,X-Api-Key'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Max-Age: "'600'"
+      MethodResponses:
+        - StatusCode: '200'
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Max-Age: true
+
+  # Errors generated by API Gateway itself (401 from the authorizer, 403 missing API key, 400 from
+  # the validator, 429 throttling) need CORS headers too, or the browser hides the real status.
+  GatewayResponse4xx:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: DEFAULT_4XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,X-Api-Key'"
+  GatewayResponse5xx:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RestApi
+      ResponseType: DEFAULT_5XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,Authorization,X-Api-Key'"
+
+  # --- deployment and stage --------------------------------------------------
+  # A Deployment is a snapshot of the API. CloudFormation only creates a new one when the logical id
+  # or a property changes, hence the CodeRevision in the description: bump it after editing methods.
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [ItemsGet, ItemsPost, ItemsOptions, ItemGet, ItemDelete, ItemOptions, GatewayResponse4xx, GatewayResponse5xx]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: !Sub 'revision ${CodeRevision}'
+
+  # API Gateway needs an account-level role to write logs to CloudWatch. This setting is a singleton
+  # per account and Region: if another stack (for example pattern 02) already manages it, remove
+  # this resource, ApiGatewayAccount and the DependsOn on the stage.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      Description: !Sub '${Environment} stage'
+      TracingEnabled: true   # X-Ray: the API Gateway segment is the root of every trace
+      # Access logs: one JSON line per request WITH the tenant and tier from the verified token, so
+      # "requests per tenant" and "who got throttled" are a Logs Insights query, not a guess.
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","user":"$context.authorizer.claims.sub",
+          "tenantId":"$context.authorizer.claims.tenantId","tier":"$context.authorizer.claims.tier",
+          "apiKeyId":"$context.identity.apiKeyId","requestTime":"$context.requestTime","method":"$context.httpMethod",
+          "path":"$context.path","status":"$context.status","responseLength":"$context.responseLength",
+          "latency":"$context.responseLatency","integrationLatency":"$context.integrationLatency",
+          "integrationStatus":"$context.integrationStatus","error":"$context.error.message",
+          "wafStatus":"$context.wafResponseCode","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true                        # per-method CloudWatch metrics
+          LoggingLevel: !If [IsProd, ERROR, INFO]     # execution logs: verbose in dev, errors only in prod
+          DataTraceEnabled: false                     # never log full request/response bodies (tenant data)
+          ThrottlingRateLimit: !Ref ThrottleRateLimit
+          ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+          CachingEnabled: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Usage plans = the tiers. Layer 20 (onboarding) creates ONE API KEY PER TENANT and associates it
+  # with the plan of the tenant's tier; a tier change moves the key to the other plan. Division of
+  # labour: the Cognito authorizer IDENTIFIES the tenant (who is calling), the API key METERS it
+  # (how much may it call): throttle and daily quota per tenant, usage visible with get-usage.
+  # Trade-off of ApiKeyRequired: the client must send x-api-key alongside the bearer token, and an
+  # API key in a browser app is only an identifier, not a secret (it is visible to the tenant's
+  # users). It is fine for fair-use metering because the authorizer still gates access; it is NOT
+  # an authentication factor. If you cannot ship a key to the client, set ApiKeyRequired to false
+  # and enforce per-tenant limits in the Lambda (for example a token bucket in DynamoDB) instead.
+  # ---------------------------------------------------------------------------
+  BasicUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: !Sub '${ProjectName}-${Environment}-basic'
+      Description: Basic tier - 20 rps sustained, 10,000 requests per day
+      ApiStages:
+        - ApiId: !Ref RestApi
+          Stage: !Ref StageName
+      Throttle:
+        RateLimit: 20
+        BurstLimit: 40
+      Quota:
+        Limit: 10000
+        Period: DAY
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  PremiumUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: ApiStage
+    Properties:
+      UsagePlanName: !Sub '${ProjectName}-${Environment}-premium'
+      Description: Premium tier - 200 rps sustained, 1,000,000 requests per day
+      ApiStages:
+        - ApiId: !Ref RestApi
+          Stage: !Ref StageName
+      Throttle:
+        RateLimit: 200
+        BurstLimit: 400
+      Quota:
+        Limit: 1000000
+        Period: DAY
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # WAF in front of the stage. Managed rules run in COUNT mode outside prod so you can read the
+  # false positives in the logs before letting them block; the per-IP rate rule is a first line
+  # against one noisy client hurting every tenant (a noisy-neighbour control at the edge).
+  # ---------------------------------------------------------------------------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-saas-api-acl'
+      Description: Managed rules + rate limiting for the multi-tenant API
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-saas-api-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimitPer5Minutes
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSet
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 25-multi-tenant-saas }
+        - { Key: ManagedBy, Value: cloudformation }
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RestApi}/stages/${ApiStage}'
+      WebACLArn: !GetAtt WebAcl.Arn
+  # WAF logs go to CloudWatch Logs. The log group name MUST start with aws-waf-logs-. It sits
+  # outside the /${ProjectName}/${Environment}/ prefix the CMK policy covers, so it is encrypted
+  # with the CloudWatch Logs service key instead.
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub 'aws-waf-logs-${ProjectName}-${Environment}'
+      RetentionInDays: !If [IsProd, 365, 30]
+  WafLoggingConfiguration:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs:
+        - !GetAtt WafLogGroup.Arn
+      RedactedFields:
+        - SingleHeader: { Name: authorization }
+        - SingleHeader: { Name: x-api-key }
+
+Outputs:
+  PooledTableName:
+    Value: !Ref PooledTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PooledTableName'
+  PooledTableArn:
+    Value: !GetAtt PooledTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PooledTableArn'
+  ApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiId'
+  ApiUrl:
+    Description: Invoke URL of the stage (append /items)
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiUrl'
+  ApiStageName:
+    Value: !Ref StageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiStageName'
+  ApiName:
+    Description: API name as it appears in the ApiName dimension of API Gateway metrics
+    Value: !Sub '${ProjectName}-${Environment}-saas-api'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiName'
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+  TenantScopedRoleArn:
+    Description: Ceiling role assumed per request with a tenant session policy
+    Value: !GetAtt TenantScopedRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TenantScopedRoleArn'
+  BasicUsagePlanId:
+    Description: Usage plan for basic-tier tenants (layer 20 attaches each tenant's API key)
+    Value: !Ref BasicUsagePlan
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BasicUsagePlanId'
+  PremiumUsagePlanId:
+    Description: Usage plan for premium-tier tenants
+    Value: !Ref PremiumUsagePlan
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PremiumUsagePlanId'
+  WebAclArn:
+    Value: !GetAtt WebAcl.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-WebAclArn'

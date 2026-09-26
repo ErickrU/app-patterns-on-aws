@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "ApiCacheClusterSize", "ParameterValue": "1.6" },
+  { "ParameterKey": "ApiCacheTtlSeconds", "ParameterValue": "120" },
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "2000" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "4000" },
+  { "ParameterKey": "EdgeDefaultTtlSeconds", "ParameterValue": "120" },
+  { "ParameterKey": "EdgeMaxTtlSeconds", "ParameterValue": "86400" },
+  { "ParameterKey": "PriceClass", "ParameterValue": "PriceClass_All" },
+  { "ParameterKey": "OriginShieldRegion", "ParameterValue": "" }
+]

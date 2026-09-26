@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "FirewallDropsPer5MinThreshold", "ParameterValue": "200" },
+  { "ParameterKey": "DnsBlocksPer5MinThreshold", "ParameterValue": "20" }
+]

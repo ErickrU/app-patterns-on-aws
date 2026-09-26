@@ -1,0 +1,548 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 09 Batch processing | Layer 20 - orchestration.
+  AWS Step Functions Standard workflow that lists the objects under an S3 prefix, runs one AWS
+  Batch job per object through a bounded-concurrency Map state (submitJob.sync), records and
+  notifies per-item failures without stopping the run, and fails the run when any item failed.
+  Started nightly by an EventBridge Scheduler schedule (cron, flexible window, retries,
+  dead-letter queue). Execution history to CloudWatch Logs, X-Ray tracing enabled.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Run shape }
+        Parameters: [InputPrefix, MaxInputsPerRun, MaxConcurrency, RunTimeoutSeconds]
+      - Label: { default: Schedule }
+        Parameters: [ScheduleExpression, ScheduleTimezone, FlexibleWindowMinutes, ScheduleState]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  InputPrefix:
+    Type: String
+    Default: incoming/
+    AllowedPattern: '^[A-Za-z0-9!_.*''()/-]{1,200}/$'
+    ConstraintDescription: an S3 key prefix ending with /
+    Description: Prefix in the input bucket that the scheduled run scans. Manual runs can pass another prefix.
+  MaxInputsPerRun:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    MaxValue: 1000
+    Description: >-
+      Maximum objects one run processes (S3 ListObjectsV2 MaxKeys). The inline Map state keeps the
+      whole listing in the 256 KB execution state; above a few hundred objects switch to a
+      Distributed Map (see README). Remaining objects are picked up by the next run.
+  MaxConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 40
+    Description: >-
+      Batch jobs in flight at once per run (inline Map states allow at most 40). Batch queues the
+      rest; the compute environment MaxvCpus caps the real parallelism.
+  RunTimeoutSeconds:
+    Type: Number
+    Default: 21600
+    MinValue: 60
+    Description: Whole-run timeout (6 h by default). A run still going after this fails with States.Timeout and alarms.
+  ScheduleExpression:
+    Type: String
+    Default: cron(0 2 * * ? *)
+    Description: EventBridge Scheduler expression. Default 02:00 every day; rate(...) and at(...) also work.
+  ScheduleTimezone:
+    Type: String
+    Default: UTC
+    Description: IANA time zone of the cron expression (for example Europe/Madrid). Scheduler handles DST for you.
+  FlexibleWindowMinutes:
+    Type: Number
+    Default: 15
+    MinValue: 0
+    MaxValue: 1440
+    Description: >-
+      Start the run anywhere within this many minutes after the scheduled time (0 = exactly on time).
+      Spreading start times avoids the 02:00 thundering herd on shared capacity (and Spot pools).
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Set DISABLED to deploy the schedule paused (for example in a staging account).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  FlexibleWindow: !Not [!Equals [!Ref FlexibleWindowMinutes, 0]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Logs: full execution history in dev (every state transition with its input/output); errors
+  # only in prod, where execution data may contain business identifiers.
+  # ---------------------------------------------------------------------------
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/batch/state-machine'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # IAM for the state machine: exactly what the states do, nothing more.
+  # ---------------------------------------------------------------------------
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-batch-orchestrator'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:*' }
+      Policies:
+        - PolicyName: batch-orchestrator
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListInputs
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InputBucketArn'
+              # SubmitJob is authorised on both the job definition (any revision) and the queue.
+              - Sid: SubmitJobs
+                Effect: Allow
+                Action: batch:SubmitJob
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job-definition/${JobDefinitionName}:*'
+                    - JobDefinitionName:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobDefinitionName'
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueArn'
+              - Sid: TerminateJobs
+                Effect: Allow
+                Action: batch:TerminateJob
+                Resource: !Sub 'arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job/*'
+              - Sid: DescribeJobs
+                Effect: Allow
+                Action: batch:DescribeJobs
+                Resource: '*'   # DescribeJobs has no resource-level permissions
+              # The .sync integration creates a managed EventBridge rule that tells Step Functions
+              # when a job finishes. This is the documented rule name.
+              - Sid: ManagedRuleForSyncIntegration
+                Effect: Allow
+                Action: [events:PutTargets, events:PutRule, events:DescribeRule]
+                Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForBatchJobsRule'
+              - Sid: Notify
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationTopicArn'
+              - Sid: UseKeyViaSns
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sns.${AWS::Region}.amazonaws.com'
+              # CloudWatch Logs delivery for Step Functions works through log deliveries, which
+              # have no resource-level permissions (documented requirement).
+              - Sid: ExecutionLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: '*'   # X-Ray has no resource-level permissions
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The workflow. Standard type: runs can take hours, every state transition is durable and
+  # visible in the console, exactly-once execution semantics (an execution name can only start
+  # once), and .sync integrations wait for Batch jobs without polling code.
+  #
+  # Shape:  SetDefaults -> MergeConfig -> ListInputs -> AnythingToProcess?
+  #           -> ProcessInputs (Map: SubmitJob.sync per object, per-item Catch -> SNS)
+  #           -> Summarize -> AnyItemFailed? -> RunSucceeded | NotifyRunFailed -> RunFailed
+  # ---------------------------------------------------------------------------
+  StateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-${Environment}-nightly-report-run'
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateMachineRole.Arn
+      TracingConfiguration:
+        Enabled: true
+      LoggingConfiguration:
+        Level: !If [IsProd, ERROR, ALL]
+        IncludeExecutionData: !If [IsProd, false, true]
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      DefinitionString: !Sub
+        - |
+          {
+            "Comment": "Nightly report run: list inputs under a prefix, run one AWS Batch job per object (Spot first), notify per-item failures, fail the run if any item failed.",
+            "StartAt": "SetDefaults",
+            "TimeoutSeconds": ${RunTimeoutSeconds},
+            "States": {
+              "SetDefaults": {
+                "Type": "Pass",
+                "Comment": "Defaults a caller may override in the execution input: prefix to scan, seconds each job sleeps (tests only), who started the run.",
+                "Parameters": {
+                  "defaults": { "prefix": "${InputPrefix}", "sleepSeconds": "0", "source": "manual" },
+                  "input.$": "$"
+                },
+                "Next": "MergeConfig"
+              },
+              "MergeConfig": {
+                "Type": "Pass",
+                "Comment": "Shallow merge: keys in the input win over defaults, so start-execution with {} just works.",
+                "Parameters": { "config.$": "States.JsonMerge($.defaults, $.input, false)" },
+                "Next": "ListInputs"
+              },
+              "ListInputs": {
+                "Type": "Task",
+                "Comment": "SDK integration, no Lambda. Returns up to MaxKeys objects; IsTruncated=true means the next run has more work (or it is time for a Distributed Map).",
+                "Resource": "arn:${AWS::Partition}:states:::aws-sdk:s3:listObjectsV2",
+                "Parameters": { "Bucket": "${InputBucket}", "Prefix.$": "$.config.prefix", "MaxKeys": ${MaxInputsPerRun} },
+                "ResultPath": "$.listing",
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyRunFailed" }
+                ],
+                "Next": "AnythingToProcess"
+              },
+              "AnythingToProcess": {
+                "Type": "Choice",
+                "Choices": [
+                  { "Variable": "$.listing.KeyCount", "NumericEquals": 0, "Next": "NothingToProcess" }
+                ],
+                "Default": "ProcessInputs"
+              },
+              "NothingToProcess": {
+                "Type": "Succeed",
+                "Comment": "No objects under the prefix. A normal outcome on quiet days, not an error."
+              },
+              "ProcessInputs": {
+                "Type": "Map",
+                "Comment": "One Batch job per object. MaxConcurrency bounds jobs in flight per run; the compute environment MaxvCpus caps real parallelism. Inline mode: max 40 concurrent iterations, results in the 256 KB state. Distributed mode removes both limits.",
+                "ItemsPath": "$.listing.Contents",
+                "MaxConcurrency": ${MaxConcurrency},
+                "ItemSelector": {
+                  "inputKey.$": "$$.Map.Item.Value.Key",
+                  "sizeBytes.$": "$$.Map.Item.Value.Size",
+                  "index.$": "$$.Map.Item.Index",
+                  "runId.$": "$$.Execution.Name",
+                  "sleepSeconds.$": "$.config.sleepSeconds"
+                },
+                "ItemProcessor": {
+                  "ProcessorConfig": { "Mode": "INLINE" },
+                  "StartAt": "IsFolderMarker",
+                  "States": {
+                    "IsFolderMarker": {
+                      "Type": "Choice",
+                      "Comment": "Console-created folders are zero-byte objects ending in /: skip them instead of failing a job on them.",
+                      "Choices": [
+                        { "Variable": "$.inputKey", "StringMatches": "*/", "Next": "SkipFolderMarker" }
+                      ],
+                      "Default": "SubmitJob"
+                    },
+                    "SkipFolderMarker": {
+                      "Type": "Pass",
+                      "Parameters": { "inputKey.$": "$.inputKey", "status": "SKIPPED" },
+                      "End": true
+                    },
+                    "SubmitJob": {
+                      "Type": "Task",
+                      "Comment": ".sync waits for the job to reach SUCCEEDED or FAILED (through the managed EventBridge rule). Batch retries Spot reclaims itself; Step Functions only retries Batch API errors.",
+                      "Resource": "arn:${AWS::Partition}:states:::batch:submitJob.sync",
+                      "Parameters": {
+                        "JobName.$": "States.Format('{}-{}', $.runId, $.index)",
+                        "JobQueue": "${JobQueueArn}",
+                        "JobDefinition": "${JobDefinitionName}",
+                        "Parameters": {
+                          "inputKey.$": "$.inputKey",
+                          "sleepSeconds.$": "$.sleepSeconds",
+                          "runId.$": "$.runId"
+                        },
+                        "Tags": { "RunId.$": "$.runId", "Project": "${ProjectName}", "Environment": "${Environment}" }
+                      },
+                      "ResultSelector": {
+                        "jobId.$": "$.JobId",
+                        "status.$": "$.Status",
+                        "logStream.$": "$.Container.LogStreamName",
+                        "attempts.$": "States.ArrayLength($.Attempts)"
+                      },
+                      "ResultPath": "$.job",
+                      "Retry": [
+                        { "ErrorEquals": ["Batch.AWSBatchException", "Batch.ServerException"], "IntervalSeconds": 10, "MaxAttempts": 5, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                      ],
+                      "Catch": [
+                        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RecordItemFailure" }
+                      ],
+                      "Next": "ItemSucceeded"
+                    },
+                    "ItemSucceeded": {
+                      "Type": "Pass",
+                      "Parameters": {
+                        "inputKey.$": "$.inputKey",
+                        "status": "SUCCEEDED",
+                        "jobId.$": "$.job.jobId",
+                        "logStream.$": "$.job.logStream",
+                        "attempts.$": "$.job.attempts"
+                      },
+                      "End": true
+                    },
+                    "RecordItemFailure": {
+                      "Type": "Pass",
+                      "Comment": "The item is marked FAILED but the Map keeps processing the other objects. Without this Catch a single bad input would cancel the whole run.",
+                      "Parameters": {
+                        "inputKey.$": "$.inputKey",
+                        "status": "FAILED",
+                        "runId.$": "$.runId",
+                        "error.$": "$.error.Error",
+                        "cause.$": "$.error.Cause"
+                      },
+                      "Next": "NotifyItemFailure"
+                    },
+                    "NotifyItemFailure": {
+                      "Type": "Task",
+                      "Resource": "arn:${AWS::Partition}:states:::sns:publish",
+                      "Parameters": {
+                        "TopicArn": "${NotificationTopicArn}",
+                        "Subject": "${ProjectName}-${Environment}: batch job failed",
+                        "Message.$": "States.JsonToString($)"
+                      },
+                      "ResultPath": null,
+                      "Retry": [
+                        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2.0 }
+                      ],
+                      "Catch": [
+                        { "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "ItemFailed" }
+                      ],
+                      "Next": "ItemFailed"
+                    },
+                    "ItemFailed": {
+                      "Type": "Pass",
+                      "End": true
+                    }
+                  }
+                },
+                "ResultSelector": {
+                  "total.$": "States.ArrayLength($)",
+                  "statuses.$": "$[*].status"
+                },
+                "ResultPath": "$.results",
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyRunFailed" }
+                ],
+                "Next": "Summarize"
+              },
+              "Summarize": {
+                "Type": "Pass",
+                "Comment": "Drops the S3 listing from the state and computes the run outcome.",
+                "Parameters": {
+                  "runId.$": "$$.Execution.Name",
+                  "config.$": "$.config",
+                  "total.$": "$.results.total",
+                  "statuses.$": "$.results.statuses",
+                  "hasFailures.$": "States.ArrayContains($.results.statuses, 'FAILED')"
+                },
+                "Next": "AnyItemFailed"
+              },
+              "AnyItemFailed": {
+                "Type": "Choice",
+                "Choices": [
+                  { "Variable": "$.hasFailures", "BooleanEquals": true, "Next": "NotifyRunFailed" }
+                ],
+                "Default": "RunSucceeded"
+              },
+              "RunSucceeded": {
+                "Type": "Succeed"
+              },
+              "NotifyRunFailed": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::sns:publish",
+                "Parameters": {
+                  "TopicArn": "${NotificationTopicArn}",
+                  "Subject": "${ProjectName}-${Environment}: batch run failed",
+                  "Message.$": "States.JsonToString($)"
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2.0 }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "RunFailed" }
+                ],
+                "Next": "RunFailed"
+              },
+              "RunFailed": {
+                "Type": "Fail",
+                "Error": "RunFailed",
+                "Cause": "The listing failed, the Map state failed, or at least one input's Batch job failed after its retries. Details were published to the notification topic; job logs are in the batch/jobs log group."
+              }
+            }
+          }
+        - InputBucket:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InputBucketName'
+          JobQueueArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobQueueArn'
+          JobDefinitionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobDefinitionName'
+          NotificationTopicArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NotificationTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # EventBridge Scheduler. Chosen over EventBridge rules with cron because it has time zones,
+  # flexible windows, at-least-once delivery with retries and a dead-letter queue, and one-off
+  # at(...) schedules, all as first-class settings.
+  # ---------------------------------------------------------------------------
+  SchedulerDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-scheduler-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days (maximum): time to notice, fix and replay
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+  SchedulerDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref SchedulerDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSchedulerDeadLetters
+            Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt SchedulerDeadLetterQueue.Arn
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 09-batch-processing }
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-batch-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${ScheduleGroup}/*' }
+      Policies:
+        - PolicyName: start-run
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StartStateMachine
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref StateMachine
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  NightlySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-nightly-report-run'
+      GroupName: !Ref ScheduleGroup
+      Description: Starts the nightly report run state machine
+      State: !Ref ScheduleState
+      ScheduleExpression: !Ref ScheduleExpression
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: !If
+        - FlexibleWindow
+        - Mode: FLEXIBLE
+          MaximumWindowInMinutes: !Ref FlexibleWindowMinutes
+        - Mode: 'OFF'
+      Target:
+        Arn: !Ref StateMachine
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"prefix": "${InputPrefix}", "sleepSeconds": "0", "source": "scheduler"}'
+        # If StartExecution itself fails (throttling, IAM), Scheduler retries for up to an hour,
+        # then parks the event in the dead-letter queue (alarmed in layer 30).
+        RetryPolicy:
+          MaximumRetryAttempts: 3
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+
+Outputs:
+  StateMachineArn:
+    Value: !Ref StateMachine
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+  StateMachineName:
+    Value: !GetAtt StateMachine.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachineName'
+  StateMachineLogGroupName:
+    Value: !Ref StateMachineLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachineLogGroupName'
+  ScheduleGroupName:
+    Value: !Ref ScheduleGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ScheduleGroupName'
+  ScheduleName:
+    Value: !Ref NightlySchedule
+  SchedulerDeadLetterQueueName:
+    Value: !GetAtt SchedulerDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SchedulerDlqName'
+  SchedulerDeadLetterQueueUrl:
+    Value: !Ref SchedulerDeadLetterQueue
+  StateMachineConsoleUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/states/home?region=${AWS::Region}#/statemachines/view/${StateMachine}'

@@ -1,0 +1,436 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 10 Data lake and analytics | Layer 10 - ingest and catalog.
+  AWS Glue Data Catalog database and the raw clickstream table (Parquet, partitioned by event
+  time), an Amazon Data Firehose stream (Direct PUT) that converts JSON events to Parquet with the
+  table schema and writes them to the raw zone with dynamic partitioning, a Glue security
+  configuration (SSE-KMS everywhere) and a scheduled Glue crawler that registers new partitions.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Catalog }
+        Parameters: [GlueDatabaseName, CrawlerSchedule]
+      - Label: { default: Ingestion }
+        Parameters: [BackupSourceRecords]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  GlueDatabaseName:
+    Type: String
+    Default: app_patterns_lake
+    AllowedPattern: '^[a-z][a-z0-9_]{1,62}$'
+    ConstraintDescription: lower-case letters, digits and underscores (Athena cannot query names with hyphens)
+    Description: >-
+      Glue Data Catalog database. Names are account-wide, so use a different one per environment in
+      the same account (the prod parameter file appends _prod).
+  CrawlerSchedule:
+    Type: String
+    Default: cron(0 3 * * ? *)
+    Description: >-
+      Cron for the raw-zone crawler (UTC). Leave empty to run it only from the transform workflow
+      (layer 20). Each run costs at least 10 DPU-minutes, so hourly is a prod-only habit.
+  BackupSourceRecords:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Also keep the original JSON records (GZIP) under clickstream-source/ before conversion. Costs
+      storage but lets you re-convert when the schema evolves. Recommended in prod.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasCrawlerSchedule: !Not [!Equals [!Ref CrawlerSchedule, '']]
+  Backup: !Equals [!Ref BackupSourceRecords, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Data Catalog: the shared "what is where, in which shape" for Firehose (schema for Parquet
+  # conversion), Glue ETL, Athena, Redshift Spectrum and QuickSight. One database per lake and
+  # environment; tables carry the zone in their name.
+  # ---------------------------------------------------------------------------
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref GlueDatabaseName
+        Description: !Sub '${ProjectName} ${Environment} data lake (raw and curated zones)'
+        LocationUri: !Sub
+          - 's3://${Bucket}/'
+          - Bucket:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedBucketName'
+
+  # Raw table: declared up front (not crawled) because Firehose needs the column list to write
+  # Parquet, and because a schema you own beats a schema a crawler guessed at 03:00. Partition keys
+  # follow Hive style (year=/month=/day=/hour=) so Athena prunes by time and the crawler only has to
+  # register new folders, never the schema.
+  RawTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref GlueDatabase
+      TableInput:
+        Name: clickstream_raw
+        Description: Clickstream events as delivered by Firehose (Parquet, event-time partitions, no cleaning)
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          compressionType: snappy
+          EXTERNAL: 'TRUE'
+          has_encrypted_data: 'true'
+        PartitionKeys:
+          - { Name: year, Type: string }
+          - { Name: month, Type: string }
+          - { Name: day, Type: string }
+          - { Name: hour, Type: string }
+        StorageDescriptor:
+          Location: !Sub
+            - 's3://${Bucket}/clickstream/'
+            - Bucket:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketName'
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          Compressed: true
+          StoredAsSubDirectories: false
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+            Parameters:
+              serialization.format: '1'
+          # event_time stays a string in raw (ISO-8601 as sent); the ETL casts it. Casting at the
+          # edge would send every oddly formatted timestamp to the error prefix instead of the lake.
+          Columns:
+            - { Name: event_id, Type: string, Comment: 'producer-generated UUID; duplicates are possible and removed in curated' }
+            - { Name: event_time, Type: string, Comment: 'ISO-8601 UTC, for example 2025-06-01T12:34:56Z' }
+            - { Name: user_id, Type: string }
+            - { Name: session_id, Type: string }
+            - { Name: event_type, Type: string, Comment: 'page_view, click, add_to_cart, purchase, ...' }
+            - { Name: page, Type: string }
+            - { Name: referrer, Type: string }
+            - { Name: user_agent, Type: string }
+            - { Name: country, Type: string, Comment: ISO 3166-1 alpha-2 }
+            - { Name: device, Type: string, Comment: 'desktop, mobile, tablet' }
+            - { Name: value, Type: double, Comment: 'monetary value for purchase events, otherwise 0' }
+
+  # ---------------------------------------------------------------------------
+  # Glue security configuration: encryption for everything Glue touches on your behalf
+  # (S3 writes, CloudWatch logs, job bookmarks). Attached to the crawler here and the job in layer 20.
+  # ---------------------------------------------------------------------------
+  GlueSecurityConfiguration:
+    Type: AWS::Glue::SecurityConfiguration
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-lake'
+      EncryptionConfiguration:
+        S3Encryptions:
+          - S3EncryptionMode: SSE-KMS
+            KmsKeyArn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        CloudWatchEncryption:
+          CloudWatchEncryptionMode: SSE-KMS
+          KmsKeyArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        JobBookmarksEncryption:
+          JobBookmarksEncryptionMode: CSE-KMS
+          KmsKeyArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # Firehose: the ingestion front door. Producers call PutRecord(Batch); Firehose buffers, extracts
+  # partition keys from each record's event_time (jq), converts JSON to Parquet with the raw table's
+  # schema and writes one object per partition per buffer flush. No servers, no consumers to scale.
+  # ---------------------------------------------------------------------------
+  FirehoseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/lake/firehose'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  FirehoseDeliveryLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref FirehoseLogGroup
+      LogStreamName: S3Delivery
+  FirehoseBackupLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref FirehoseLogGroup
+      LogStreamName: BackupDelivery
+
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-firehose-clickstream'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: firehose.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              # Firehose passes the account id as external id (confused-deputy protection).
+              StringEquals: { 'sts:ExternalId': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: firehose-to-raw-zone
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteRawZone
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+                  - !Sub
+                    - '${BucketArn}/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+              - Sid: UseKeyViaS3
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+              # Schema for the Parquet conversion is read from the catalog.
+              - Sid: ReadTableSchema
+                Effect: Allow
+                Action: [glue:GetTable, glue:GetTableVersion, glue:GetTableVersions]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${GlueDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${GlueDatabase}/${RawTable}'
+              - Sid: WriteDeliveryLogs
+                Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${FirehoseLogGroup}:log-stream:*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub '${ProjectName}-${Environment}-clickstream'
+      DeliveryStreamType: DirectPut
+      # Records are encrypted with the CMK while they sit in the Firehose buffer (in-flight at rest).
+      DeliveryStreamEncryptionConfigurationInput:
+        KeyType: CUSTOMER_MANAGED_CMK
+        KeyARN:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      ExtendedS3DestinationConfiguration:
+        BucketARN:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+        RoleARN: !GetAtt FirehoseRole.Arn
+        # Hive-style prefix built from keys extracted by the MetadataExtraction processor below.
+        # Partitioning by EVENT time (not arrival time) is what makes late events land in the right
+        # place and lets Athena prune by the columns analysts actually filter on.
+        Prefix: 'clickstream/year=!{partitionKeyFromQuery:year}/month=!{partitionKeyFromQuery:month}/day=!{partitionKeyFromQuery:day}/hour=!{partitionKeyFromQuery:hour}/'
+        # Records that fail conversion (not JSON, wrong types) or key extraction (no event_time) land
+        # here with the failure type in the path, instead of being dropped.
+        ErrorOutputPrefix: 'clickstream-errors/!{firehose:error-output-type}/!{timestamp:yyyy/MM/dd}/'
+        # Dynamic partitioning requires at least 64 MB buffers; the interval trades latency for
+        # bigger Parquet files (fewer objects, faster queries). 60 s in dev so you see data quickly.
+        BufferingHints:
+          SizeInMBs: 64
+          IntervalInSeconds: !If [IsProd, 300, 60]
+        CompressionFormat: UNCOMPRESSED   # required with format conversion; Parquet compresses internally (SNAPPY below)
+        EncryptionConfiguration:
+          KMSEncryptionConfig:
+            AWSKMSKeyARN:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: !Ref FirehoseLogGroup
+          LogStreamName: !Ref FirehoseDeliveryLogStream
+        DynamicPartitioningConfiguration:
+          Enabled: true
+          RetryOptions:
+            DurationInSeconds: 300
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: MetadataExtraction
+              Parameters:
+                - ParameterName: MetadataExtractionQuery
+                  # jq: slice the ISO-8601 timestamp into year/month/day/hour strings.
+                  ParameterValue: '{year: .event_time[0:4], month: .event_time[5:7], day: .event_time[8:10], hour: .event_time[11:13]}'
+                - ParameterName: JsonParsingEngine
+                  ParameterValue: JQ-1.6
+        # JSON in, Parquet out. Columnar storage is the single biggest lever for query cost: Athena
+        # and Spectrum read only the columns a query touches, typically 5-10x fewer bytes than JSON.
+        DataFormatConversionConfiguration:
+          Enabled: true
+          InputFormatConfiguration:
+            Deserializer:
+              OpenXJsonSerDe:
+                CaseInsensitive: true
+          OutputFormatConfiguration:
+            Serializer:
+              ParquetSerDe:
+                Compression: SNAPPY
+                WriterVersion: V2
+          SchemaConfiguration:
+            CatalogId: !Ref AWS::AccountId
+            DatabaseName: !Ref GlueDatabase
+            TableName: !Ref RawTable
+            Region: !Ref AWS::Region
+            RoleARN: !GetAtt FirehoseRole.Arn
+            VersionId: LATEST
+        # Optional copy of the untouched JSON (GZIP) so a future schema change can re-convert history.
+        S3BackupMode: !If [Backup, Enabled, Disabled]
+        S3BackupConfiguration: !If
+          - Backup
+          - BucketARN:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+            RoleARN: !GetAtt FirehoseRole.Arn
+            Prefix: 'clickstream-source/!{timestamp:yyyy/MM/dd}/'
+            ErrorOutputPrefix: 'clickstream-source-errors/!{firehose:error-output-type}/'
+            BufferingHints:
+              SizeInMBs: 64
+              IntervalInSeconds: 300
+            CompressionFormat: GZIP
+            EncryptionConfiguration:
+              KMSEncryptionConfig:
+                AWSKMSKeyARN:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            CloudWatchLoggingOptions:
+              Enabled: true
+              LogGroupName: !Ref FirehoseLogGroup
+              LogStreamName: !Ref FirehoseBackupLogStream
+          - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Crawler: registers the new hour=... folders as partitions of clickstream_raw so Glue ETL and
+  # Athena see them. It never changes the schema (UpdateBehavior LOG) and only looks at folders it
+  # has not seen (CRAWL_NEW_FOLDERS_ONLY), which keeps each run at the 10-minute minimum charge.
+  # ---------------------------------------------------------------------------
+  CrawlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-glue-crawler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: glue.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        # Catalog read/write, /aws-glue/* logs (incl. AssociateKmsKey for encrypted logs), CloudWatch metrics.
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGlueServiceRole'
+      Policies:
+        - PolicyName: crawl-raw-zone
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadRawZone
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+                  - !Sub
+                    - '${BucketArn}/clickstream/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+              # Decrypt objects via S3 and encrypt its own logs via CloudWatch Logs.
+              - Sid: UseKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey, kms:Encrypt]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  RawCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-raw-clickstream'
+      Description: Registers new event-time partitions of clickstream_raw
+      Role: !GetAtt CrawlerRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub
+              - 's3://${Bucket}/clickstream/'
+              - Bucket:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketName'
+      Schedule: !If
+        - HasCrawlerSchedule
+        - ScheduleExpression: !Ref CrawlerSchedule
+        - !Ref AWS::NoValue
+      SchemaChangePolicy:
+        UpdateBehavior: LOG      # the schema is ours; the crawler only reports drift
+        DeleteBehavior: LOG
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_NEW_FOLDERS_ONLY
+      # Partitions inherit the table schema instead of each carrying its own copy (smaller catalog,
+      # consistent types); files with compatible schemas are grouped into the one table.
+      Configuration: '{"Version":1.0,"CrawlerOutput":{"Partitions":{"AddOrUpdateBehavior":"InheritFromTable"}},"Grouping":{"TableGroupingPolicy":"CombineCompatibleSchemas"}}'
+      CrawlerSecurityConfiguration: !Ref GlueSecurityConfiguration
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 10-data-lake-analytics
+        ManagedBy: cloudformation
+
+Outputs:
+  GlueDatabaseName:
+    Value: !Ref GlueDatabase
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+  RawTableName:
+    Value: !Ref RawTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RawTableName'
+  CuratedTableName:
+    Description: Name the ETL job (layer 20) registers for the curated zone
+    Value: clickstream_curated
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+  DeliveryStreamName:
+    Description: Producers call PutRecord/PutRecordBatch on this stream
+    Value: !Ref DeliveryStream
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+  DeliveryStreamArn:
+    Value: !GetAtt DeliveryStream.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DeliveryStreamArn'
+  CrawlerName:
+    Value: !Ref RawCrawler
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CrawlerName'
+  GlueSecurityConfigurationName:
+    Value: !Ref GlueSecurityConfiguration
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-GlueSecurityConfigurationName'
+  FirehoseLogGroupName:
+    Value: !Ref FirehoseLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FirehoseLogGroupName'

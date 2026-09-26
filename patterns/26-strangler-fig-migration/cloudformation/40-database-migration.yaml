@@ -1,0 +1,694 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 26 Strangler fig migration | Layer 40 - database migration.
+  AWS DMS full load plus change data capture (CDC) from the legacy MySQL `orders` table to the
+  new service's DynamoDB table: a replication instance in the private app subnets, a MySQL
+  source endpoint that reads its credentials from Secrets Manager, a DynamoDB target endpoint,
+  a task whose object mapping writes the single-table keys the orders function expects
+  (PK=ORDER#<id>, SK=META, GSI1PK=CUSTOMER#<id>, GSI1SK=<created_at>) and EventBridge
+  notifications for task/instance state changes and failures.
+
+# ---------------------------------------------------------------------------------------------
+# PREREQUISITES (README author: these belong in the "Deployment" section)
+#
+# 1. DMS service roles. DMS insists on two IAM roles with FIXED names in the account:
+#      dms-vpc-role              (AmazonDMSVPCManagementRole)  - needed before a replication
+#                                                                subnet group can be created
+#      dms-cloudwatch-logs-role  (AmazonDMSCloudWatchLogsRole) - needed for task logging
+#    Check with `aws iam get-role --role-name dms-vpc-role`. If they do not exist either create
+#    them here by deploying with CreateDmsVpcRole=true CreateDmsCloudWatchLogsRole=true (the
+#    first time only; afterwards keep the defaults so a stack delete does not remove roles other
+#    DMS deployments in the account may rely on), or create them by hand:
+#      aws iam create-role --role-name dms-vpc-role --assume-role-policy-document \
+#        '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"dms.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+#      aws iam attach-role-policy --role-name dms-vpc-role \
+#        --policy-arn arn:aws:iam::aws:policy/service-role/AmazonDMSVPCManagementRole
+#    (same two commands for dms-cloudwatch-logs-role with AmazonDMSCloudWatchLogsRole).
+#    DependsOn cannot be conditional, so the templates below create an IMPLICIT dependency
+#    instead: a tag on the subnet group / replication instance whose value is `!Ref <role>`
+#    when the role is created here and a literal otherwise. CloudFormation only orders the
+#    creation when the Ref is actually evaluated, which is exactly what we want.
+#
+# 2. Binary log retention on the source (layer 10 post-deploy step): RDS purges binlogs as soon
+#    as they are backed up, which starves a CDC task that starts later or falls behind.
+#      CALL mysql.rds_set_configuration('binlog retention hours', 24);
+#    Layer 10 already ships the parameter group with binlog_format=ROW and
+#    binlog_row_image=FULL, the two settings DMS needs on MySQL.
+#
+# 3. The legacy schema must exist and be seeded (layer 10 step 2). This layer expects, in the
+#    schema `SourceSchemaName` (default `legacy`), a table `SourceTableName` (default `orders`):
+#      order_id INT PRIMARY KEY, customer_id INT, total DECIMAL(10,2), status VARCHAR(32),
+#      created_at DATETIME
+#    The object-mapping rule of the task refers to these column names.
+#
+# 4. Cost switch. DeployDms=true (template default) creates the replication instance, which is
+#    billed per hour whether or not a task is running (dms.t3.medium: roughly USD 60/month plus
+#    storage; Multi-AZ in prod doubles it). parameters/dev sets DeployDms=false so a plain dev
+#    deploy costs nothing; flip it to true when running the migration exercise and back to false
+#    afterwards (deleting the replication instance is the only way to stop paying for it).
+#
+# 5. The RDS-managed secret rotates every 7 days by default. See DmsSourceSecret below for why
+#    a copy exists and how to refresh it after a rotation (SourceSecretRefreshToken).
+# ---------------------------------------------------------------------------------------------
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Deployment switches }
+        Parameters: [DeployDms, CreateDmsVpcRole, CreateDmsCloudWatchLogsRole]
+      - Label: { default: Replication instance }
+        Parameters: [ReplicationInstanceClass, ReplicationInstanceStorageGb]
+      - Label: { default: Replication task }
+        Parameters: [MigrationType, SourceSchemaName, SourceTableName, SourceSecretRefreshToken]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DeployDms:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create the replication instance, endpoints, task and notifications. false deploys an empty
+      layer (useful to keep the stack order while not paying for DMS between exercises).
+  CreateDmsVpcRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create the account-wide IAM role dms-vpc-role in this stack. Set to true only if the role does not exist yet.
+  CreateDmsCloudWatchLogsRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create the account-wide IAM role dms-cloudwatch-logs-role in this stack. Set to true only if the role does not exist yet.
+  ReplicationInstanceClass:
+    Type: String
+    Default: dms.t3.medium
+    AllowedPattern: '^dms\.[a-z0-9]+\.[a-z0-9]+$'
+    Description: >-
+      Replication instance class. dms.t3.medium (2 vCPU, 4 GiB) is enough for one table with a
+      modest change rate; CDC is memory-bound, so move to dms.r6i.large if CDCLatencyTarget grows.
+  ReplicationInstanceStorageGb:
+    Type: Number
+    Default: 50
+    MinValue: 5
+    MaxValue: 6144
+    Description: Storage (GiB) for the replication instance. Holds task logs and swap files; 50 is the console default.
+  MigrationType:
+    Type: String
+    Default: full-load-and-cdc
+    AllowedValues: [full-load, cdc, full-load-and-cdc]
+    Description: >-
+      full-load-and-cdc copies the existing rows then streams changes (the strangler needs both);
+      full-load alone is a one-shot copy; cdc alone resumes streaming for a table copied earlier.
+  SourceSchemaName:
+    Type: String
+    Default: legacy
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,63}$'
+    Description: MySQL schema (database) that holds the table to migrate. Matches DbName of layer 10.
+  SourceTableName:
+    Type: String
+    Default: orders
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,63}$'
+    Description: MySQL table to migrate. Its columns are referenced by name in the object-mapping rule.
+  SourceSecretRefreshToken:
+    Type: String
+    Default: initial
+    MinLength: 1
+    MaxLength: 64
+    Description: >-
+      Change this value (for example to the current date) to re-read the RDS-managed password into
+      the DMS source secret after RDS rotated it. Any change updates the secret resource, which
+      re-resolves the dynamic reference.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    Description: Optional e-mail address subscribed to the DMS events topic (task failed/stopped, instance failover). Empty = no subscription.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  DeployDmsCondition: !Equals [!Ref DeployDms, 'true']
+  CreateDmsVpcRoleCondition: !Equals [!Ref CreateDmsVpcRole, 'true']
+  CreateDmsCloudWatchLogsRoleCondition: !Equals [!Ref CreateDmsCloudWatchLogsRole, 'true']
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  NotifyByEmail: !And [!Condition DeployDmsCondition, !Condition HasAlarmEmail]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Account-wide DMS service roles (fixed names mandated by DMS). Created only on request; see
+  # prerequisite 1. Deleting the stack deletes them, so keep the parameters false once they exist.
+  # ---------------------------------------------------------------------------
+  DmsVpcRole:
+    Type: AWS::IAM::Role
+    Condition: CreateDmsVpcRoleCondition
+    Properties:
+      RoleName: dms-vpc-role
+      Description: Lets AWS DMS manage the ENIs of replication instances in customer VPCs (name required by DMS)
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dms.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonDMSVPCManagementRole'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  DmsCloudWatchLogsRole:
+    Type: AWS::IAM::Role
+    Condition: CreateDmsCloudWatchLogsRoleCondition
+    Properties:
+      RoleName: dms-cloudwatch-logs-role
+      Description: Lets AWS DMS write task logs to CloudWatch Logs (name required by DMS)
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dms.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonDMSCloudWatchLogsRole'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Network placement. The replication instance lives in the PRIVATE APP subnets, not the data
+  # subnets: layer 00 keeps the data subnets fully isolated (no NAT route) and DMS must reach
+  # DynamoDB, KMS and CloudWatch Logs over their public endpoints (through the NAT gateways) in
+  # addition to MySQL. Secrets Manager is reached through the interface endpoint of layer 00.
+  # Egress only: nothing ever connects to a replication instance.
+  # ---------------------------------------------------------------------------
+  ReplicationSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: DeployDmsCondition
+    Properties:
+      GroupDescription: DMS replication instance - egress only (MySQL to the monolith database, HTTPS to AWS APIs)
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          DestinationSecurityGroupId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecurityGroupId'
+          Description: MySQL - full load reads and binlog streaming from the monolith database (its SG admits the VPC CIDR)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to DynamoDB, KMS, CloudWatch Logs (via NAT) and Secrets Manager (via the VPC endpoint)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-dms' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ReplicationSubnetGroup:
+    Type: AWS::DMS::ReplicationSubnetGroup
+    Condition: DeployDmsCondition
+    Properties:
+      ReplicationSubnetGroupIdentifier: !Sub '${ProjectName}-${Environment}-strangler'
+      ReplicationSubnetGroupDescription: !Sub '${ProjectName} ${Environment} private app subnets (NAT egress to DynamoDB)'
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      Tags:
+        # Implicit dependency on dms-vpc-role when it is created in this stack (see prerequisite
+        # 1): the Ref is only evaluated - and the ordering only enforced - when the condition is
+        # true. DMS rejects the subnet group if the role does not exist yet.
+        - Key: dms-vpc-role
+          Value: !If [CreateDmsVpcRoleCondition, !Ref DmsVpcRole, pre-existing]
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Replication instance. Multi-AZ in prod (a standby takes over the task on failure, so CDC
+  # resumes from the last checkpoint without operator action). Storage and the DMS-internal
+  # connection data are encrypted with the pattern's CMK from layer 10.
+  # ---------------------------------------------------------------------------
+  ReplicationInstance:
+    Type: AWS::DMS::ReplicationInstance
+    Condition: DeployDmsCondition
+    Properties:
+      ReplicationInstanceIdentifier: !Sub '${ProjectName}-${Environment}-strangler'
+      ReplicationInstanceClass: !Ref ReplicationInstanceClass
+      AllocatedStorage: !Ref ReplicationInstanceStorageGb
+      MultiAZ: !If [IsProd, true, false]
+      PubliclyAccessible: false
+      AutoMinorVersionUpgrade: true      # EngineVersion omitted on purpose: DMS picks the current default
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      ReplicationSubnetGroupIdentifier: !Ref ReplicationSubnetGroup
+      VpcSecurityGroupIds: [!Ref ReplicationSecurityGroup]
+      Tags:
+        # Same implicit-dependency trick as the subnet group, for dms-cloudwatch-logs-role
+        # (the task created on this instance has logging enabled).
+        - Key: dms-cloudwatch-logs-role
+          Value: !If [CreateDmsCloudWatchLogsRoleCondition, !Ref DmsCloudWatchLogsRole, pre-existing]
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Source credentials. DMS can read MySQL credentials from Secrets Manager, but it requires the
+  # secret to carry FOUR keys: username, password, host and port. The RDS-managed secret of
+  # layer 10 only has username and password, so this layer keeps a copy that adds host and port.
+  # The username and password are read from the RDS secret at deploy time through dynamic
+  # references (the values never appear in the template, the change set or the stack events; the
+  # !Sub only assembles the reference string, CloudFormation resolves it afterwards).
+  # Consequence: RDS rotates the managed secret every 7 days by default, and this copy does not
+  # follow. A running task keeps its connection, but the next reconnect (task restart, instance
+  # failover) fails with an authentication error. Refresh the copy by redeploying this layer with
+  # a new SourceSecretRefreshToken (ONLY=40-database-migration scripts/deploy-pattern.sh ...
+  # SourceSecretRefreshToken=$(date +%s)). For a long-running production CDC, create a dedicated
+  # MySQL replication user with a secret you control instead of the RDS admin user.
+  # ---------------------------------------------------------------------------
+  DmsSourceSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: DeployDmsCondition
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/strangler-fig/dms-source'
+      Description: !Sub 'MySQL connection for the DMS source endpoint (copy of the RDS-managed secret plus host/port; refresh token ${SourceSecretRefreshToken})'
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      SecretString: !Sub
+        - '{"username":"{{resolve:secretsmanager:${SecretArn}:SecretString:username}}","password":"{{resolve:secretsmanager:${SecretArn}:SecretString:password}}","host":"${Host}","port":${Port}}'
+        - SecretArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+          Host:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbEndpointAddress'
+          Port:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbEndpointPort'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # DMS assumes this role to read the secret above. The trust principal is the REGIONAL DMS
+  # principal (dms.<region>.amazonaws.com): the endpoint creation fails with the global one.
+  DmsSecretsAccessRole:
+    Type: AWS::IAM::Role
+    Condition: DeployDmsCondition
+    Properties:
+      Description: Lets the DMS source endpoint read the MySQL credentials from Secrets Manager
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: !Sub 'dms.${AWS::Region}.amazonaws.com' }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: read-dms-source-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSourceSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DmsSourceSecret
+              # The secret is encrypted with the pattern's CMK; decrypt only through Secrets Manager.
+              - Sid: DecryptSourceSecret
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Endpoints. The source is the monolith's MySQL (TLS required; RDS presents an Amazon-signed
+  # certificate). The target is DynamoDB, which DMS writes to through a service role instead of
+  # a connection string.
+  # ---------------------------------------------------------------------------
+  SourceEndpoint:
+    Type: AWS::DMS::Endpoint
+    Condition: DeployDmsCondition
+    Properties:
+      EndpointIdentifier: !Sub '${ProjectName}-${Environment}-legacy-mysql'
+      EndpointType: source
+      EngineName: mysql
+      SslMode: require
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      MySqlSettings:
+        SecretsManagerAccessRoleArn: !GetAtt DmsSecretsAccessRole.Arn
+        SecretsManagerSecretId: !Ref DmsSourceSecret
+        EventsPollInterval: 5          # seconds between binlog polls when the source is idle
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # DMS writes the orders table and its two control tables (rows it could not apply during full
+  # load or CDC land there; empty tables are the success signal). CreateTable/DeleteTable are
+  # needed for those control tables only - the orders table already exists (TargetTablePrepMode
+  # DO_NOTHING below). ListTables has no resource-level permission.
+  DmsDynamoDbRole:
+    Type: AWS::IAM::Role
+    Condition: DeployDmsCondition
+    Properties:
+      Description: Lets the DMS target endpoint write the orders table and the DMS control tables
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dms.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: write-orders-table
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteOrdersAndControlTables
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:CreateTable
+                  - dynamodb:DescribeTable
+                  - dynamodb:DeleteTable
+                  - dynamodb:DeleteItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/awsdms_apply_exceptions'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/awsdms_full_load_exceptions'
+              - Sid: ListTables
+                Effect: Allow
+                Action: dynamodb:ListTables
+                Resource: '*'
+              # The orders table is encrypted with the pattern's CMK (layer 20); DynamoDB calls
+              # KMS on behalf of the writer, hence the ViaService condition.
+              - Sid: UseOrdersTableKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:Encrypt
+                  - kms:GenerateDataKey*
+                  - kms:DescribeKey
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  TargetEndpoint:
+    Type: AWS::DMS::Endpoint
+    Condition: DeployDmsCondition
+    Properties:
+      EndpointIdentifier: !Sub '${ProjectName}-${Environment}-orders-dynamodb'
+      EndpointType: target
+      EngineName: dynamodb
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      DynamoDbSettings:
+        ServiceAccessRoleArn: !GetAtt DmsDynamoDbRole.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # The task. Table mappings and task settings are JSON STRINGS (the resource schema wants
+  # strings, not objects). Inside the !Sub, the DMS column placeholders are written ${!column}
+  # so that CloudFormation emits a literal ${column} for DMS to expand.
+  #
+  # Object mapping (map-record-to-record) - one MySQL row becomes one item shaped exactly like
+  # the ones the orders function writes (see layer 20):
+  #   PK        ORDER#<order_id>          SK       META
+  #   GSI1PK    CUSTOMER#<customer_id>    GSI1SK   <created_at>
+  #   orderId, customerId, createdAt      renamed copies of the snake_case columns (strings)
+  #   total, status                       NOT mapped and NOT excluded: DMS copies them under
+  #                                       their own (already matching) names with their native
+  #                                       types - DECIMAL -> N, VARCHAR -> S - which a "scalar
+  #                                       string" mapping could not do (the function stores
+  #                                       total as a number).
+  #   origin    legacy-cdc                constant, so a reader can tell where an item came from
+  # created_at arrives as "YYYY-MM-DD HH:MM:SS" while the new service writes ISO-8601 with a T:
+  # both sort correctly in GSI1SK; a reconciliation job can normalise them if it matters.
+  #
+  # Task settings: TargetTablePrepMode DO_NOTHING because layer 20 already created the table
+  # with the right key schema, GSI, encryption and PITR (DMS would otherwise create a bare
+  # table). Limited LOB mode because the table has no LOB columns (fastest path). Recoverable
+  # errors (network blips, throttling) retry forever with back-off; data errors are logged and
+  # the row skipped (it lands in awsdms_apply_exceptions); a table-level error suspends the
+  # table so an operator can decide. BatchApplyEnabled false: DynamoDB targets apply row by
+  # row. Validation is not supported for DynamoDB targets, hence disabled.
+  # ---------------------------------------------------------------------------
+  ReplicationTask:
+    Type: AWS::DMS::ReplicationTask
+    Condition: DeployDmsCondition
+    Properties:
+      ReplicationTaskIdentifier: !Sub '${ProjectName}-${Environment}-orders-to-dynamodb'
+      MigrationType: !Ref MigrationType
+      ReplicationInstanceArn: !Ref ReplicationInstance
+      SourceEndpointArn: !Ref SourceEndpoint
+      TargetEndpointArn: !Ref TargetEndpoint
+      TableMappings: !Sub
+        - |
+          {
+            "rules": [
+              {
+                "rule-type": "selection",
+                "rule-id": "1",
+                "rule-name": "select-legacy-orders",
+                "object-locator": { "schema-name": "${SourceSchemaName}", "table-name": "${SourceTableName}" },
+                "rule-action": "include"
+              },
+              {
+                "rule-type": "object-mapping",
+                "rule-id": "2",
+                "rule-name": "orders-to-single-table-item",
+                "rule-action": "map-record-to-record",
+                "object-locator": { "schema-name": "${SourceSchemaName}", "table-name": "${SourceTableName}" },
+                "target-table-name": "${OrdersTableName}",
+                "mapping-parameters": {
+                  "partition-key-name": "PK",
+                  "sort-key-name": "SK",
+                  "exclude-columns": ["order_id", "customer_id", "created_at"],
+                  "attribute-mappings": [
+                    { "target-attribute-name": "PK", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "ORDER#${!order_id}" },
+                    { "target-attribute-name": "SK", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "META" },
+                    { "target-attribute-name": "GSI1PK", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "CUSTOMER#${!customer_id}" },
+                    { "target-attribute-name": "GSI1SK", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "${!created_at}" },
+                    { "target-attribute-name": "orderId", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "${!order_id}" },
+                    { "target-attribute-name": "customerId", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "${!customer_id}" },
+                    { "target-attribute-name": "createdAt", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "${!created_at}" },
+                    { "target-attribute-name": "origin", "attribute-type": "scalar", "attribute-sub-type": "string", "value": "legacy-cdc" }
+                  ]
+                }
+              }
+            ]
+          }
+        - OrdersTableName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+      ReplicationTaskSettings: |
+        {
+          "TargetMetadata": { "TargetSchema": "", "SupportLobs": false, "FullLobMode": false, "LimitedSizeLobMode": true, "LobMaxSize": 32, "ParallelLoadThreads": 4, "BatchApplyEnabled": false },
+          "FullLoadSettings": { "TargetTablePrepMode": "DO_NOTHING", "MaxFullLoadSubTasks": 4, "CommitRate": 1000 },
+          "Logging": { "EnableLogging": true, "LogComponents": [ { "Id": "SOURCE_CAPTURE", "Severity": "LOGGER_SEVERITY_DEFAULT" }, { "Id": "TARGET_APPLY", "Severity": "LOGGER_SEVERITY_DEFAULT" } ] },
+          "ControlTablesSettings": { "ControlSchema": "", "StatusTableEnabled": false },
+          "ErrorBehavior": { "DataErrorPolicy": "LOG_ERROR", "TableErrorPolicy": "SUSPEND_TABLE", "RecoverableErrorCount": -1, "RecoverableErrorInterval": 5, "RecoverableErrorThrottling": true, "RecoverableErrorThrottlingMax": 1800, "ApplyErrorDeletePolicy": "IGNORE_RECORD", "ApplyErrorInsertPolicy": "LOG_ERROR", "ApplyErrorUpdatePolicy": "LOG_ERROR", "FullLoadIgnoreConflicts": true },
+          "ValidationSettings": { "EnableValidation": false }
+        }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Notifications. Replication instances created today run DMS 3.5+, which publishes its events
+  # to EventBridge (the SNS event-subscription API is the legacy path for 3.4.5 and earlier), so
+  # an EventBridge rule on the default bus forwards task and instance state changes (started,
+  # stopped, FAILED, failover, low storage) to a topic. Why a dedicated topic and key rather than
+  # the alarm topic of layer 10: that topic's policy and CMK only trust CloudWatch, and encrypted
+  # topics need the PUBLISHING service (here events.amazonaws.com) in the key policy.
+  # ---------------------------------------------------------------------------
+  DmsEventsKey:
+    Type: AWS::KMS::Key
+    Condition: DeployDmsCondition
+    DeletionPolicy: Delete            # transport-only key: nothing durable is encrypted with it
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} DMS event notifications topic key'
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowEventBridgeAndSns
+            Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+                - sns.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  DmsEventsTopic:
+    Type: AWS::SNS::Topic
+    Condition: DeployDmsCondition
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-dms-events'
+      DisplayName: !Sub '${ProjectName} ${Environment} DMS events'
+      KmsMasterKeyId: !Ref DmsEventsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 26-strangler-fig-migration }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Only the rule below may publish (aws:SourceArn = the rule; confused-deputy protection). No
+  # cycle: the topic policy depends on the rule, the rule on the topic, the topic on nothing.
+  DmsEventsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: DeployDmsCondition
+    Properties:
+      Topics: [!Ref DmsEventsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowDmsEventsRule
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref DmsEventsTopic
+            Condition:
+              ArnEquals: { 'aws:SourceArn': !GetAtt DmsEventsRule.Arn }
+
+  DmsEventsRule:
+    Type: AWS::Events::Rule
+    Condition: DeployDmsCondition
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dms-events'
+      Description: Task and replication instance state changes and failures of the strangler fig migration
+      State: ENABLED
+      EventPattern:
+        source: [aws.dms]
+        detail-type:
+          - DMS Replication Task State Change
+          - DMS Replication Instance State Change
+        resources:                   # this pattern's task and instance only
+          - !Ref ReplicationTask
+          - !Ref ReplicationInstance
+      Targets:
+        - Id: dms-events-topic
+          Arn: !Ref DmsEventsTopic
+
+  DmsEventsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: NotifyByEmail
+    Properties:
+      TopicArn: !Ref DmsEventsTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+Outputs:
+  ReplicationInstanceArn:
+    Condition: DeployDmsCondition
+    Value: !Ref ReplicationInstance
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReplicationInstanceArn'
+  ReplicationInstanceIdentifier:
+    Condition: DeployDmsCondition
+    Description: Dimension value (ReplicationInstanceIdentifier) for AWS/DMS metrics
+    Value: !Sub '${ProjectName}-${Environment}-strangler'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReplicationInstanceIdentifier'
+  ReplicationTaskArn:
+    Condition: DeployDmsCondition
+    Description: Task ARN for start/stop/describe CLI calls
+    Value: !Ref ReplicationTask
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReplicationTaskArn'
+  ReplicationTaskIdentifier:
+    Condition: DeployDmsCondition
+    Description: Human-readable task identifier (console, event subscriptions)
+    Value: !Sub '${ProjectName}-${Environment}-orders-to-dynamodb'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReplicationTaskIdentifier'
+  ReplicationTaskResourceId:
+    Condition: DeployDmsCondition
+    Description: >-
+      External resource id of the task (last element of the ARN). This, not the identifier, is
+      the ReplicationTaskIdentifier dimension of AWS/DMS task metrics and the task log stream name.
+    Value: !Select [6, !Split [':', !Ref ReplicationTask]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReplicationTaskResourceId'
+  SourceEndpointArn:
+    Condition: DeployDmsCondition
+    Value: !Ref SourceEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SourceEndpointArn'
+  TargetEndpointArn:
+    Condition: DeployDmsCondition
+    Value: !Ref TargetEndpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TargetEndpointArn'
+  DmsEventsTopicArn:
+    Condition: DeployDmsCondition
+    Description: SNS topic receiving DMS task/instance state changes and failures
+    Value: !Ref DmsEventsTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DmsEventsTopicArn'
+  StartTaskCommand:
+    Condition: DeployDmsCondition
+    Description: CloudFormation creates the task stopped; this starts the full load followed by CDC
+    Value: !Sub 'aws dms start-replication-task --replication-task-arn ${ReplicationTask} --start-replication-task-type start-replication --region ${AWS::Region}'

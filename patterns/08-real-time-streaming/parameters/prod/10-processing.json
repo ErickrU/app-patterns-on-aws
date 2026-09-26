@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ProducerEventsPerRun", "ParameterValue": "1000" },
+  { "ParameterKey": "ConsumerBatchSize", "ParameterValue": "200" },
+  { "ParameterKey": "ParallelizationFactorProd", "ParameterValue": "4" }
+]

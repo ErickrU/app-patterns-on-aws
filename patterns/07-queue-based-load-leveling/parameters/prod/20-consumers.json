@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "EnableFifoVariant", "ParameterValue": "false" },
+  { "ParameterKey": "LambdaMaxConcurrency", "ParameterValue": "50" },
+  { "ParameterKey": "FargateMaxTasks", "ParameterValue": "20" },
+  { "ParameterKey": "BacklogPerTaskTarget", "ParameterValue": "100" }
+]

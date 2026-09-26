@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "RoutingMode", "ParameterValue": "static" },
+  { "ParameterKey": "EnableFailoverOrigin", "ParameterValue": "false" },
+  { "ParameterKey": "PriceClass", "ParameterValue": "PriceClass_100" }
+]

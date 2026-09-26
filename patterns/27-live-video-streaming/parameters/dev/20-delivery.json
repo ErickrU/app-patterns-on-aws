@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "PriceClass", "ParameterValue": "PriceClass_100" },
+  { "ParameterKey": "EnableAccessLogs", "ParameterValue": "true" }
+]

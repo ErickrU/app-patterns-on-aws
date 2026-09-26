@@ -1,0 +1,295 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (snapshot/retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 03 Microservices on ECS Fargate | Layer 20 - data.
+  One datastore per service, owned by that service: a DynamoDB table for the "orders" service
+  (on-demand, PITR, TTL, GSI, CMK) and an Aurora PostgreSQL Serverless v2 cluster for the
+  "catalog" service (writer + reader in prod, scales to zero ACU in dev, password managed by
+  Secrets Manager, Data API enabled).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Catalog database (Aurora PostgreSQL Serverless v2) }
+        Parameters: [DbName, DbEngineVersion, DbMinCapacityAcu, DbMaxCapacityAcu]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DbName:
+    Type: String
+    Default: catalog
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,62}$'
+    Description: Initial database name in the catalog cluster.
+  DbEngineVersion:
+    Type: String
+    Default: '16.4'
+    Description: Aurora PostgreSQL version. 16.3+ supports scaling to 0 ACU (automatic pause) and the Data API.
+  DbMinCapacityAcu:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 256
+    Description: >-
+      Minimum Aurora Capacity Units (1 ACU = 2 GiB RAM + matching CPU/network). 0 lets the cluster
+      pause after 10 idle minutes in dev/staging (first query then takes ~15 s). Prod uses at least 2.
+  DbMaxCapacityAcu:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 256
+    Description: Maximum ACU the writer (and each reader) can scale to. Prod parameters raise this.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Orders service: DynamoDB. Orders are written once, read by id or listed per customer, and
+  # grow without bound - the shape DynamoDB is built for. Keys:
+  #   pk = CUSTOMER#<id>   sk = ORDER#<createdAt>#<orderId>     -> a customer's orders, newest first
+  #   gsi1pk = STATUS#<status>  gsi1sk = <createdAt>#<orderId>  -> all PENDING orders for a worker
+  # ---------------------------------------------------------------------------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-orders'
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: !If [IsProd, 35, 7]
+      TimeToLiveSpecification:
+        AttributeName: expiresAt   # e.g. abandoned carts / expired reservations disappear for free
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES   # ready for event publishing (order placed -> other services)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: Service, Value: orders }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Catalog service: Aurora PostgreSQL Serverless v2. Products, categories, prices and their
+  # relationships are relational; the team wants SQL, constraints and joins. Serverless v2 scales
+  # capacity in half-ACU steps within seconds and (from 16.3) pauses completely when idle.
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-catalog-subnets'
+      DBSubnetGroupDescription: Isolated data subnets for the catalog cluster
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DbClusterParameterGroup:
+    Type: AWS::RDS::DBClusterParameterGroup
+    Properties:
+      Description: Aurora PostgreSQL 16 settings for the catalog service
+      Family: aurora-postgresql16
+      Parameters:
+        rds.force_ssl: '1'                 # TLS from the tasks is mandatory (SEC 9)
+        log_min_duration_statement: '1000' # log statements slower than 1 s
+        log_connections: '1'
+        log_disconnections: '1'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Enhanced Monitoring: OS-level metrics at 60 s granularity.
+  DbMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: monitoring.rds.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole'
+
+  CatalogCluster:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBClusterIdentifier: !Sub '${ProjectName}-${Environment}-catalog'
+      Engine: aurora-postgresql
+      EngineVersion: !Ref DbEngineVersion
+      DatabaseName: !Ref DbName
+      Port: 5432
+      # Admin credentials are generated and rotated by Secrets Manager; nothing passes through a template.
+      MasterUsername: catalogadmin
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      # Serverless v2: every instance in the cluster scales between these bounds independently.
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: !If [IsProd, 2, !Ref DbMinCapacityAcu]
+        MaxCapacity: !Ref DbMaxCapacityAcu
+        SecondsUntilAutoPause: !If [IsProd, !Ref AWS::NoValue, 600]   # idle time before pausing (MinCapacity 0 only)
+      # Data API: SQL over HTTPS with IAM auth - no VPC access needed for migrations, CLI checks or Lambda.
+      EnableHttpEndpoint: true
+      StorageEncrypted: true
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBClusterParameterGroupName: !Ref DbClusterParameterGroup
+      VpcSecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+      BackupRetentionPeriod: !If [IsProd, 35, 7]
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:30-sun:05:30
+      CopyTagsToSnapshot: true
+      DeletionProtection: !If [IsProd, true, false]
+      EnableCloudwatchLogsExports: [postgresql]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: Service, Value: catalog }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Writer instance. db.serverless means "size me with the cluster's ACU range".
+  CatalogWriter:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-catalog-1'
+      DBClusterIdentifier: !Ref CatalogCluster
+      Engine: aurora-postgresql
+      DBInstanceClass: db.serverless
+      PubliclyAccessible: false
+      AutoMinorVersionUpgrade: true
+      PromotionTier: 0
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: !If [IsProd, true, false]
+      PerformanceInsightsKMSKeyId: !If
+        - IsProd
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        - !Ref AWS::NoValue
+      PerformanceInsightsRetentionPeriod: !If [IsProd, 7, !Ref AWS::NoValue]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: catalog }
+
+  # Reader (prod only): in another AZ, receives reads through the reader endpoint and becomes the
+  # writer within ~30 s if the writer fails. Aurora storage is shared, so there is nothing to sync.
+  CatalogReader:
+    Type: AWS::RDS::DBInstance
+    Condition: IsProd
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-catalog-2'
+      DBClusterIdentifier: !Ref CatalogCluster
+      Engine: aurora-postgresql
+      DBInstanceClass: db.serverless
+      PubliclyAccessible: false
+      AutoMinorVersionUpgrade: true
+      PromotionTier: 1
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: true
+      PerformanceInsightsKMSKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      PerformanceInsightsRetentionPeriod: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: catalog }
+
+Outputs:
+  OrdersTableName:
+    Value: !Ref OrdersTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+  OrdersTableArn:
+    Value: !GetAtt OrdersTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+  OrdersTableStreamArn:
+    Value: !GetAtt OrdersTable.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableStreamArn'
+  DbEndpoint:
+    Description: Writer endpoint of the catalog cluster
+    Value: !GetAtt CatalogCluster.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  DbReaderEndpoint:
+    Description: Reader endpoint (load-balances across readers; falls back to the writer in dev)
+    Value: !GetAtt CatalogCluster.ReadEndpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbReaderEndpoint'
+  DbPort:
+    Value: !GetAtt CatalogCluster.Endpoint.Port
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbPort'
+  DbName:
+    Value: !Ref DbName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbName'
+  DbSecretArn:
+    Description: Secrets Manager secret (managed by RDS) with username/password
+    Value: !GetAtt CatalogCluster.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+  DbClusterIdentifier:
+    Value: !Ref CatalogCluster
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+  DbClusterArn:
+    Description: Cluster ARN (needed by the Data API)
+    Value: !GetAtt CatalogCluster.DBClusterArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+  DbWriterInstanceIdentifier:
+    Value: !Ref CatalogWriter
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbWriterInstanceIdentifier'

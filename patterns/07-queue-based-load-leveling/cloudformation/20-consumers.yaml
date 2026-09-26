@@ -1,0 +1,670 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 07 Queue-based load leveling | Layer 20 - consumers.
+  Two consumers draining the same work queue at their own pace: (a) a Python 3.12 / arm64 Lambda
+  function behind an SQS event source mapping with MaximumConcurrency, batching window and partial
+  batch failure reporting, and (b) an ECS Fargate service (Graviton) in the private subnets whose
+  Application Auto Scaling target-tracking policy uses metric math (messages visible / running
+  tasks = backlog per task). Both write results to the DynamoDB table with a conditional put that
+  makes duplicate deliveries harmless. Optional Lambda event source on the FIFO queue.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Lambda consumer }
+        Parameters: [LambdaConsumerEnabled, LambdaMaxConcurrency, EnableFifoVariant]
+      - Label: { default: Fargate consumer }
+        Parameters: [FargateMaxTasks, BacklogPerTaskTarget, ConsumerImage]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  LambdaConsumerEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Poll the work queue with the Lambda consumer. Set to false to watch the Fargate fleet scale
+      on its own (both consumers compete for the same messages when enabled).
+  LambdaMaxConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 2
+    MaxValue: 1000
+    Description: >-
+      Maximum concurrent Lambda invocations the SQS poller may start (event source MaximumConcurrency).
+      This is the ceiling on how fast the Lambda side drains the queue, and the knob that protects a
+      downstream with a fixed capacity (database connections, partner rate limit).
+  EnableFifoVariant:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Must match layer 10. Adds a Lambda event source mapping on the FIFO queue.
+  FargateMaxTasks:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 500
+    Description: Upper bound of the Fargate consumer fleet (the safety net for cost, not the target).
+  BacklogPerTaskTarget:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: >-
+      Target for the scaling metric "messages visible / running tasks". Derive it from your latency
+      goal: acceptable queue delay (s) x messages one task processes per second. A task doing 5 jobs/s
+      with a 20 s target delay gives 100.
+  ConsumerImage:
+    Type: String
+    Default: public.ecr.aws/docker/library/python:3.12-slim
+    Description: >-
+      Container image for the Fargate consumer. The demo installs boto3 at start-up and runs the
+      script stored in Parameter Store; a real fleet bakes code and dependencies into an ECR image.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  LambdaOn: !Equals [!Ref LambdaConsumerEnabled, 'true']
+  Fifo: !Equals [!Ref EnableFifoVariant, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups: created explicitly so retention and encryption are under our control.
+  # ---------------------------------------------------------------------------
+  LambdaConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/load-leveling/lambda-consumer'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  FargateConsumerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/load-leveling/fargate-consumer'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # (a) Lambda consumer. The event source mapping is the poller: it long-polls the queue with the
+  # function's role, batches messages and invokes the function. Three settings matter:
+  #  * BatchSize 10 + MaximumBatchingWindowInSeconds 5: up to 10 messages or 5 s, whichever first.
+  #  * ReportBatchItemFailures: only the records the function names come back; the rest are deleted.
+  #  * ScalingConfig.MaximumConcurrency: a hard ceiling on parallel invocations that, unlike reserved
+  #    concurrency, never throttles the poller (it simply stops taking more).
+  # ---------------------------------------------------------------------------
+  LambdaConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lambda-consumer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: lambda-consumer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LambdaConsumerLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              # The poller runs with this role: receive, delete and (on failure) shorten visibility.
+              - Sid: PollQueues
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource: !If
+                  - Fifo
+                  - - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueArn'
+                    - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderedJobsQueueArn'
+                  - - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueArn'
+              - Sid: RecordResults
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResultsTableArn'
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  LambdaConsumerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-lambda-consumer'
+      Description: SQS job consumer with partial batch failures and idempotent result writes - app-patterns-on-aws 07
+      Runtime: python3.12
+      Architectures: [arm64]           # Graviton: ~20% cheaper per GB-second
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60                      # the queue's visibility timeout (layer 10) is 6x this value
+      Role: !GetAtt LambdaConsumerRole.Arn
+      TracingConfig: { Mode: Active }
+      # Text format on purpose: the function prints Embedded Metric Format lines, which must reach
+      # the log group unwrapped to become metrics.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref LambdaConsumerLogGroup
+      Environment:
+        Variables:
+          RESULTS_TABLE:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResultsTableName'
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+          CONSUMER_NAME: lambda
+      Code:
+        # Inline for a self-contained pattern (4 KB limit). The same logic, packaged, would be a
+        # normal deployment artefact.
+        ZipFile: |
+          import json, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          TABLE = boto3.resource("dynamodb").Table(os.environ["RESULTS_TABLE"])
+          NAME, NAMESPACE = os.environ["CONSUMER_NAME"], os.environ["METRIC_NAMESPACE"]
+          TTL = 30 * 86400
+          MARGIN_MS = 3000   # time to write the result and return the batch response
+
+
+          def work(job):
+              """Simulated job: sleeps durationMs (max 30 s); jobType "poison" always fails (see README, Validation)."""
+              if job.get("jobType") == "poison":
+                  raise RuntimeError("poison job: downstream rejected it")
+              ms = min(int(job.get("durationMs", 200)), 30000)
+              time.sleep(ms / 1000)
+              return {"jobType": job.get("jobType"), "durationMs": ms}
+
+
+          def record(job_id, result, rc):
+              """First writer wins: a duplicate delivery (at-least-once SQS, retried batch) fails the condition."""
+              now = int(time.time())
+              try:
+                  TABLE.put_item(Item={"jobId": job_id, "status": "done", "consumer": NAME, "result": result,
+                                       "receiveCount": int(rc), "processedAt": now, "expiresAt": now + TTL},
+                                 ConditionExpression="attribute_not_exists(jobId)")
+                  return True
+              except ClientError as e:
+                  if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                      return False
+                  raise
+
+
+          def handler(event, context):
+              failures, done, dupes = [], 0, 0
+              for rec in event["Records"]:
+                  rc = rec["attributes"].get("ApproximateReceiveCount", "1")
+                  try:
+                      job = json.loads(rec["body"])
+                      # Respect the function timeout: records there is no time left for go back to the
+                      # queue unprocessed instead of being killed mid-flight and retried as a whole batch.
+                      if context.get_remaining_time_in_millis() < min(int(job.get("durationMs", 200)), 30000) + MARGIN_MS:
+                          failures.append({"itemIdentifier": rec["messageId"]})
+                          continue
+                      result = work(job)
+                      if record(rec["messageId"], result, rc):
+                          done += 1
+                      else:
+                          dupes += 1
+                  except Exception as e:
+                      print(json.dumps({"event": "job_failed", "messageId": rec["messageId"], "error": str(e), "receiveCount": rc}))
+                      failures.append({"itemIdentifier": rec["messageId"]})
+              # Embedded Metric Format: one log line becomes three custom metrics, no API call needed.
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [
+                                    {"Namespace": NAMESPACE, "Dimensions": [["Consumer"]],
+                                     "Metrics": [{"Name": "JobsProcessed", "Unit": "Count"},
+                                                 {"Name": "DuplicatesSkipped", "Unit": "Count"},
+                                                 {"Name": "JobsFailed", "Unit": "Count"}]}]},
+                                "Consumer": NAME, "JobsProcessed": done, "DuplicatesSkipped": dupes,
+                                "JobsFailed": len(failures), "requestId": context.aws_request_id}))
+              return {"batchItemFailures": failures}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  JobsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueArn'
+      FunctionName: !Ref LambdaConsumerFunction
+      Enabled: !If [LambdaOn, true, false]
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5      # wait up to 5 s to fill a batch: fewer, larger invocations
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: !Ref LambdaMaxConcurrency
+
+  # FIFO source (optional): one batch per message group at a time, so ordering is preserved per
+  # group while different groups are processed in parallel up to MaximumConcurrency.
+  OrderedJobsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: Fifo
+    Properties:
+      EventSourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderedJobsQueueArn'
+      FunctionName: !Ref LambdaConsumerFunction
+      Enabled: !If [LambdaOn, true, false]
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]   # on FIFO, the failed record and everything after it in the group come back
+      ScalingConfig:
+        MaximumConcurrency: !Ref LambdaMaxConcurrency
+
+  # ---------------------------------------------------------------------------
+  # (b) ECS Fargate consumer fleet. Long-running pollers for jobs that do not fit Lambda (minutes
+  # of work, large dependencies, persistent connections, GPUs). The fleet scales on *backlog per
+  # task*, the only metric that says "are there enough of us": CPU is meaningless for I/O-bound
+  # pollers, and raw queue depth ignores how many tasks are already draining it.
+  # ---------------------------------------------------------------------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${ProjectName}-${Environment}-consumers'
+      # Container Insights publishes RunningTaskCount per service, the denominator of the scaling metric.
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # No inbound rules at all: a poller only makes outbound calls (SQS, DynamoDB via the gateway
+  # endpoint, CloudWatch Logs, image registry and PyPI through the NAT gateway).
+  ConsumerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-consumer-sg'
+      GroupDescription: Fargate queue consumers - outbound HTTPS only, no inbound
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS APIs, ECR Public and PyPI
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-consumer-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # The consumer script lives in Parameter Store and is injected as a container secret at start,
+  # which keeps the pattern free of image builds. Under 4 KB (standard parameter tier). Editing the
+  # parameter and restarting the service is a "deployment" of the demo consumer.
+  FargateConsumerCode:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/load-leveling/fargate-consumer-code'
+      Type: String
+      Tier: Standard
+      Description: Python source of the Fargate queue consumer (demo)
+      Value: |
+        import json, os, signal, time
+        import boto3
+        from botocore.exceptions import ClientError
+
+        SQS = boto3.client("sqs")
+        TABLE = boto3.resource("dynamodb").Table(os.environ["RESULTS_TABLE"])
+        QUEUE, NAMESPACE = os.environ["QUEUE_URL"], os.environ["METRIC_NAMESPACE"]
+        VISIBILITY = int(os.environ.get("VISIBILITY_TIMEOUT", "360"))
+        TTL, running = 30 * 86400, True
+
+
+        def stop(*_):
+            """SIGTERM from ECS (scale-in, deployment): finish the batch in hand, then exit cleanly."""
+            global running
+            running = False
+
+
+        signal.signal(signal.SIGTERM, stop)
+
+
+        def work(msg):
+            job = json.loads(msg["Body"])
+            if job.get("jobType") == "poison":
+                raise RuntimeError("poison job: downstream rejected it")
+            ms = min(int(job.get("durationMs", 200)), 30000)
+            if ms > 20000:   # long job: heartbeat the visibility timeout so no other consumer picks it up
+                SQS.change_message_visibility(QueueUrl=QUEUE, ReceiptHandle=msg["ReceiptHandle"], VisibilityTimeout=VISIBILITY)
+            time.sleep(ms / 1000)
+            return {"jobType": job.get("jobType"), "durationMs": ms}
+
+
+        def record(job_id, result, rc):
+            """First writer wins: a duplicate delivery fails the condition and is simply deleted."""
+            now = int(time.time())
+            try:
+                TABLE.put_item(Item={"jobId": job_id, "status": "done", "consumer": "fargate", "result": result,
+                                     "receiveCount": int(rc), "processedAt": now, "expiresAt": now + TTL},
+                               ConditionExpression="attribute_not_exists(jobId)")
+                return True
+            except ClientError as e:
+                if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                    return False
+                raise
+
+
+        def emf(done, dupes, failed):
+            print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [
+                {"Namespace": NAMESPACE, "Dimensions": [["Consumer"]],
+                 "Metrics": [{"Name": "JobsProcessed", "Unit": "Count"}, {"Name": "DuplicatesSkipped", "Unit": "Count"},
+                             {"Name": "JobsFailed", "Unit": "Count"}]}]},
+                "Consumer": "fargate", "JobsProcessed": done, "DuplicatesSkipped": dupes, "JobsFailed": failed}), flush=True)
+
+
+        print(json.dumps({"event": "consumer_started", "queue": QUEUE}), flush=True)
+        while running:
+            msgs = SQS.receive_message(QueueUrl=QUEUE, MaxNumberOfMessages=10, WaitTimeSeconds=20,
+                                       AttributeNames=["ApproximateReceiveCount"]).get("Messages", [])
+            done, dupes, failed, delete = 0, 0, 0, []
+            for m in msgs:
+                rc = m["Attributes"].get("ApproximateReceiveCount", "1")
+                try:
+                    if record(m["MessageId"], work(m), rc):
+                        done += 1
+                    else:
+                        dupes += 1
+                    delete.append({"Id": m["MessageId"], "ReceiptHandle": m["ReceiptHandle"]})
+                except Exception as e:
+                    # Not deleted: it comes back. Shorten the wait with exponential back-off instead of the
+                    # full visibility timeout; after MaxReceiveCount receives SQS parks it in the DLQ.
+                    failed += 1
+                    print(json.dumps({"event": "job_failed", "messageId": m["MessageId"], "error": str(e), "receiveCount": rc}), flush=True)
+                    SQS.change_message_visibility(QueueUrl=QUEUE, ReceiptHandle=m["ReceiptHandle"],
+                                                  VisibilityTimeout=min(15 * 2 ** int(rc), VISIBILITY))
+            if delete:
+                SQS.delete_message_batch(QueueUrl=QUEUE, Entries=delete)
+            if msgs:
+                emf(done, dupes, failed)
+        print(json.dumps({"event": "consumer_stopped", "reason": "SIGTERM"}), flush=True)
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 07-queue-based-load-leveling
+
+  # Execution role: what the ECS agent needs to *start* the task (logs, the code parameter).
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-consumer-exec'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start-task
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt FargateConsumerLogGroup.Arn
+              - Sid: ReadConsumerCode
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${FargateConsumerCode}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Task role: what the *code* may do. Same scope as the Lambda consumer.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-consumer-task'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: consume-jobs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PollQueue
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueArn'
+              - Sid: RecordResults
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResultsTableArn'
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${Environment}-fargate-consumer'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'          # 0.25 vCPU is plenty for an I/O-bound poller; scale out, not up
+      Memory: '512'
+      RuntimePlatform:
+        CpuArchitecture: ARM64            # Graviton: ~20% cheaper than x86 Fargate
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: consumer
+          Image: !Ref ConsumerImage
+          Essential: true
+          # Install the SDK, then run the script delivered through the CONSUMER_CODE secret. A real
+          # image has both baked in and can run with ReadonlyRootFilesystem: true.
+          Command:
+            - sh
+            - -c
+            - 'pip install --quiet --no-cache-dir --disable-pip-version-check boto3 && exec python3 -c "$CONSUMER_CODE"'
+          StopTimeout: 120   # give in-flight jobs up to 2 minutes after SIGTERM before SIGKILL (Fargate maximum)
+          Environment:
+            - Name: QUEUE_URL
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueUrl'
+            - Name: RESULTS_TABLE
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResultsTableName'
+            - Name: METRIC_NAMESPACE
+              Value: !Sub '${ProjectName}/${Environment}'
+            - Name: VISIBILITY_TIMEOUT
+              Value: '360'
+            - Name: AWS_DEFAULT_REGION
+              Value: !Ref AWS::Region
+          Secrets:
+            - Name: CONSUMER_CODE
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${FargateConsumerCode}'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref FargateConsumerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: consumer
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ConsumerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub '${ProjectName}-${Environment}-fargate-consumer'
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      # Initial size only: Application Auto Scaling owns the desired count afterwards (a stack
+      # update resets it to this value, which is also the scaling minimum).
+      DesiredCount: !If [IsProd, 2, 1]
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+      # A broken task definition (bad image, crashing code) is detected and rolled back automatically.
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+        MinimumHealthyPercent: !If [IsProd, 100, 0]   # dev may briefly run zero pollers during a deploy; the queue buffers
+        MaximumPercent: 200
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref ConsumerSecurityGroup]
+          Subnets:
+            Fn::Split:
+              - ','
+              - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 07-queue-based-load-leveling }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Scaling on backlog per task. Target tracking computes
+  #   backlog = ApproximateNumberOfMessagesVisible / RunningTaskCount
+  # every minute and adds or removes tasks to keep it near the target. When the queue is empty the
+  # metric is 0 and the fleet shrinks to MinCapacity; when a burst lands, the metric jumps and the
+  # fleet grows proportionally, not one task at a time. Scale-in is slower than scale-out on
+  # purpose: adding a task costs seconds, removing one you still needed costs latency.
+  # ---------------------------------------------------------------------------
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub 'service/${Cluster}/${ConsumerService.Name}'
+      MinCapacity: !If [IsProd, 2, 1]   # never zero: at least one poller must notice the first message
+      MaxCapacity: !Ref FargateMaxTasks
+
+  BacklogPerTaskScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-backlog-per-task'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref BacklogPerTaskTarget
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 300
+        DisableScaleIn: false
+        CustomizedMetricSpecification:
+          Metrics:
+            - Id: visible
+              Label: Messages visible in the work queue
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: AWS/SQS
+                  MetricName: ApproximateNumberOfMessagesVisible
+                  Dimensions:
+                    - Name: QueueName
+                      Value:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueName'
+                Stat: Sum
+            - Id: tasks
+              Label: Running consumer tasks
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: ECS/ContainerInsights
+                  MetricName: RunningTaskCount
+                  Dimensions:
+                    - Name: ClusterName
+                      Value: !Ref Cluster
+                    - Name: ServiceName
+                      Value: !GetAtt ConsumerService.Name
+                Stat: Average
+            - Id: backlog
+              Label: Backlog per task
+              ReturnData: true
+              # Guard against a zero denominator while the first task starts.
+              Expression: 'IF(tasks > 0, visible / tasks, visible)'
+
+Outputs:
+  LambdaConsumerFunctionName:
+    Value: !Ref LambdaConsumerFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LambdaConsumerFunctionName'
+  LambdaConsumerLogGroupName:
+    Value: !Ref LambdaConsumerLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LambdaConsumerLogGroupName'
+  JobsEventSourceMappingId:
+    Description: Disable/enable with aws lambda update-event-source-mapping --uuid <id> --no-enabled
+    Value: !Ref JobsEventSourceMapping
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-JobsEventSourceMappingId'
+  ClusterName:
+    Value: !Ref Cluster
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConsumerClusterName'
+  ServiceName:
+    Value: !GetAtt ConsumerService.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConsumerServiceName'
+  FargateConsumerLogGroupName:
+    Value: !Ref FargateConsumerLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FargateConsumerLogGroupName'
+  FargateMaxTasks:
+    Description: Scaling ceiling of the Fargate fleet (used by the at-capacity alarm)
+    Value: !Ref FargateMaxTasks
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FargateMaxTasks'
+  BacklogPerTaskTarget:
+    Value: !Ref BacklogPerTaskTarget
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BacklogPerTaskTarget'
+  ConsumerCodeParameterName:
+    Description: Edit this parameter and force a new deployment to change the Fargate consumer
+    Value: !Ref FargateConsumerCode

@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "AssignmentStrategy", "ParameterValue": "least-loaded" }
+]

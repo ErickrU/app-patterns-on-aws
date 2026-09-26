@@ -1,0 +1,69 @@
+# app-patterns-on-aws | 05 Containers on EKS | NetworkPolicies for the "app" namespace.
+# Enforced by the VPC CNI network policy agent (enableNetworkPolicy in layer 10). Default deny,
+# then allow exactly what the application needs. Replace 10.2.0.0/16 with your VpcCidr.
+#
+# 1. Deny everything in and out by default (any pod in the namespace without a more specific policy).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# 2. Ingress: only the ALB (whose ENIs live in the VPC) may reach the app on its container port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sample-app-ingress
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.2.0.0/16        # VpcCidr: ALB nodes and kubelet health checks
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+# 3. Egress: DNS to CoreDNS, HTTPS to AWS APIs and the internet, and never the instance metadata
+#    service. Blocking 169.254.169.254 means a compromised pod cannot borrow the node's IAM role;
+#    the pod gets its own credentials through Pod Identity (169.254.170.23, allowed below).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sample-app-egress
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32   # EKS Pod Identity agent (credentials endpoint)
+      ports:
+        - { protocol: TCP, port: 80 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32    # EC2 instance metadata: node role credentials
+              - 10.2.0.0/16           # other pods and nodes: add explicit rules per dependency instead
+      ports:
+        - { protocol: TCP, port: 443 }

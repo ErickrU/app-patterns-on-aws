@@ -1,0 +1,378 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 05 Containers on EKS | Layer 20 - nodes.
+  Managed node group on Graviton (AL2023 arm64) launched from a launch template with IMDSv2 and
+  encrypted gp3 volumes, an optional Spot node group with diversified instance types and a taint,
+  an optional Fargate profile, and the add-ons that need nodes to become active (coredns,
+  metrics-server, amazon-cloudwatch-observability). Karpenter is the recommended autoscaler and is
+  installed with Helm (its IAM prerequisites are in layer 30).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Node group }
+        Parameters: [InstanceTypeDev, InstanceTypeProd, NodeVolumeSizeGb, NodeVolumeKmsKeyArn]
+      - Label: { default: Optional capacity }
+        Parameters: [EnableSpotNodeGroup, EnableFargateProfile]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  InstanceTypeDev:
+    Type: String
+    Default: t4g.medium
+    Description: Graviton instance type for dev/staging nodes (2 vCPU, 4 GiB, burstable).
+  InstanceTypeProd:
+    Type: String
+    Default: m7g.large
+    Description: Graviton instance type for prod nodes (2 vCPU, 8 GiB).
+  NodeVolumeSizeGb:
+    Type: Number
+    Default: 50
+    MinValue: 20
+    MaxValue: 1000
+    Description: Root volume size (GiB). Container images and ephemeral storage live here.
+  NodeVolumeKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional customer-managed KMS key ARN for node root volumes. Empty = the AWS-managed EBS key
+      (volumes are still encrypted). To use the pattern's key, first make sure the EC2 Auto Scaling
+      service-linked role exists (aws iam create-service-linked-role --aws-service-name autoscaling.amazonaws.com),
+      add it to the key policy with kms:CreateGrant/Encrypt/Decrypt/GenerateDataKey*/DescribeKey, then set this.
+  EnableSpotNodeGroup:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Add a Spot node group (tainted capacity=spot) with several instance types for interruptible workloads.
+  EnableFargateProfile:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Add a Fargate profile that runs every pod in the "fargate" namespace without nodes.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasVolumeKey: !Not [!Equals [!Ref NodeVolumeKmsKeyArn, '']]
+  Spot: !Equals [!Ref EnableSpotNodeGroup, 'true']
+  Fargate: !Equals [!Ref EnableFargateProfile, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Node IAM role: what the kubelet and the node-level agents may do. Application permissions do
+  # NOT go here (that is what Pod Identity in layer 30 is for).
+  # ---------------------------------------------------------------------------
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-eks-node'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodePolicy'          # join the cluster, describe ENIs
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly'  # pull images (no push, no describe-all)
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKS_CNI_Policy'               # VPC CNI manages ENIs/IPs (move to Pod Identity to harden)
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'       # Session Manager instead of SSH
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'         # Container Insights agent and Fluent Bit
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Launch template: the parts of a node EKS lets us control. No AMI id (EKS picks the AL2023 arm64
+  # image for the cluster version and injects the bootstrap config), no instance profile (the node
+  # group attaches NodeRole), no security groups (the cluster security group is attached).
+  # ---------------------------------------------------------------------------
+  NodeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-eks-node'
+      LaunchTemplateData:
+        # IMDSv2 only. Hop limit 2 lets pods that still rely on the node role (the observability
+        # agents) reach IMDS; set it to 1 once every workload uses Pod Identity, or block
+        # 169.254.169.254 with the NetworkPolicy in kubernetes/network-policy.yaml (done for the app).
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          HttpEndpoint: enabled
+        Monitoring:
+          Enabled: !If [IsProd, true, false]
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref NodeVolumeSizeGb
+              Iops: 3000
+              Throughput: 125
+              Encrypted: true   # AWS-managed EBS key unless NodeVolumeKmsKeyArn is set (see parameter)
+              KmsKeyId: !If [HasVolumeKey, !Ref NodeVolumeKmsKeyArn, !Ref AWS::NoValue]
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-eks-node' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Pattern, Value: 05-containers-eks }
+              - { Key: ManagedBy, Value: cloudformation }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-eks-node' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Managed node group: EKS creates and owns the Auto Scaling group, drains nodes on updates,
+  # replaces unhealthy nodes and spreads them over the private subnets (one per AZ minimum).
+  # This group is the "system" capacity: coredns, controllers, the observability agents. With
+  # Karpenter installed, application pods land on Karpenter-provisioned nodes instead.
+  # ---------------------------------------------------------------------------
+  NodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      NodegroupName: !Sub '${ProjectName}-${Environment}-system'
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      AmiType: AL2023_ARM_64_STANDARD
+      CapacityType: ON_DEMAND
+      InstanceTypes:
+        - !If [IsProd, !Ref InstanceTypeProd, !Ref InstanceTypeDev]
+      LaunchTemplate:
+        Id: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      ScalingConfig:
+        MinSize: !If [IsProd, 3, 2]       # one per AZ keeps coredns and controllers spread
+        DesiredSize: !If [IsProd, 3, 2]
+        MaxSize: !If [IsProd, 12, 6]
+      UpdateConfig:
+        MaxUnavailablePercentage: 33      # roll a third of the nodes at a time during upgrades
+      Labels:
+        role: system
+        arch: arm64
+        capacity: on-demand
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 05-containers-eks
+        ManagedBy: cloudformation
+
+  # Optional Spot node group. Several instance types with the same shape so EC2 can pick the pool
+  # with capacity; a taint keeps pods off it unless they tolerate interruption.
+  SpotNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Condition: Spot
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      NodegroupName: !Sub '${ProjectName}-${Environment}-spot'
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      AmiType: AL2023_ARM_64_STANDARD
+      CapacityType: SPOT
+      InstanceTypes: [m7g.large, m6g.large, c7g.large, c6g.large, r7g.large]
+      LaunchTemplate:
+        Id: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      ScalingConfig:
+        MinSize: 0
+        DesiredSize: 1
+        MaxSize: 10
+      UpdateConfig:
+        MaxUnavailablePercentage: 50
+      Labels:
+        role: workers
+        arch: arm64
+        capacity: spot
+      Taints:
+        - { Key: capacity, Value: spot, Effect: NO_SCHEDULE }
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 05-containers-eks
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Optional Fargate profile: pods in the "fargate" namespace run on Fargate micro-VMs, one pod
+  # per VM, no node to manage. Good for isolated or bursty workloads; no DaemonSets, no GPUs.
+  # ---------------------------------------------------------------------------
+  FargatePodExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: Fargate
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-eks-fargate-pod'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: eks-fargate-pods.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !Sub
+                  - 'arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:fargateprofile/${Cluster}/*'
+                  - Cluster:
+                      Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSFargatePodExecutionRolePolicy'
+  FargateProfile:
+    Type: AWS::EKS::FargateProfile
+    Condition: Fargate
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      FargateProfileName: !Sub '${ProjectName}-${Environment}-fargate'
+      PodExecutionRoleArn: !GetAtt FargatePodExecutionRole.Arn
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      Selectors:
+        - Namespace: fargate
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Container Insights log groups, created first so retention and encryption are ours.
+  # ---------------------------------------------------------------------------
+  ApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/containerinsights/${Cluster}/application'
+        - Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  DataplaneLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/containerinsights/${Cluster}/dataplane'
+        - Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  HostLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/containerinsights/${Cluster}/host'
+        - Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  PerformanceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub
+        - '/aws/containerinsights/${Cluster}/performance'
+        - Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      RetentionInDays: !If [IsProd, 30, 7]   # EMF metric records; the metrics themselves outlive the logs
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # Add-ons that run as Deployments and therefore need nodes before they report ACTIVE.
+  # ---------------------------------------------------------------------------
+  CoreDnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: NodeGroup
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      AddonName: coredns
+      ResolveConflicts: OVERWRITE
+      # Two replicas spread across zones, and a PodDisruptionBudget so upgrades never take both down.
+      ConfigurationValues: |
+        {
+          "replicaCount": 2,
+          "topologySpreadConstraints": [
+            { "maxSkew": 1, "topologyKey": "topology.kubernetes.io/zone", "whenUnsatisfiable": "ScheduleAnyway",
+              "labelSelector": { "matchLabels": { "k8s-app": "kube-dns" } } }
+          ],
+          "podDisruptionBudget": { "enabled": true, "maxUnavailable": 1 }
+        }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  # metrics-server feeds kubectl top and the HorizontalPodAutoscaler.
+  MetricsServerAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: NodeGroup
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      AddonName: metrics-server
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  # CloudWatch agent (Container Insights with enhanced observability) + Fluent Bit (container logs).
+  # Uses the node role (CloudWatchAgentServerPolicy). Layer 40 alarms on the metrics it publishes.
+  ObservabilityAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: [NodeGroup, ApplicationLogGroup, DataplaneLogGroup, HostLogGroup, PerformanceLogGroup]
+    Properties:
+      ClusterName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      AddonName: amazon-cloudwatch-observability
+      ResolveConflicts: OVERWRITE
+      ConfigurationValues: |
+        {
+          "containerLogs": { "enabled": true }
+        }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+Outputs:
+  NodeRoleArn:
+    Description: IAM role of the managed nodes (also usable for Karpenter nodes)
+    Value: !GetAtt NodeRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NodeRoleArn'
+  NodeRoleName:
+    Value: !Ref NodeRole
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NodeRoleName'
+  NodeGroupName:
+    Value: !GetAtt NodeGroup.NodegroupName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NodeGroupName'
+  SpotNodeGroupName:
+    Value: !If [Spot, !GetAtt SpotNodeGroup.NodegroupName, none]
+  FargateProfileName:
+    Value: !If [Fargate, !Ref FargateProfile, none]
+  ApplicationLogGroupName:
+    Description: Container stdout/stderr collected by Fluent Bit
+    Value: !Ref ApplicationLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApplicationLogGroupName'

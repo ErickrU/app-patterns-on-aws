@@ -1,0 +1,519 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 10 Data lake and analytics | Layer 00 - storage.
+  Customer-managed KMS key, SNS alarm topic and the four S3 zones of the lake: raw (landing,
+  Intelligent-Tiering then Glacier, optional Object Lock and S3 Inventory), curated (cleaned
+  Parquet, Intelligent-Tiering), analytics (query results and unloads, short retention) and
+  assets (ETL scripts, Spark logs, temp). Every bucket is versioned, SSE-KMS, private and TLS-only.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail]
+      - Label: { default: Raw zone governance }
+        Parameters: [EnableObjectLock, ObjectLockRetentionDays, EnableInventory]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+  EnableObjectLock:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Write-once-read-many protection on the raw zone (GOVERNANCE mode, default retention below).
+      Object Lock can only be enabled when the bucket is created and objects cannot be deleted before
+      their retention expires, which also blocks stack deletion. Use it for regulated raw data.
+  ObjectLockRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    Description: Default retention (days) applied to every new raw object when Object Lock is enabled.
+  EnableInventory:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Weekly S3 Inventory report of the raw zone (Parquet, queryable with Athena) delivered to the
+      analytics bucket under inventory/. Cheaper than ListObjects for buckets with millions of objects.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  ObjectLock: !Equals [!Ref EnableObjectLock, 'true']
+  Inventory: !Equals [!Ref EnableInventory, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for every zone, the Glue security configuration, Athena results,
+  # Redshift Serverless, the alarm topic and the log groups. Rotation, an audit trail of every decrypt
+  # in CloudTrail and the ability to revoke access are why it is not an AWS-managed key.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} data lake encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's own log groups and the /aws-glue/* groups that AWS
+          # Glue creates for job and crawler logs when the security configuration asks for SSE-KMS.
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn':
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*'
+          # SNS, CloudWatch Alarms, EventBridge (Glue job/crawler failure rules) and EventBridge
+          # Scheduler (dead-letter queue) publish through this key.
+          - Sid: AllowAwsServicesPublishing
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - scheduler.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). CloudWatch alarms and EventBridge rules (layer 40) publish here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsAndEventBridge
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # RAW zone (landing / bronze). Immutable copy of what producers sent, as they sent it (Firehose
+  # writes Parquet here, partitioned by event time). Access pattern: written constantly, read by
+  # the ETL once, then rarely. Intelligent-Tiering moves objects to infrequent access after 30 days
+  # of no reads at no retrieval cost; in prod, Glacier Flexible Retrieval after a year keeps the
+  # legal copy for cents (minutes-to-hours retrieval, so archived partitions are no longer queryable).
+  # ---------------------------------------------------------------------------
+  RawBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-raw-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true   # Firehose writes thousands of small objects: one data key per bucket, not per object
+      VersioningConfiguration:
+        Status: Enabled
+      # WORM protection. Only settable at creation; GOVERNANCE mode can be lifted by principals with
+      # s3:BypassGovernanceRetention, COMPLIANCE mode cannot be lifted by anyone, not even root.
+      ObjectLockEnabled: !If [ObjectLock, true, !Ref AWS::NoValue]
+      ObjectLockConfiguration: !If
+        - ObjectLock
+        - ObjectLockEnabled: Enabled
+          Rule:
+            DefaultRetention:
+              Mode: GOVERNANCE
+              Days: !Ref ObjectLockRetentionDays
+        - !Ref AWS::NoValue
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-raw
+            Status: Enabled
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+              - !If
+                - IsProd
+                - { StorageClass: GLACIER, TransitionInDays: 365 }
+                - !Ref AWS::NoValue
+            ExpirationInDays: !If [IsProd, !Ref AWS::NoValue, 90]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # Firehose error output (records that failed conversion or partitioning) is for debugging,
+          # not for keeping.
+          - Id: expire-firehose-errors
+            Status: Enabled
+            Prefix: clickstream-errors/
+            ExpirationInDays: !If [IsProd, 90, 14]
+      # Weekly inventory of every object (size, class, encryption): the cheap way to answer
+      # "how much do we have per partition?" on buckets with millions of objects.
+      InventoryConfigurations: !If
+        - Inventory
+        - - Id: raw-weekly
+            Enabled: true
+            IncludedObjectVersions: Current
+            ScheduleFrequency: Weekly
+            OptionalFields: [Size, LastModifiedDate, StorageClass, EncryptionStatus, IntelligentTieringAccessTier]
+            Destination:
+              BucketArn: !GetAtt AnalyticsBucket.Arn
+              BucketAccountId: !Ref AWS::AccountId
+              Format: Parquet
+              Prefix: inventory
+        - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: Zone, Value: raw }
+        - { Key: ManagedBy, Value: cloudformation }
+  RawBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RawBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt RawBucket.Arn
+              - !Sub '${RawBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # CURATED zone (silver). Cleaned, typed, deduplicated Parquet partitioned by event_date, written by
+  # the Glue job and read by Athena, Redshift Spectrum and QuickSight. Queried every day, so it never
+  # leaves Intelligent-Tiering's frequent/infrequent tiers.
+  # ---------------------------------------------------------------------------
+  CuratedBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-curated-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-curated
+            Status: Enabled
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+            # The ETL overwrites partitions on re-runs; old versions are only a safety net.
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !If [IsProd, 30, 7]
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: Zone, Value: curated }
+        - { Key: ManagedBy, Value: cloudformation }
+  CuratedBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CuratedBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt CuratedBucket.Arn
+              - !Sub '${CuratedBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # ANALYTICS zone (gold / consumption). Athena query results, Redshift UNLOADs, CTAS outputs and the
+  # optional S3 Inventory. Everything here is derived and reproducible, so it expires.
+  # ---------------------------------------------------------------------------
+  AnalyticsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-analytics-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-query-results
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: !If [IsProd, 90, 14]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+          - Id: expire-unloads-and-inventory
+            Status: Enabled
+            ExpirationInDays: !If [IsProd, 365, 30]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: Zone, Value: analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+  AnalyticsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AnalyticsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AnalyticsBucket.Arn
+              - !Sub '${AnalyticsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+          # S3 Inventory is delivered by the S3 service principal, scoped to this account and the raw bucket.
+          - !If
+            - Inventory
+            - Sid: AllowS3InventoryDelivery
+              Effect: Allow
+              Principal: { Service: s3.amazonaws.com }
+              Action: s3:PutObject
+              Resource: !Sub '${AnalyticsBucket.Arn}/inventory/*'
+              Condition:
+                StringEquals:
+                  'aws:SourceAccount': !Ref AWS::AccountId
+                  's3:x-amz-acl': bucket-owner-full-control
+                ArnLike:
+                  'aws:SourceArn': !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-raw-${AWS::AccountId}-${AWS::Region}'
+            - !Ref AWS::NoValue
+
+  # ---------------------------------------------------------------------------
+  # ASSETS bucket: the ETL script (uploaded from scripts/ in this pattern), Glue temp dir and Spark
+  # event logs (for the Spark UI). Versioned so a bad script deploy can be rolled back.
+  # ---------------------------------------------------------------------------
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-assets-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-temp
+            Status: Enabled
+            Prefix: temp/
+            ExpirationInDays: 7
+          - Id: expire-spark-logs
+            Status: Enabled
+            Prefix: spark-logs/
+            ExpirationInDays: !If [IsProd, 90, 14]
+          - Id: housekeeping
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: Zone, Value: assets }
+        - { Key: ManagedBy, Value: cloudformation }
+  AssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AssetsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AssetsBucket.Arn
+              - !Sub '${AssetsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  RawBucketName:
+    Value: !Ref RawBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RawBucketName'
+  RawBucketArn:
+    Value: !GetAtt RawBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+  CuratedBucketName:
+    Value: !Ref CuratedBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CuratedBucketName'
+  CuratedBucketArn:
+    Value: !GetAtt CuratedBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CuratedBucketArn'
+  AnalyticsBucketName:
+    Value: !Ref AnalyticsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AnalyticsBucketName'
+  AnalyticsBucketArn:
+    Value: !GetAtt AnalyticsBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AnalyticsBucketArn'
+  AssetsBucketName:
+    Value: !Ref AssetsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+  AssetsBucketArn:
+    Value: !GetAtt AssetsBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'

@@ -1,0 +1,616 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 03 Microservices on ECS Fargate | Layer 10 - platform.
+  Shared platform for all services: customer-managed KMS key, SNS alarm topic, per-tier security
+  groups, ECS cluster with Container Insights and Fargate / Fargate Spot capacity providers, AWS
+  Cloud Map namespace for ECS Service Connect, internet-facing Application Load Balancer (HTTPS
+  optional, access logs) and ECR repositories with scan-on-push and lifecycle policies.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Platform }
+        Parameters: [ContainerPort, CertificateArn, AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ContainerPort:
+    Type: Number
+    Default: 8080
+    MinValue: 1
+    MaxValue: 65535
+    Description: Port every service container listens on (non-root images cannot bind ports below 1024).
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional ACM certificate ARN (same Region as the ALB). When set, the ALB serves HTTPS and
+      redirects HTTP to HTTPS. Leave empty for an HTTP-only lab deployment.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Mappings:
+  # Account ids used by Elastic Load Balancing to write access logs, per Region.
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html
+  ElbAccountId:
+    us-east-1: { Id: '127311923021' }
+    us-east-2: { Id: '033677994240' }
+    us-west-1: { Id: '027434742980' }
+    us-west-2: { Id: '797873946194' }
+    ca-central-1: { Id: '985666609251' }
+    eu-west-1: { Id: '156460612806' }
+    eu-west-2: { Id: '652711504416' }
+    eu-west-3: { Id: '009996457667' }
+    eu-central-1: { Id: '054676820928' }
+    eu-north-1: { Id: '897822967062' }
+    ap-southeast-1: { Id: '114774131450' }
+    ap-southeast-2: { Id: '783225319266' }
+    ap-northeast-1: { Id: '582318560864' }
+    ap-northeast-2: { Id: '600734575887' }
+    ap-south-1: { Id: '718504428378' }
+    sa-east-1: { Id: '507241528517' }
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for Aurora, DynamoDB, ECR, ECS Exec sessions, SNS and log groups.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} microservices platform key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Security groups: ALB -> services -> data. Services also talk to each other (Service Connect),
+  # so the service group allows the container port from itself.
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-alb-sg'
+      GroupDescription: Internet-facing ALB - accepts HTTP/HTTPS from anywhere
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS from the internet
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from the internet (redirected to HTTPS when a certificate is configured)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-alb-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlbToServicesEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref ContainerPort
+      ToPort: !Ref ContainerPort
+      DestinationSecurityGroupId: !Ref ServiceSecurityGroup
+      Description: ALB to service tasks only
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-service-sg'
+      GroupDescription: Fargate tasks - container port from the ALB and from other tasks
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref ContainerPort
+          ToPort: !Ref ContainerPort
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Container port from the ALB
+      SecurityGroupEgress:
+        # HTTPS to AWS APIs (endpoints or NAT) and public registries; nothing else leaves the task.
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS services and container registries
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-service-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ServiceToServiceIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref ContainerPort
+      ToPort: !Ref ContainerPort
+      SourceSecurityGroupId: !Ref ServiceSecurityGroup
+      Description: Service-to-service calls through ECS Service Connect
+  ServiceToServiceEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref ContainerPort
+      ToPort: !Ref ContainerPort
+      DestinationSecurityGroupId: !Ref ServiceSecurityGroup
+      Description: Service-to-service calls through ECS Service Connect
+  ServiceToDataEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref ServiceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DataSecurityGroup
+      Description: PostgreSQL to Aurora
+
+  DataSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-data-sg'
+      GroupDescription: Data tier - PostgreSQL only from service tasks
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ServiceSecurityGroup
+          Description: PostgreSQL from service tasks
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: No outbound traffic
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-data-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # ECS cluster. A cluster is a logical grouping: with Fargate there are no instances to manage.
+  # Capacity providers decide where tasks run: FARGATE (on-demand) or FARGATE_SPOT (up to 70%
+  # cheaper, 2-minute interruption notice). Services choose their own mix in layer 30.
+  # ---------------------------------------------------------------------------
+  ExecLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ecs/exec'
+      RetentionInDays: !If [IsProd, 365, 90]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${ProjectName}-${Environment}'
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+      DefaultCapacityProviderStrategy:
+        - { CapacityProvider: FARGATE, Weight: 1, Base: 0 }
+      ClusterSettings:
+        # Container Insights: per-service CPU/memory/task-count metrics, needed by the alarms in
+        # layer 40. "enhanced" adds per-task and per-container granularity (billed per observation).
+        - Name: containerInsights
+          Value: !If [IsProd, enhanced, enabled]
+      Configuration:
+        # ECS Exec: interactive shells into running tasks through SSM, no SSH, no open ports.
+        # Every session is encrypted with the pattern's key and recorded in CloudWatch Logs.
+        ExecuteCommandConfiguration:
+          KmsKeyId: !GetAtt KmsKey.Arn
+          Logging: OVERRIDE
+          LogConfiguration:
+            CloudWatchLogGroupName: !Ref ExecLogGroup
+            CloudWatchEncryptionEnabled: true
+      # Every service in this cluster joins the Service Connect namespace unless it opts out.
+      ServiceConnectDefaults:
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Cloud Map HTTP namespace: the registry Service Connect uses to find tasks of other services.
+  # HTTP (not DNS) because Service Connect resolves names inside the task's proxy, not through Route 53.
+  ServiceConnectNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}'
+      Description: ECS Service Connect namespace for the microservices pattern
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # ALB access logs bucket (SSE-S3 only: ALB logging does not support SSE-KMS).
+  # ---------------------------------------------------------------------------
+  AlbLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-alb-logs-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-logs
+            Status: Enabled
+            ExpirationInDays: !If [IsProd, 365, 30]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+  AlbLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AlbLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowElbLogDelivery
+            Effect: Allow
+            Principal:
+              AWS: !Sub
+                - 'arn:${AWS::Partition}:iam::${ElbAccount}:root'
+                - ElbAccount: !FindInMap [ElbAccountId, !Ref AWS::Region, Id]
+            Action: s3:PutObject
+            Resource: !Sub '${AlbLogsBucket.Arn}/alb/AWSLogs/${AWS::AccountId}/*'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AlbLogsBucket.Arn
+              - !Sub '${AlbLogsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Application Load Balancer: one public entry point for all services. Listener rules in layer
+  # 30 route /orders* and /catalog* to their target groups; anything else gets a 404 here.
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: AlbLogsBucketPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-alb'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnetIds'
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: routing.http.x_amzn_tls_version_and_cipher_suite.enabled, Value: 'true' }
+        - { Key: deletion_protection.enabled, Value: !If [IsProd, 'true', 'false'] }
+        - { Key: access_logs.s3.enabled, Value: 'true' }
+        - { Key: access_logs.s3.bucket, Value: !Ref AlbLogsBucket }
+        - { Key: access_logs.s3.prefix, Value: alb }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: !If
+        - HasCertificate
+        - - Type: redirect
+            RedirectConfig: { Protocol: HTTPS, Port: '443', StatusCode: HTTP_301 }
+        - - Type: fixed-response
+            FixedResponseConfig:
+              StatusCode: '404'
+              ContentType: application/json
+              MessageBody: '{"message":"no service matches this path"}'
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '404'
+            ContentType: application/json
+            MessageBody: '{"message":"no service matches this path"}'
+
+  # ---------------------------------------------------------------------------
+  # ECR repositories: one per service, owned by that service's team. Images are scanned on push,
+  # tags are immutable (a tag always means the same bytes) and old images are expired.
+  # ---------------------------------------------------------------------------
+  OrdersRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      RepositoryName: !Sub '${ProjectName}-${Environment}/orders'
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [IsProd, false, true]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !GetAtt KmsKey.Arn
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              { "rulePriority": 1, "description": "Expire untagged images after 7 days",
+                "selection": { "tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 7 },
+                "action": { "type": "expire" } },
+              { "rulePriority": 2, "description": "Keep the last 30 tagged images",
+                "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 30 },
+                "action": { "type": "expire" } }
+            ]
+          }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: orders }
+  CatalogRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      RepositoryName: !Sub '${ProjectName}-${Environment}/catalog'
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: !If [IsProd, false, true]
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !GetAtt KmsKey.Arn
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              { "rulePriority": 1, "description": "Expire untagged images after 7 days",
+                "selection": { "tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 7 },
+                "action": { "type": "expire" } },
+              { "rulePriority": 2, "description": "Keep the last 30 tagged images",
+                "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 30 },
+                "action": { "type": "expire" } }
+            ]
+          }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: catalog }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbSecurityGroupId'
+  AppSecurityGroupId:
+    Description: Security group of the Fargate tasks
+    Value: !Ref ServiceSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+  DataSecurityGroupId:
+    Value: !Ref DataSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+  ClusterName:
+    Value: !Ref Cluster
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterName'
+  ClusterArn:
+    Value: !GetAtt Cluster.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterArn'
+  ServiceConnectNamespaceArn:
+    Value: !GetAtt ServiceConnectNamespace.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ServiceConnectNamespaceArn'
+  ServiceConnectNamespaceName:
+    Value: !Sub '${ProjectName}-${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ServiceConnectNamespaceName'
+  ExecLogGroupName:
+    Value: !Ref ExecLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ExecLogGroupName'
+  AlbDnsName:
+    Description: Public DNS name of the load balancer
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbArn:
+    Value: !Ref LoadBalancer
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbArn'
+  AlbFullName:
+    Description: Dimension value for AWS/ApplicationELB metrics
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  AlbCanonicalHostedZoneId:
+    Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbHostedZoneId'
+  HttpListenerArn:
+    Value: !Ref HttpListener
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-HttpListenerArn'
+  HttpsListenerArn:
+    Description: HTTPS listener ARN, or "none" without a certificate
+    Value: !If [HasCertificate, !Ref HttpsListener, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-HttpsListenerArn'
+  RoutingListenerArn:
+    Description: Listener that layer 30 attaches path rules to (HTTPS when a certificate exists, HTTP otherwise)
+    Value: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RoutingListenerArn'
+  ServiceBaseUrl:
+    Description: Base URL of the services (append /orders or /catalog)
+    Value: !If
+      - HasCertificate
+      - !Sub 'https://${LoadBalancer.DNSName}'
+      - !Sub 'http://${LoadBalancer.DNSName}'
+  OrdersRepositoryUri:
+    Description: Push the orders image here, then set OrdersImage in layer 30
+    Value: !GetAtt OrdersRepository.RepositoryUri
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersRepositoryUri'
+  CatalogRepositoryUri:
+    Value: !GetAtt CatalogRepository.RepositoryUri
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CatalogRepositoryUri'
+  OrdersRepositoryArn:
+    Value: !GetAtt OrdersRepository.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersRepositoryArn'
+  CatalogRepositoryArn:
+    Value: !GetAtt CatalogRepository.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CatalogRepositoryArn'
+  AlbLogsBucketName:
+    Value: !Ref AlbLogsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbLogsBucketName'

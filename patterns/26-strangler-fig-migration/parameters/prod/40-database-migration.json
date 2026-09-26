@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "DeployDms", "ParameterValue": "true" },
+  { "ParameterKey": "ReplicationInstanceClass", "ParameterValue": "dms.t3.medium" }
+]

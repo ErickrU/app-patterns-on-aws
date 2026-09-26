@@ -1,0 +1,202 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 17 Resilience testing | Layer 30 - observability.
+  EventBridge rules that turn FIS experiment state changes into SNS notifications (every state, and
+  a separate loud one for experiments stopped by a stop condition or failed), and a game-day
+  dashboard that shows the steady state (canary, 5xx rate, latency, healthy hosts per AZ, Auto
+  Scaling, RDS) next to the experiment timeline read from the FIS log group and the live status of
+  the guardrail alarms.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Experiment state changes -> the alarm topic. FIS emits an EventBridge event on every transition
+  # (initiating, running, completed, stopping, stopped, failed). The InputTransformer turns the
+  # JSON into a one-line message that reads well in e-mail or chat. The topic policy in layer 00
+  # already allows events.amazonaws.com to publish.
+  # ---------------------------------------------------------------------------
+  ExperimentStateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-fis-state-change'
+      Description: Every FIS experiment state change, for the game-day log
+      State: ENABLED
+      EventPattern:
+        source: [aws.fis]
+        detail-type: [FIS Experiment State Change]
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              time: $.time
+              experiment: $.detail.experiment-id
+              template: $.detail.experiment-template-id
+              status: $.detail.new-state.status
+              reason: $.detail.new-state.reason
+            InputTemplate: |
+              "[FIS] <time> experiment <experiment> (template <template>) is now <status>. <reason>"
+
+  # Stopped by a stop condition or failed: the experiment found something (or the experiment
+  # itself is broken). Either way a human should look now, not at the retro.
+  ExperimentStoppedOrFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-fis-stopped-or-failed'
+      Description: FIS experiments that were stopped (stop condition, safety lever, operator) or failed
+      State: ENABLED
+      EventPattern:
+        source: [aws.fis]
+        detail-type: [FIS Experiment State Change]
+        detail:
+          new-state:
+            status: [stopped, failed]
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              time: $.time
+              experiment: $.detail.experiment-id
+              status: $.detail.new-state.status
+              reason: $.detail.new-state.reason
+            InputTemplate: |
+              "[FIS] ATTENTION: experiment <experiment> <status> at <time>. Reason: <reason>. If a stop condition fired, the steady state was violated: check the dashboard and the guardrail alarms before running anything else."
+
+  # ---------------------------------------------------------------------------
+  # Game-day dashboard. Left column: what users see. Middle: what the fleet does. Right: what
+  # the experiment is doing (log timeline) and which guardrails are red. One screen, one story.
+  # ---------------------------------------------------------------------------
+  GameDayDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-game-day'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - game day. Steady state on the left and middle, experiment timeline and guardrails on the right. Hypothesis: the left column does not move while the middle one does." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Canary success % (users)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "CloudWatchSynthetics", "SuccessPercent", "CanaryName", "${CanaryName}" ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Healthy targets per AZ", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Minimum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${AlbFullName}", "TargetGroup", "${TargetGroupFullName}", "AvailabilityZone", "${AzA}", { "label": "${AzA}" } ],
+                               [ "...", "${AzB}", { "label": "${AzB}" } ] ] } },
+              { "type": "log", "x": 16, "y": 1, "width": 8, "height": 12,
+                "properties": { "title": "Experiment timeline (FIS log)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${FisLogGroup}' | fields @timestamp, log_type, details.action_name, details.state.status, details.state.reason | sort @timestamp desc | limit 50" } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "5xx rate % (users)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "(FILL(t5, 0) + FILL(e5, 0)) / MAX([FILL(rq, 1), 1]) * 100", "label": "5xx rate %", "id": "rate" } ],
+                               [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${AlbFullName}", { "id": "t5", "visible": false, "stat": "Sum" } ],
+                               [ ".", "HTTPCode_ELB_5XX_Count", ".", ".", { "id": "e5", "visible": false, "stat": "Sum" } ],
+                               [ ".", "RequestCount", ".", ".", { "id": "rq", "visible": false, "stat": "Sum" } ] ],
+                  "yAxis": { "left": { "min": 0 } } } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Instances in service vs desired", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${AsgName}" ],
+                               [ ".", "GroupDesiredCapacity", ".", "." ],
+                               [ ".", "GroupPendingInstances", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Target response time p50 / p99 (users)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${AlbFullName}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Fleet CPU % (CPU-stress experiment)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}", { "stat": "Average", "label": "average" } ],
+                               [ "...", { "stat": "Maximum", "label": "hottest instance" } ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "alarm", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Guardrails (stop conditions)",
+                  "alarms": [ "${SteadyStateAlarmArn}", "${Alb5xxRateAlarmArn}", "${NoHealthyHostsAlarmArn}", "${LatencyP99AlarmArn}", "${CanaryFailedAlarmArn}", "${UnhealthyHostsAlarmArn}" ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "RDS connections and CPU (failover experiment)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "DatabaseConnections", "DBInstanceIdentifier", "${DbId}", { "stat": "Maximum" } ],
+                               [ ".", "CPUUtilization", ".", ".", { "stat": "Average", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Requests per AZ (AZ experiments)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}", "AvailabilityZone", "${AzA}", { "label": "${AzA}" } ],
+                               [ "...", "${AzB}", { "label": "${AzB}" } ] ] } },
+              { "type": "text", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "markdown": "### Game-day checklist\n1. Announce start, name the hypothesis.\n2. Confirm every guardrail is OK for 10 min.\n3. `aws fis start-experiment --experiment-template-id <id>`\n4. Watch the left column. If it moves, FIS stops the run; if it does not stop, `aws fis stop-experiment`.\n5. Announce end, capture timeline, schedule the retro.\n\nSafety lever (stops everything): `aws fis update-safety-lever-state --id <lever-id> --state engaged --reason \"...\"`" } }
+            ]
+          }
+        - CanaryName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CanaryName'
+          AlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          TargetGroupFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+          AsgName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          DbId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+          AzA:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzA'
+          AzB:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AzB'
+          FisLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FisLogGroupName'
+          SteadyStateAlarmArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SteadyStateAlarmArn'
+          Alb5xxRateAlarmArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-Alb5xxRateAlarmArn'
+          NoHealthyHostsAlarmArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NoHealthyHostsAlarmArn'
+          LatencyP99AlarmArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LatencyP99AlarmArn'
+          CanaryFailedAlarmArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CanaryFailedAlarmArn'
+          UnhealthyHostsAlarmArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-UnhealthyHostsAlarmArn'
+
+  # Experiments that end in "failed" repeatedly (target resolution errors, expired role, broken
+  # SSM document parameters) are a maintenance signal: count them with an alarm on the rule.
+  ExperimentFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fis-stopped-or-failed'
+      AlarmDescription: An experiment was stopped by a guardrail or failed in the last hour - review the FIS log group before the next run
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions:
+        - { Name: RuleName, Value: !Ref ExperimentStoppedOrFailedRule }
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${GameDayDashboard}'
+  StateChangeRuleName:
+    Value: !Ref ExperimentStateChangeRule

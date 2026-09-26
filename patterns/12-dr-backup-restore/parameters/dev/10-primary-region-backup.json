@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "VaultLockMode", "ParameterValue": "none" },
+  { "ParameterKey": "EnableAuditFramework", "ParameterValue": "false" },
+  { "ParameterKey": "EnableRestoreTesting", "ParameterValue": "true" }
+]

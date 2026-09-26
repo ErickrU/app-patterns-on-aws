@@ -1,0 +1,688 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain vault and reports in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 12 DR backup and restore | Layer 10 - primary Region backup.
+  Deployed in the PRIMARY REGION. KMS key, SNS alarm topic, AWS Backup vault (optional Vault
+  Lock), backup plan (daily with continuous backup / PITR, weekly with cold storage, cross-Region
+  copies to the DR vault), tag-based and explicit resource selections, service role, Backup Audit
+  Manager framework and report plans, and a restore testing plan.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: DR Region (outputs of layer 00) }
+        Parameters: [DrVaultArn]
+      - Label: { default: What to back up }
+        Parameters: [BackupTagKey, BackupTagValue, ExplicitResourceArns]
+      - Label: { default: Schedule and lifecycle }
+        Parameters: [DailySchedule, WeeklySchedule, ColdStorageAfterDays, EnableContinuousBackup]
+      - Label: { default: Vault immutability }
+        Parameters: [VaultLockMode, VaultMinRetentionDays, VaultMaxRetentionDays]
+      - Label: { default: Audit and testing }
+        Parameters: [EnableAuditFramework, CreateReportsServiceLinkedRole, EnableRestoreTesting, RestoreTestingSchedule]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DrVaultArn:
+    Type: String
+    Default: ''
+    Description: >-
+      ARN of the backup vault in the DR Region (output DrBackupVaultArn of layer 00; deploy.sh
+      passes it automatically). Every rule copies its recovery points there. Leave empty for a
+      single-Region deployment without cross-Region copies.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:backup:[a-z0-9-]+:\d{12}:backup-vault:[A-Za-z0-9._-]+$'
+    ConstraintDescription: empty or a backup vault ARN
+  BackupTagKey:
+    Type: String
+    Default: Backup
+    Description: Tag key that opts a resource into the backup plan.
+  BackupTagValue:
+    Type: String
+    Default: daily
+    Description: Tag value that opts a resource into the backup plan (Backup=daily by default).
+  ExplicitResourceArns:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Optional comma-separated list of resource ARNs to protect regardless of tags (for example a
+      database created by another team). Leave empty to rely on tags only.
+  DailySchedule:
+    Type: String
+    Default: cron(0 5 ? * * *)
+    Description: Daily rule schedule (UTC). 05:00 is after most nightly batch jobs and before business hours.
+  WeeklySchedule:
+    Type: String
+    Default: cron(0 6 ? * SUN *)
+    Description: Weekly rule schedule (UTC). Recovery points of this rule move to cold storage.
+  ColdStorageAfterDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: >-
+      Days before weekly recovery points move to cold storage. AWS Backup requires recovery
+      points to stay in cold storage for at least 90 days, so the weekly lifecycle deletes them no
+      earlier than this value + 90 days.
+  EnableContinuousBackup:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Point-in-time recovery for the daily rule (RDS, Aurora, S3, DynamoDB via PITR). Resources
+      that do not support it get a normal daily snapshot. Continuous backups are limited to 35
+      days of retention.
+  VaultLockMode:
+    Type: String
+    Default: none
+    AllowedValues: [none, governance, compliance]
+    Description: >-
+      Vault Lock for the primary vault. none = no lock. governance = retention enforced, lock
+      removable by an administrator. compliance = immutable after 3 days (WORM); nobody can
+      delete recovery points early and the vault cannot be deleted until they expire.
+  VaultMinRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    Description: Minimum retention accepted by a locked vault. Must be <= the shortest rule lifecycle (7 in dev).
+  VaultMaxRetentionDays:
+    Type: Number
+    Default: 400
+    MinValue: 1
+    Description: Maximum retention accepted by a locked vault. Must be >= the longest rule lifecycle (365 in prod).
+  EnableAuditFramework:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create the AWS Backup Audit Manager framework and compliance report. REQUIRES AWS Config
+      recording to be turned on in this Region for the AWS Backup resource types (see README).
+      Off by default so the pattern deploys into a fresh account.
+  CreateReportsServiceLinkedRole:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create the AWSServiceRoleForBackupReports service-linked role. Set to false if the role
+      already exists in the account (it is created the first time anyone uses Backup Audit Manager).
+  EnableRestoreTesting:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Weekly automated restore tests of the latest recovery points (DynamoDB and RDS).
+  RestoreTestingSchedule:
+    Type: String
+    Default: cron(0 8 ? * SUN *)
+    Description: Restore testing schedule (UTC). Restored resources are deleted after the validation window.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasDrVault: !Not [!Equals [!Ref DrVaultArn, '']]
+  HasExplicitResources: !Not [!Equals [!Join ['', !Ref ExplicitResourceArns], '']]
+  ContinuousBackup: !Equals [!Ref EnableContinuousBackup, 'true']
+  HasVaultLock: !Not [!Equals [!Ref VaultLockMode, none]]
+  IsComplianceLock: !Equals [!Ref VaultLockMode, compliance]
+  AuditFramework: !Equals [!Ref EnableAuditFramework, 'true']
+  AuditFrameworkWithDr: !And [!Condition AuditFramework, !Condition HasDrVault]
+  AuditFrameworkWithLock: !And [!Condition AuditFramework, !Condition HasVaultLock]
+  CreateReportsSlr: !Equals [!Ref CreateReportsServiceLinkedRole, 'true']
+  RestoreTesting: !Equals [!Ref EnableRestoreTesting, 'true']
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the vault, the alarm topic, the demo data in layer 20 and
+  # the S3 source bucket. Retained on deletion because recovery points encrypted with it may
+  # outlive the stack (deleting the key would make them unrestorable).
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} primary Region backup and data key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # AWS Backup reads encrypted source data (via the service role) and encrypts recovery
+          # points stored in the vault with this key.
+          - Sid: AllowAwsBackup
+            Effect: Allow
+            Principal: { Service: backup.amazonaws.com }
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+              - kms:CreateGrant
+              - kms:ListGrants
+              - kms:RetireGrant
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          # Encrypted SNS topic: CloudWatch alarms and EventBridge publish, SNS decrypts.
+          - Sid: AllowSnsCloudWatchAndEvents
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: primary-region }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-backup'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm and EventBridge rule in layer 30 publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} backup alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsAndEventBridge
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Service role AWS Backup assumes to read source resources, write recovery points, copy them
+  # to the DR vault and restore them. The four AWS managed policies are the documented set;
+  # S3 needs its own pair because bucket backups read every object.
+  # ---------------------------------------------------------------------------
+  BackupServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-backup-service'
+      Description: Assumed by AWS Backup for backup, copy, restore and restore-testing jobs
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: backup.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSBackupServiceRolePolicyForS3Backup'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSBackupServiceRolePolicyForS3Restore'
+      Policies:
+        # Restore testing recreates a resource and deletes it after validation; EC2/RDS restores
+        # into a VPC need to pass the role itself. Scoped to this role only.
+        - PolicyName: restore-testing-passrole
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-${Environment}-backup-service'
+                Condition:
+                  StringEquals: { 'iam:PassedToService': backup.amazonaws.com }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Primary vault. Holds the local recovery points (fast restores in the same Region). The DR
+  # vault (layer 00) holds the copies used when this Region is gone. Vault Lock semantics are
+  # explained in layer 00; both vaults should normally get the same mode.
+  # ---------------------------------------------------------------------------
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BackupVaultName: !Sub '${ProjectName}-${Environment}-vault'
+      EncryptionKeyArn: !GetAtt KmsKey.Arn
+      LockConfiguration: !If
+        - HasVaultLock
+        - MinRetentionDays: !Ref VaultMinRetentionDays
+          MaxRetentionDays: !Ref VaultMaxRetentionDays
+          ChangeableForDays: !If [IsComplianceLock, 3, !Ref AWS::NoValue]
+        - !Ref AWS::NoValue
+      BackupVaultTags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 12-dr-backup-restore
+        ManagedBy: cloudformation
+        DrRole: primary-region
+
+  # ---------------------------------------------------------------------------
+  # Backup plan: WHEN to back up, HOW LONG to keep it, WHERE to copy it.
+  #
+  #   daily      - snapshot (or continuous backup where supported) at 05:00 UTC, kept 35 days in
+  #                prod / 7 in dev, copied to the DR vault with the same lifecycle. This is the
+  #                rule that defines the RPO: 24 h for snapshot-only resources, minutes with PITR.
+  #   weekly     - Sunday snapshot moved to cold storage after ColdStorageAfterDays and deleted
+  #                after 365 days (prod) / 120 days (dev). Cold storage is ~5x cheaper than warm
+  #                but the minimum stay is 90 days, hence DeleteAfterDays >= cold + 90.
+  #
+  # RPO is a property of the replication frequency (how often a copy is taken and shipped); RTO
+  # is a property of how much infrastructure is already running when you need it. This pattern
+  # buys a low bill with a long RTO: everything is rebuilt from these recovery points.
+  # ---------------------------------------------------------------------------
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub '${ProjectName}-${Environment}-plan'
+        # Application-consistent Windows backups (VSS) for EC2 instances that support it; no-op otherwise.
+        AdvancedBackupSettings:
+          - ResourceType: EC2
+            BackupOptions:
+              WindowsVSS: enabled
+        BackupPlanRule:
+          - RuleName: daily
+            TargetBackupVault: !Ref BackupVault
+            ScheduleExpression: !Ref DailySchedule
+            ScheduleExpressionTimezone: Etc/UTC
+            StartWindowMinutes: 60        # job must start within an hour of the schedule or it is cancelled
+            CompletionWindowMinutes: 720  # large volumes can take hours; give the job 12 h before it expires
+            EnableContinuousBackup: !If [ContinuousBackup, true, false]
+            Lifecycle:
+              DeleteAfterDays: !If [IsProd, 35, 7]   # 35 is the maximum for continuous backups
+            RecoveryPointTags:
+              Project: !Ref ProjectName
+              Environment: !Ref Environment
+              Rule: daily
+            CopyActions: !If
+              - HasDrVault
+              - - DestinationBackupVaultArn: !Ref DrVaultArn
+                  Lifecycle:
+                    DeleteAfterDays: !If [IsProd, 35, 7]
+              - !Ref AWS::NoValue
+          - RuleName: weekly-cold
+            TargetBackupVault: !Ref BackupVault
+            ScheduleExpression: !Ref WeeklySchedule
+            ScheduleExpressionTimezone: Etc/UTC
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 1440
+            Lifecycle:
+              MoveToColdStorageAfterDays: !Ref ColdStorageAfterDays
+              DeleteAfterDays: !If [IsProd, 365, 120]   # >= ColdStorageAfterDays + 90 (cold storage minimum)
+            RecoveryPointTags:
+              Project: !Ref ProjectName
+              Environment: !Ref Environment
+              Rule: weekly-cold
+            CopyActions: !If
+              - HasDrVault
+              - - DestinationBackupVaultArn: !Ref DrVaultArn
+                  Lifecycle:
+                    MoveToColdStorageAfterDays: !Ref ColdStorageAfterDays
+                    DeleteAfterDays: !If [IsProd, 365, 120]
+              - !Ref AWS::NoValue
+      BackupPlanTags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 12-dr-backup-restore
+        ManagedBy: cloudformation
+
+  # Selection 1: everything tagged Backup=daily (any supported resource type, any team). Tag-based
+  # selection means a new database is protected the day it is created, without touching this stack.
+  BackupSelectionByTag:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: !Sub '${ProjectName}-${Environment}-by-tag'
+        IamRoleArn: !GetAtt BackupServiceRole.Arn
+        ListOfTags:
+          - ConditionType: STRINGEQUALS
+            ConditionKey: !Ref BackupTagKey
+            ConditionValue: !Ref BackupTagValue
+
+  # Selection 2: explicit ARNs for resources you cannot tag (or do not trust others to tag).
+  BackupSelectionExplicit:
+    Type: AWS::Backup::BackupSelection
+    Condition: HasExplicitResources
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: !Sub '${ProjectName}-${Environment}-explicit'
+        IamRoleArn: !GetAtt BackupServiceRole.Arn
+        Resources: !Ref ExplicitResourceArns
+
+  # ---------------------------------------------------------------------------
+  # Backup Audit Manager: continuous evaluation of "are we actually protected?" as AWS Config
+  # rules. Requires AWS Config recording for AWS::Backup::* and the protected resource types.
+  # Names are omitted on purpose: the API only allows [A-Za-z0-9_] and ProjectName has hyphens.
+  # ---------------------------------------------------------------------------
+  AuditFramework:
+    Type: AWS::Backup::Framework
+    Condition: AuditFramework
+    Properties:
+      FrameworkDescription: !Sub '${ProjectName} ${Environment} backup compliance controls (12-dr-backup-restore)'
+      FrameworkControls:
+        # Every resource carrying the backup tag must be covered by a backup plan.
+        - ControlName: BACKUP_RESOURCES_PROTECTED_BY_BACKUP_PLAN
+          ControlScope:
+            Tags:
+              - Key: !Ref BackupTagKey
+                Value: !Ref BackupTagValue
+        # Recovery points must be kept at least as long as the daily rule promises.
+        - ControlName: BACKUP_RECOVERY_POINT_MINIMUM_RETENTION_CHECK
+          ControlInputParameters:
+            - ParameterName: requiredRetentionDays
+              ParameterValue: !If [IsProd, '35', '7']
+        # At least one backup every 24 h, retained for the daily lifecycle.
+        - ControlName: BACKUP_PLAN_MIN_FREQUENCY_AND_MIN_RETENTION_CHECK
+          ControlInputParameters:
+            - ParameterName: requiredFrequencyUnit
+              ParameterValue: hours
+            - ParameterName: requiredFrequencyValue
+              ParameterValue: '24'
+            - ParameterName: requiredRetentionDays
+              ParameterValue: !If [IsProd, '35', '7']
+        - ControlName: BACKUP_RECOVERY_POINT_ENCRYPTED
+        - ControlName: BACKUP_RECOVERY_POINT_MANUAL_DELETION_DISABLED
+        # A protected resource with no recovery point younger than one day is a silent failure.
+        - ControlName: BACKUP_LAST_RECOVERY_POINT_CREATED
+          ControlInputParameters:
+            - ParameterName: recoveryPointAgeUnit
+              ParameterValue: days
+            - ParameterName: recoveryPointAgeValue
+              ParameterValue: '1'
+        # Proves the DR copy actually happens (only meaningful when a DR vault is configured).
+        - !If
+          - AuditFrameworkWithDr
+          - ControlName: BACKUP_RESOURCES_PROTECTED_BY_CROSS_REGION
+            ControlInputParameters:
+              - ParameterName: crossRegionList
+                ParameterValue: !Select [3, !Split [':', !Ref DrVaultArn]]
+          - !Ref AWS::NoValue
+        - !If
+          - AuditFrameworkWithLock
+          - ControlName: BACKUP_RESOURCES_PROTECTED_BY_BACKUP_VAULT_LOCK
+            ControlInputParameters:
+              - ParameterName: minRetentionDays
+                ParameterValue: !Sub '${VaultMinRetentionDays}'
+              - ParameterName: maxRetentionDays
+                ParameterValue: !Sub '${VaultMaxRetentionDays}'
+          - !Ref AWS::NoValue
+      FrameworkTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+
+  # ---------------------------------------------------------------------------
+  # Report delivery. Backup Audit Manager writes CSV/JSON reports with a service-linked role
+  # that (a) has no S3 permissions of its own, so the bucket policy must grant it, and (b) only
+  # exists after the first report plan or an explicit ServiceLinkedRole resource. The bucket uses
+  # SSE-S3 because a KMS key policy cannot name a principal that does not exist yet.
+  # ---------------------------------------------------------------------------
+  ReportsServiceLinkedRole:
+    Type: AWS::IAM::ServiceLinkedRole
+    Condition: CreateReportsSlr
+    Properties:
+      AWSServiceName: reports.backup.amazonaws.com
+      Description: Used by AWS Backup Audit Manager to deliver reports
+
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-backup-reports-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-reports
+            Status: Enabled
+            ExpirationInDays: !If [IsProd, 730, 90]   # auditors usually ask for two years
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+
+  ReportsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    # The SLR must exist before S3 validates the principal below.
+    DependsOn: BackupJobsReportPlan
+    Properties:
+      Bucket: !Ref ReportsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowBackupReportsDelivery
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/reports.backup.amazonaws.com/AWSServiceRoleForBackupReports'
+            Action: s3:PutObject
+            Resource: !Sub '${ReportsBucket.Arn}/*'
+            Condition:
+              StringEquals: { 's3:x-amz-acl': bucket-owner-full-control }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ReportsBucket.Arn
+              - !Sub '${ReportsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # Daily list of every backup and copy job with status and duration: the evidence that the plan
+  # runs, and the first place to look when the "no backup in 24 h" alarm fires.
+  BackupJobsReportPlan:
+    Type: AWS::Backup::ReportPlan
+    Properties:
+      ReportPlanDescription: !Sub '${ProjectName} ${Environment} daily backup job report'
+      ReportDeliveryChannel:
+        S3BucketName: !Ref ReportsBucket
+        S3KeyPrefix: backup-jobs
+        Formats: [CSV, JSON]
+      ReportSetting:
+        ReportTemplate: BACKUP_JOB_REPORT
+      ReportPlanTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        # Tag value creates an implicit dependency on the optional service-linked role resource.
+        - Key: ServiceLinkedRole
+          Value: !If [CreateReportsSlr, !Ref ReportsServiceLinkedRole, pre-existing]
+
+  CopyJobsReportPlan:
+    Type: AWS::Backup::ReportPlan
+    Condition: HasDrVault
+    Properties:
+      ReportPlanDescription: !Sub '${ProjectName} ${Environment} daily cross-Region copy job report'
+      ReportDeliveryChannel:
+        S3BucketName: !Ref ReportsBucket
+        S3KeyPrefix: copy-jobs
+        Formats: [CSV, JSON]
+      ReportSetting:
+        ReportTemplate: COPY_JOB_REPORT
+      ReportPlanTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - Key: ServiceLinkedRole
+          Value: !If [CreateReportsSlr, !Ref ReportsServiceLinkedRole, pre-existing]
+
+  ControlComplianceReportPlan:
+    Type: AWS::Backup::ReportPlan
+    Condition: AuditFramework
+    Properties:
+      ReportPlanDescription: !Sub '${ProjectName} ${Environment} daily control compliance report'
+      ReportDeliveryChannel:
+        S3BucketName: !Ref ReportsBucket
+        S3KeyPrefix: compliance
+        Formats: [CSV, JSON]
+      ReportSetting:
+        ReportTemplate: CONTROL_COMPLIANCE_REPORT
+        FrameworkArns: [!GetAtt AuditFramework.FrameworkArn]
+      ReportPlanTags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - Key: ServiceLinkedRole
+          Value: !If [CreateReportsSlr, !Ref ReportsServiceLinkedRole, pre-existing]
+
+  # ---------------------------------------------------------------------------
+  # Restore testing: every week AWS Backup restores the newest recovery point of each selected
+  # resource type, keeps the restored copy for ValidationWindowHours (run your own validation
+  # against it, for example a row count), then deletes it. A backup you have never restored is a
+  # hope, not a backup.
+  # ---------------------------------------------------------------------------
+  RestoreTestingPlan:
+    Type: AWS::Backup::RestoreTestingPlan
+    Condition: RestoreTesting
+    Properties:
+      RestoreTestingPlanName: !Join ['_', !Split ['-', !Sub '${ProjectName}_${Environment}_restore_test']]
+      ScheduleExpression: !Ref RestoreTestingSchedule
+      ScheduleExpressionTimezone: Etc/UTC
+      StartWindowHours: 4
+      RecoveryPointSelection:
+        Algorithm: LATEST_WITHIN_WINDOW
+        IncludeVaults: [!GetAtt BackupVault.BackupVaultArn]
+        RecoveryPointTypes: [SNAPSHOT, CONTINUOUS]
+        SelectionWindowDays: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+
+  RestoreTestingSelectionDynamoDb:
+    Type: AWS::Backup::RestoreTestingSelection
+    Condition: RestoreTesting
+    Properties:
+      RestoreTestingPlanName: !Ref RestoreTestingPlan
+      RestoreTestingSelectionName: dynamodb_tagged
+      ProtectedResourceType: DynamoDB
+      IamRoleArn: !GetAtt BackupServiceRole.Arn
+      ProtectedResourceArns: ['*']
+      ProtectedResourceConditions:
+        StringEquals:
+          - Key: !Sub 'aws:ResourceTag/${BackupTagKey}'
+            Value: !Ref BackupTagValue
+      ValidationWindowHours: 2
+
+  RestoreTestingSelectionRds:
+    Type: AWS::Backup::RestoreTestingSelection
+    Condition: RestoreTesting
+    Properties:
+      RestoreTestingPlanName: !Ref RestoreTestingPlan
+      RestoreTestingSelectionName: rds_tagged
+      ProtectedResourceType: RDS
+      IamRoleArn: !GetAtt BackupServiceRole.Arn
+      ProtectedResourceArns: ['*']
+      ProtectedResourceConditions:
+        StringEquals:
+          - Key: !Sub 'aws:ResourceTag/${BackupTagKey}'
+            Value: !Ref BackupTagValue
+      ValidationWindowHours: 2
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern (primary Region)
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  BackupVaultName:
+    Value: !Ref BackupVault
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BackupVaultName'
+  BackupVaultArn:
+    Value: !GetAtt BackupVault.BackupVaultArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BackupVaultArn'
+  BackupPlanId:
+    Value: !Ref BackupPlan
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BackupPlanId'
+  BackupServiceRoleArn:
+    Description: Role to pass to start-backup-job / start-restore-job
+    Value: !GetAtt BackupServiceRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BackupServiceRoleArn'
+  BackupTag:
+    Description: Tag that opts a resource into the plan
+    Value: !Sub '${BackupTagKey}=${BackupTagValue}'
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BackupReportsBucketName'
+  DrVaultArn:
+    Description: DR vault receiving copies (empty when single-Region)
+    Value: !If [HasDrVault, !Ref DrVaultArn, none]

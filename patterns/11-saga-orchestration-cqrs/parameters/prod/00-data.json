@@ -1,0 +1,3 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "REPLACE-orders-oncall@example.com" }
+]

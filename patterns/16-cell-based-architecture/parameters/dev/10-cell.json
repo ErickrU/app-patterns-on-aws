@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "MaxTenantsPerCell", "ParameterValue": "10" },
+  { "ParameterKey": "CellRateLimit", "ParameterValue": "20" },
+  { "ParameterKey": "CellBurstLimit", "ParameterValue": "40" }
+]

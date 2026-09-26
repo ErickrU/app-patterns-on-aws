@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "Router5xxThreshold", "ParameterValue": "5" },
+  { "ParameterKey": "RouterLatencyP99ThresholdMs", "ParameterValue": "1000" }
+]

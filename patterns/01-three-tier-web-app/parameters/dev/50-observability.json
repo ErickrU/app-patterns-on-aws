@@ -1,0 +1,3 @@
+[
+  { "ParameterKey": "CanarySchedule", "ParameterValue": "rate(10 minutes)" }
+]

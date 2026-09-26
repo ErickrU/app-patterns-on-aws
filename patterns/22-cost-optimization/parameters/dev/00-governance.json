@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "MonthlyBudgetUsd", "ParameterValue": "300" },
+  { "ParameterKey": "EnvironmentBudgetUsd", "ParameterValue": "150" },
+  { "ParameterKey": "EnableBudgetAction", "ParameterValue": "true" }
+]

@@ -1,0 +1,544 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 24 Caching strategies | Layer 20 - application cache.
+  Amazon ElastiCache Serverless for Valkey (usage limits, CMK encryption, daily snapshots) as the
+  application-level cache, a Python 3.12 Lambda function in the VPC implementing cache-aside reads
+  (with stampede protection, negative caching and TTL jitter) and write-through / invalidate-on-write,
+  and a DynamoDB Streams consumer that evicts cache keys whenever an item changes by any path.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: ElastiCache Serverless }
+        Parameters: [CacheMaxStorageGbDev, CacheMaxStorageGbProd, CacheMaxEcpuPerSecondDev, CacheMaxEcpuPerSecondProd]
+      - Label: { default: Caching behaviour }
+        Parameters: [CacheTtlSeconds, CacheTtlJitterSeconds, WriteMode, EdgeMaxAgeSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  CacheMaxStorageGbDev:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 5000
+    Description: Data storage ceiling (GB) for dev/staging. The bill is capped here, and so is the working set.
+  CacheMaxStorageGbProd:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 5000
+    Description: Data storage ceiling (GB) for prod.
+  CacheMaxEcpuPerSecondDev:
+    Type: Number
+    Default: 5000
+    MinValue: 1000
+    MaxValue: 15000000
+    Description: ElastiCache Processing Units per second ceiling for dev/staging (1 ECPU ~ one simple GET of <= 1 KB).
+  CacheMaxEcpuPerSecondProd:
+    Type: Number
+    Default: 100000
+    MinValue: 1000
+    MaxValue: 15000000
+    Description: ECPU/s ceiling for prod. Requests above the ceiling are throttled (see the ThrottledCmds alarm).
+  CacheTtlSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 1
+    Description: Base TTL of cached items. Bounds how stale a read can be when an invalidation is missed.
+  CacheTtlJitterSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    Description: Random 0..N seconds added to every TTL so keys created together do not expire together.
+  WriteMode:
+    Type: String
+    Default: write-through
+    AllowedValues: [write-through, invalidate]
+    Description: >-
+      write-through: after writing the database the function also writes the cache (next read is a hit).
+      invalidate: after writing the database the function deletes the key (next read is a miss that
+      refills from the database). Both are safe; write-through favours read latency, invalidate
+      favours simplicity and less cache churn for write-heavy keys.
+  EdgeMaxAgeSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    Description: Cache-Control max-age the API returns on successful reads, honoured by CloudFront and browsers.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups: created explicitly so retention and encryption are under our control.
+  # ---------------------------------------------------------------------------
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/caching/api-function'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  InvalidatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/caching/invalidator'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # ElastiCache Serverless for Valkey: the application cache.
+  #   * No nodes to size: capacity follows the workload; you set ceilings on storage and ECPU/s
+  #     (the usage limits below) so a bug or a traffic spike cannot run up an unbounded bill.
+  #   * Always Multi-AZ, always encrypted in transit (TLS) and at rest (CMK here), automatic
+  #     failover with a single endpoint: nothing for the application to handle.
+  #   * Billed on GB-hours stored (100 MB minimum) plus ECPUs consumed: a quiet dev cache costs a
+  #     few dollars a month, which no node-based cluster can match.
+  # ---------------------------------------------------------------------------
+  ServerlessCache:
+    Type: AWS::ElastiCache::ServerlessCache
+    Properties:
+      ServerlessCacheName: !Sub '${ProjectName}-${Environment}-cache'
+      Engine: valkey
+      MajorEngineVersion: '8'
+      Description: !Sub '${ProjectName}-${Environment} application cache (cache-aside, sessions, hot reads)'
+      CacheUsageLimits:
+        DataStorage:
+          Maximum: !If [IsProd, !Ref CacheMaxStorageGbProd, !Ref CacheMaxStorageGbDev]
+          Unit: GB
+        ECPUPerSecond:
+          Maximum: !If [IsProd, !Ref CacheMaxEcpuPerSecondProd, !Ref CacheMaxEcpuPerSecondDev]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheSecurityGroupId'
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      # Daily snapshots: a cache is rebuildable by definition, but a snapshot turns a cold restart
+      # (every request a miss, database under full load) into a warm one.
+      SnapshotRetentionLimit: !If [IsProd, 7, 1]
+      DailySnapshotTime: '03:00'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Dead-letter queue for the invalidator: an invalidation that cannot be delivered after the
+  # retries is a real problem (stale data for a full TTL), so it must not be dropped silently.
+  # ---------------------------------------------------------------------------
+  InvalidatorDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-invalidator-dlq'
+      MessageRetentionPeriod: 1209600   # 14 days: time to notice, fix and replay
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+
+  # ---------------------------------------------------------------------------
+  # IAM: one role per function. The VPC managed policy is needed for the ENIs Lambda creates in
+  # the app subnets (ec2:CreateNetworkInterface & co. have no resource-level scope).
+  # ---------------------------------------------------------------------------
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-cache-api'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'
+      Policies:
+        - PolicyName: cache-api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ApiFunctionLogGroup.Arn
+              - Sid: TableAccess
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  InvalidatorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-cache-invalidator'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'
+      Policies:
+        - PolicyName: cache-invalidator
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt InvalidatorLogGroup.Arn
+              - Sid: ReadStream
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableStreamArn'
+              - Sid: SendToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt InvalidatorDlq.Arn
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The API function: cache-aside in ~90 lines of standard-library Python.
+  #
+  # Why no redis-py? Inline CloudFormation code cannot ship third-party libraries, so the function
+  # speaks RESP (the Valkey/Redis wire protocol) directly over a TLS socket: "*<n>\r\n$<len>\r\n<arg>"
+  # per argument, replies prefixed by + - : $ *. A real application uses redis-py / valkey-glide
+  # from a Lambda layer; the protocol is shown here so the pattern is self-contained and so you
+  # can see how little a cache client really is.
+  #
+  # What it demonstrates (see the README for the theory):
+  #   GET    /items/{id}  cache-aside: GET key -> hit? return (X-App-Cache: HIT)
+  #                                   miss? take a short NX lock (stampede protection; losers wait
+  #                                   100 ms and re-read), read DynamoDB, SET key EX ttl+jitter,
+  #                                   return (X-App-Cache: MISS). Unknown ids are negatively cached 30 s.
+  #   PUT    /items/{id}  write DynamoDB, then SET (write-through) or DEL (invalidate) per WriteMode
+  #   DELETE /items/{id}  delete DynamoDB, DEL key
+  #   GET    /health      PING
+  #   Every read prints an Embedded Metric Format line -> CacheHits/CacheMisses metrics per Layer.
+  #   Responses carry Cache-Control, ETag and Vary so CloudFront / API Gateway / browsers can cache.
+  #   A cache outage is a miss, never an error: the function fails open to the database.
+  #
+  # Write-behind is deliberately NOT implemented: buffering writes in the cache and flushing them
+  # to the database later trades durability for write latency and needs a durable queue to be
+  # safe. The README shows how to do it with DynamoDB Streams / SQS if you need it.
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-cache-api'
+      Description: Cache-aside demo API (Valkey + DynamoDB) - app-patterns-on-aws 24
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 10
+      Role: !GetAtt ApiFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      # Text format on purpose: the function prints EMF lines that must reach the log group unwrapped.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref ApiFunctionLogGroup
+      VpcConfig:
+        SubnetIds:
+          Fn::Split:
+            - ','
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+      Environment:
+        Variables:
+          CACHE_HOST: !GetAtt ServerlessCache.Endpoint.Address
+          CACHE_PORT: !GetAtt ServerlessCache.Endpoint.Port
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+          TTL_SECONDS: !Ref CacheTtlSeconds
+          JITTER_SECONDS: !Ref CacheTtlJitterSeconds
+          EDGE_MAX_AGE_SECONDS: !Ref EdgeMaxAgeSeconds
+          WRITE_MODE: !Ref WriteMode
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+      Code:
+        ZipFile: |
+          import hashlib, json, os, random, socket, ssl, time
+          import boto3
+
+          E = os.environ
+          HOST, PORT = E["CACHE_HOST"], int(E.get("CACHE_PORT", "6379"))
+          TTL, JITTER, MAX_AGE = int(E.get("TTL_SECONDS", "300")), int(E.get("JITTER_SECONDS", "60")), int(E.get("EDGE_MAX_AGE_SECONDS", "60"))
+          MODE, NS, NEG, NF = E.get("WRITE_MODE", "write-through"), E.get("METRIC_NAMESPACE", "caching"), "__miss__", {"message": "not found"}
+          TABLE = boto3.resource("dynamodb").Table(E["TABLE_NAME"])
+          _io = None  # reused while warm
+
+
+          # --- RESP client, stdlib only ---
+          def _connect():
+              global _io
+              if _io is None:
+                  raw = socket.create_connection((HOST, PORT), 2)
+                  _io = ssl.create_default_context().wrap_socket(raw, server_hostname=HOST).makefile("rwb")
+              return _io
+
+
+          def _read(f):
+              line = f.readline(); t, body = line[:1], line[1:-2]
+              if t == b"+": return body.decode()
+              if t == b":": return int(body)
+              if t == b"-": raise RuntimeError(body.decode())
+              if t == b"$": n = int(body); return None if n < 0 else f.read(n + 2)[:-2].decode()
+              if t == b"*": return [_read(f) for _ in range(int(body))]
+              raise ValueError(line)
+
+
+          def cache(*args):  # fail open: cache error = miss
+              global _io
+              try:
+                  f = _connect()
+                  f.write(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a), a) for a in map(lambda x: str(x).encode(), args)))
+                  f.flush(); return _read(f)
+              except Exception as e:
+                  _io = None; print("cache unavailable:", e); return None
+
+
+          def ttl():  # jitter: spread expiries
+              return TTL + random.randint(0, JITTER)
+
+
+          def emf(hits, misses):  # EMF: log line -> metrics
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{"Namespace": NS, "Dimensions": [["Layer"]],
+                    "Metrics": [{"Name": n, "Unit": "Count"} for n in ("CacheHits", "CacheMisses")]}]}, "Layer": "application", "CacheHits": hits, "CacheMisses": misses}))
+
+
+          def reply(status, body=None, x_cache=None, max_age=0):
+              text = "" if body is None else json.dumps(body, default=str)
+              h = {"Content-Type": "application/json", "Vary": "Accept-Encoding", "Cache-Control": "public, max-age=%d" % max_age if max_age else "no-store"}
+              if x_cache: h["X-App-Cache"] = x_cache
+              if text: h["ETag"] = '"%s"' % hashlib.md5(text.encode()).hexdigest()
+              return {"statusCode": status, "headers": h, "body": text}
+
+
+          def handler(event, context):
+              method, item_id = event.get("httpMethod"), (event.get("pathParameters") or {}).get("id", "")
+              key = "item:" + item_id
+              if event.get("resource") == "/health":
+                  return reply(200, {"status": "ok", "cache": "ok" if cache("PING") == "PONG" else "down"})
+              if method == "GET":  # cache-aside read
+                  hit = cache("GET", key)
+                  if hit is None and cache("SET", key + ":lock", 1, "NX", "EX", 5) != "OK":
+                      time.sleep(0.1); hit = cache("GET", key)  # rebuild in progress: wait, re-read
+                  if hit is not None:
+                      emf(1, 0); return reply(404, NF, "HIT", MAX_AGE) if hit == NEG else reply(200, json.loads(hit), "HIT", MAX_AGE)
+                  emf(0, 1)
+                  item = TABLE.get_item(Key={"pk": key}).get("Item")
+                  if item is None:  # negative cache
+                      cache("SET", key, NEG, "EX", 30); return reply(404, NF, "MISS", MAX_AGE)
+                  cache("SET", key, json.dumps(item, default=str), "EX", ttl())
+                  return reply(200, item, "MISS", MAX_AGE)
+              if method == "PUT":  # write-through (SET) or invalidate (DEL)
+                  body = json.loads(event.get("body") or "{}")
+                  item = {"pk": key, "id": item_id, "name": str(body.get("name", "")), "price": str(body.get("price", 0)), "updatedAt": int(time.time())}
+                  TABLE.put_item(Item=item)
+                  cache("SET", key, json.dumps(item), "EX", ttl()) if MODE == "write-through" else cache("DEL", key)
+                  return reply(200, item)
+              if method == "DELETE":
+                  TABLE.delete_item(Key={"pk": key}); cache("DEL", key); return reply(204)
+              return reply(404, NF)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Event-driven invalidation. The API function invalidates what it writes, but it is not the only
+  # writer: the console, a batch import, a migration job or DMS also change items. The table's
+  # stream sees every change, so this consumer DELetes the corresponding cache keys within ~1 s of
+  # the write, whoever made it. Worst case between the write and the DEL is one stale read.
+  # ---------------------------------------------------------------------------
+  InvalidatorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-cache-invalidator'
+      Description: DynamoDB Streams -> Valkey DEL (event-driven cache invalidation) - app-patterns-on-aws 24
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt InvalidatorRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref InvalidatorLogGroup
+      VpcConfig:
+        SubnetIds:
+          Fn::Split:
+            - ','
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+      Environment:
+        Variables:
+          CACHE_HOST: !GetAtt ServerlessCache.Endpoint.Address
+          CACHE_PORT: !GetAtt ServerlessCache.Endpoint.Port
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+      Code:
+        ZipFile: |
+          import json, os, socket, ssl, time
+
+          E = os.environ
+          HOST, PORT, NS = E["CACHE_HOST"], int(E.get("CACHE_PORT", "6379")), E.get("METRIC_NAMESPACE", "caching")
+          _io = None
+
+
+          # --- RESP client, stdlib only. Unlike the API function this one FAILS CLOSED: if the cache cannot
+          # be reached the batch errors out, Lambda retries it and finally parks it in the DLQ, because a
+          # lost invalidation means stale data for a full TTL. ---
+          def _connect():
+              global _io
+              if _io is None:
+                  raw = socket.create_connection((HOST, PORT), 2)
+                  _io = ssl.create_default_context().wrap_socket(raw, server_hostname=HOST).makefile("rwb")
+              return _io
+
+
+          def _read(f):
+              line = f.readline(); t, body = line[:1], line[1:-2]
+              if t == b"+": return body.decode()
+              if t == b":": return int(body)
+              if t == b"-": raise RuntimeError(body.decode())
+              if t == b"$": n = int(body); return None if n < 0 else f.read(n + 2)[:-2].decode()
+              if t == b"*": return [_read(f) for _ in range(int(body))]
+              raise ValueError(line)
+
+
+          def cache(*args):
+              global _io
+              try:
+                  f = _connect()
+                  f.write(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a), a) for a in map(lambda x: str(x).encode(), args)))
+                  f.flush(); return _read(f)
+              except Exception:
+                  _io = None; raise
+
+
+          def handler(event, context):
+              # Every INSERT / MODIFY / REMOVE on the table (API, console, batch job, DMS...) lands here.
+              # INSERT matters too: it must evict a negative-cache entry left by an earlier 404.
+              keys = sorted({r["dynamodb"]["Keys"]["pk"]["S"] for r in event.get("Records", [])})  # pk == cache key
+              deleted = cache("DEL", *keys) if keys else 0
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{"Namespace": NS, "Dimensions": [["Layer"]],
+                    "Metrics": [{"Name": "CacheInvalidations", "Unit": "Count"}]}]}, "Layer": "application", "CacheInvalidations": deleted,
+                    "records": len(event.get("Records", [])), "keys": keys, "requestId": context.aws_request_id}))
+              return {"batchItemFailures": []}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  InvalidatorEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableStreamArn'
+      FunctionName: !Ref InvalidatorFunction
+      Enabled: true
+      StartingPosition: LATEST
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 1     # invalidation should be fast: do not wait long to fill a batch
+      ParallelizationFactor: 1
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 5
+      MaximumRecordAgeInSeconds: 3600       # after 1 h the TTL has expired the key anyway; stop blocking the shard
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt InvalidatorDlq.Arn
+
+Outputs:
+  CacheName:
+    Description: Serverless cache name (CloudWatch dimension clusterId)
+    Value: !Ref ServerlessCache
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CacheName'
+  CacheArn:
+    Value: !GetAtt ServerlessCache.ARN
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CacheArn'
+  CacheEndpoint:
+    Description: Primary endpoint (reads and writes, TLS)
+    Value: !GetAtt ServerlessCache.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CacheEndpoint'
+  CacheReaderEndpoint:
+    Description: Reader endpoint (eventually consistent reads, port 6380)
+    Value: !GetAtt ServerlessCache.ReaderEndpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CacheReaderEndpoint'
+  ApiFunctionArn:
+    Description: Lambda function API Gateway integrates with in layer 30
+    Value: !GetAtt ApiFunction.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionArn'
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiFunctionName'
+  InvalidatorFunctionName:
+    Value: !Ref InvalidatorFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InvalidatorFunctionName'
+  InvalidatorDlqName:
+    Value: !GetAtt InvalidatorDlq.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InvalidatorDlqName'
+  InvalidatorDlqUrl:
+    Value: !Ref InvalidatorDlq

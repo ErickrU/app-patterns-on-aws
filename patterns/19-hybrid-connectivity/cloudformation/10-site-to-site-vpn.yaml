@@ -1,0 +1,245 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 19 Hybrid connectivity | Layer 10 - Site-to-Site VPN.
+  Customer gateway (your on-premises router: public IP + BGP ASN), an AWS Site-to-Site VPN
+  connection attached to the transit gateway with two IPsec tunnels, BGP dynamic routing (or static
+  routes), hardened tunnel options (IKEv2 only, AES-256-GCM, SHA-2, strong DH groups, DPD restart,
+  AWS-initiated tunnels), IKE logging to CloudWatch Logs, optional Accelerated VPN, and the
+  transit gateway route table association and propagation for the VPN attachment.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Customer gateway (your side) }
+        Parameters: [CustomerGatewayIp, CustomerGatewayBgpAsn, CustomerGatewayDeviceName]
+      - Label: { default: VPN connection }
+        Parameters: [StaticRoutesOnly, EnableAcceleration, Tunnel1InsideCidr, Tunnel2InsideCidr]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  CustomerGatewayIp:
+    Type: String
+    Default: 203.0.113.10
+    Description: >-
+      Public, static IPv4 address of your on-premises VPN device. The default is a documentation
+      address (TEST-NET-3): the connection deploys but the tunnels stay DOWN until you replace it.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}$'
+  CustomerGatewayBgpAsn:
+    Type: Number
+    Default: 65000
+    MinValue: 1
+    MaxValue: 4294967294
+    Description: BGP ASN of your on-premises router (private range 64512-65534 unless you own a public ASN). Must differ from the transit gateway ASN.
+  CustomerGatewayDeviceName:
+    Type: String
+    Default: dc1-edge-router-01
+    Description: Free-text name of the on-premises device (shows in the console and the downloadable configuration).
+  StaticRoutesOnly:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      false = BGP (recommended: failover between tunnels and to Direct Connect is automatic).
+      true = static routing: OnPremCidr is added to the TGW route table pointing at the VPN.
+  EnableAcceleration:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Accelerated Site-to-Site VPN: tunnel endpoints are AWS Global Accelerator anycast IPs, so
+      traffic enters the AWS backbone at the nearest edge instead of crossing the public internet
+      to the Region. Adds Global Accelerator charges (~USD 36/month + per GB). Requires a TGW.
+  Tunnel1InsideCidr:
+    Type: String
+    Default: 169.254.10.0/30
+    Description: Link-local /30 for tunnel 1 (must be inside 169.254.0.0/16, outside the AWS-reserved ranges).
+    AllowedPattern: '^169\.254\.\d{1,3}\.\d{1,3}/30$'
+  Tunnel2InsideCidr:
+    Type: String
+    Default: 169.254.11.0/30
+    Description: Link-local /30 for tunnel 2.
+    AllowedPattern: '^169\.254\.\d{1,3}\.\d{1,3}/30$'
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  UseStaticRoutes: !Equals [!Ref StaticRoutesOnly, 'true']
+  UseBgp: !Not [!Equals [!Ref StaticRoutesOnly, 'true']]
+  Accelerated: !Equals [!Ref EnableAcceleration, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Customer gateway: AWS's description of YOUR router. Changing the IP or ASN replaces it (and
+  # the VPN connection with it), so treat both as long-lived facts.
+  # ---------------------------------------------------------------------------
+  CustomerGateway:
+    Type: AWS::EC2::CustomerGateway
+    Properties:
+      Type: ipsec.1
+      IpAddress: !Ref CustomerGatewayIp
+      BgpAsn: !Ref CustomerGatewayBgpAsn
+      DeviceName: !Ref CustomerGatewayDeviceName
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-cgw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+
+  # ---------------------------------------------------------------------------
+  # IKE/IPsec negotiation logs: the first thing to read when a tunnel will not come up
+  # (proposal mismatch, dead peer detection, wrong pre-shared key).
+  # ---------------------------------------------------------------------------
+  VpnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/vpn/ike-logs'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # The VPN connection: two tunnels to two AWS endpoints in different AZs, terminated on the
+  # transit gateway. Both tunnels should be UP at all times; with BGP + ECMP the TGW uses both.
+  #
+  # Crypto choices (both tunnels): IKEv2 only, AES-256 (GCM preferred), SHA-2 integrity, DH
+  # groups 14 (2048-bit MODP, for compatibility) and 19-21 (ECP). Lifetimes are the AWS
+  # defaults. DPD 30 s with "restart" and StartupAction "start" make AWS re-initiate the tunnel
+  # after a dead peer instead of waiting for on-premises traffic (requires a static public IP on
+  # the customer gateway, which we have). Pre-shared keys are generated by AWS and stored in
+  # Secrets Manager; nothing secret is in this template or its parameters.
+  # ---------------------------------------------------------------------------
+  VpnConnection:
+    Type: AWS::EC2::VPNConnection
+    Properties:
+      Type: ipsec.1
+      CustomerGatewayId: !Ref CustomerGateway
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      StaticRoutesOnly: !If [UseStaticRoutes, true, false]
+      EnableAcceleration: !If [Accelerated, true, false]
+      PreSharedKeyStorage: SecretsManager
+      VpnTunnelOptionsSpecifications:
+        - TunnelInsideCidr: !Ref Tunnel1InsideCidr
+          IKEVersions: [{ Value: ikev2 }]
+          Phase1EncryptionAlgorithms: [{ Value: AES256-GCM-16 }, { Value: AES256 }]
+          Phase1IntegrityAlgorithms: [{ Value: SHA2-512 }, { Value: SHA2-384 }, { Value: SHA2-256 }]
+          Phase1DHGroupNumbers: [{ Value: 21 }, { Value: 20 }, { Value: 19 }, { Value: 14 }]
+          Phase1LifetimeSeconds: 28800
+          Phase2EncryptionAlgorithms: [{ Value: AES256-GCM-16 }, { Value: AES256 }]
+          Phase2IntegrityAlgorithms: [{ Value: SHA2-512 }, { Value: SHA2-384 }, { Value: SHA2-256 }]
+          Phase2DHGroupNumbers: [{ Value: 21 }, { Value: 20 }, { Value: 19 }, { Value: 14 }]
+          Phase2LifetimeSeconds: 3600
+          RekeyMarginTimeSeconds: 540
+          RekeyFuzzPercentage: 100
+          ReplayWindowSize: 1024
+          DPDTimeoutSeconds: 30
+          DPDTimeoutAction: restart
+          StartupAction: start
+          EnableTunnelLifecycleControl: true   # you choose when AWS applies tunnel endpoint maintenance
+          LogOptions:
+            CloudwatchLogOptions:
+              LogEnabled: true
+              LogGroupArn: !GetAtt VpnLogGroup.Arn
+              LogOutputFormat: json
+        - TunnelInsideCidr: !Ref Tunnel2InsideCidr
+          IKEVersions: [{ Value: ikev2 }]
+          Phase1EncryptionAlgorithms: [{ Value: AES256-GCM-16 }, { Value: AES256 }]
+          Phase1IntegrityAlgorithms: [{ Value: SHA2-512 }, { Value: SHA2-384 }, { Value: SHA2-256 }]
+          Phase1DHGroupNumbers: [{ Value: 21 }, { Value: 20 }, { Value: 19 }, { Value: 14 }]
+          Phase1LifetimeSeconds: 28800
+          Phase2EncryptionAlgorithms: [{ Value: AES256-GCM-16 }, { Value: AES256 }]
+          Phase2IntegrityAlgorithms: [{ Value: SHA2-512 }, { Value: SHA2-384 }, { Value: SHA2-256 }]
+          Phase2DHGroupNumbers: [{ Value: 21 }, { Value: 20 }, { Value: 19 }, { Value: 14 }]
+          Phase2LifetimeSeconds: 3600
+          RekeyMarginTimeSeconds: 540
+          RekeyFuzzPercentage: 100
+          ReplayWindowSize: 1024
+          DPDTimeoutSeconds: 30
+          DPDTimeoutAction: restart
+          StartupAction: start
+          EnableTunnelLifecycleControl: true
+          LogOptions:
+            CloudwatchLogOptions:
+              LogEnabled: true
+              LogGroupArn: !GetAtt VpnLogGroup.Arn
+              LogOutputFormat: json
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-vpn' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 19-hybrid-connectivity }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Route table plumbing. The VPN's TGW attachment id is not a CloudFormation attribute, so the
+  # lookup function from layer 00 resolves it. Then:
+  #   association  -> traffic arriving from on-premises consults the hybrid table (reaches the VPC)
+  #   propagation  -> (BGP) prefixes advertised by your router appear in the hybrid table
+  #   static route -> (static mode) OnPremCidr points at the VPN attachment
+  # ---------------------------------------------------------------------------
+  VpnAttachment:
+    Type: Custom::TgwAttachmentLookup
+    Properties:
+      ServiceToken:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwAttachmentLookupArn'
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      ResourceId: !Ref VpnConnection
+  VpnAssociation:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !GetAtt VpnAttachment.AttachmentId
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwHybridRouteTableId'
+  VpnPropagation:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Condition: UseBgp
+    Properties:
+      TransitGatewayAttachmentId: !GetAtt VpnAttachment.AttachmentId
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwHybridRouteTableId'
+  VpnStaticRoute:
+    Type: AWS::EC2::TransitGatewayRoute
+    Condition: UseStaticRoutes
+    Properties:
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwHybridRouteTableId'
+      DestinationCidrBlock:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OnPremCidr'
+      TransitGatewayAttachmentId: !GetAtt VpnAttachment.AttachmentId
+
+Outputs:
+  VpnConnectionId:
+    Description: VPN connection id (dimension VpnId for AWS/VPN metrics; download the device config from the console)
+    Value: !Ref VpnConnection
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpnConnectionId'
+  VpnAttachmentId:
+    Description: TGW attachment id of the VPN connection
+    Value: !GetAtt VpnAttachment.AttachmentId
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpnAttachmentId'
+  CustomerGatewayId:
+    Value: !Ref CustomerGateway
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CustomerGatewayId'
+  VpnLogGroupName:
+    Value: !Ref VpnLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpnLogGroupName'
+  RoutingMode:
+    Value: !If [UseStaticRoutes, 'static', 'bgp']
+  DeviceConfigurationHint:
+    Description: How to get the configuration file for your router
+    Value: !Sub 'aws ec2 get-vpn-connection-device-sample-configuration --vpn-connection-id ${VpnConnection} --vpn-connection-device-type-id <id from get-vpn-connection-device-types> --internet-key-exchange-version ikev2'

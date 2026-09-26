@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "CacheMaxStorageGbProd", "ParameterValue": "100" },
+  { "ParameterKey": "CacheMaxEcpuPerSecondProd", "ParameterValue": "100000" },
+  { "ParameterKey": "CacheTtlSeconds", "ParameterValue": "600" },
+  { "ParameterKey": "CacheTtlJitterSeconds", "ParameterValue": "120" },
+  { "ParameterKey": "WriteMode", "ParameterValue": "write-through" }
+]

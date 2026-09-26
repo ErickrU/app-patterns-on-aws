@@ -1,0 +1,786 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 21 Observability stack | Layer 10 - metrics and alarms.
+  A small sample workload to observe (API Gateway REST API + Python Lambda emitting structured
+  JSON logs, Embedded Metric Format metrics and X-Ray traces), two SNS topics (page vs ticket),
+  optional Slack channel, and one example of every alarm pattern: static threshold, metric math
+  rate, anomaly detection band, log-derived metric, Contributor Insights top-talker rule, and a
+  composite alarm whose actions are suppressed during maintenance.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Notifications }
+        Parameters: [PageEmail, TicketEmail, SlackWorkspaceId, SlackChannelId]
+      - Label: { default: Sample workload }
+        Parameters: [StageName, CodeRevision, InjectedErrorRate]
+      - Label: { default: Thresholds }
+        Parameters: [LatencyP99ThresholdMs, ErrorRatePercentThreshold, TopTalkerRequestsPer5Minutes]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PageEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail subscribed to the PAGE topic (symptoms that wake someone up). Leave empty to skip.
+  TicketEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail subscribed to the TICKET topic (causes and capacity signals handled in office hours).
+  SlackWorkspaceId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9A-Z]{1,255}$'
+    Description: >-
+      Optional Slack workspace id (T0123ABCD). Requires the workspace to be authorised once in the
+      AWS console (Amazon Q Developer in chat applications / AWS Chatbot). Leave empty to skip.
+  SlackChannelId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[A-Za-z0-9]+$'
+    Description: Optional Slack channel id (C0123ABCD) that receives both topics.
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: API stage name (first path segment of the invoke URL).
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: Bump when the inline function code changes so a new Lambda version is published and the alias moves.
+  InjectedErrorRate:
+    Type: String
+    Default: '0'
+    AllowedPattern: '^(0|0?\.\d+|1)$'
+    Description: >-
+      Fraction of /checkout requests that fail on purpose (0 to 1). Used by the Validation section to
+      make the error-rate and burn-rate alarms fire without touching code.
+  LatencyP99ThresholdMs:
+    Type: Number
+    Default: 1000
+    MinValue: 50
+    Description: API p99 latency (ms) above which the latency alarm fires.
+  ErrorRatePercentThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 0.1
+    Description: Percentage of requests answered with 5xx above which the error-rate alarm fires.
+  TopTalkerRequestsPer5Minutes:
+    Type: Number
+    Default: 1000
+    MinValue: 10
+    Description: Requests from a single client IP in 5 minutes that trigger the top-talker alarm (scraper, runaway client).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasPageEmail: !Not [!Equals [!Ref PageEmail, '']]
+  HasTicketEmail: !Not [!Equals [!Ref TicketEmail, '']]
+  HasSlack: !And
+    - !Not [!Equals [!Ref SlackWorkspaceId, '']]
+    - !Not [!Equals [!Ref SlackChannelId, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Two notification channels, one question: "does a human need to wake up?"
+  #   PAGE   - user-visible symptoms (composite alarm, SLO fast burn, canary down)
+  #   TICKET - causes, capacity and hygiene (CPU high, anomaly, error budget slow burn, top talker)
+  # Routing alarms to the right topic is most of the cure for alarm fatigue.
+  # ---------------------------------------------------------------------------
+  PageTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-page'
+      DisplayName: !Sub '${ProjectName} ${Environment} PAGE'
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+  TicketTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-ticket'
+      DisplayName: !Sub '${ProjectName} ${Environment} TICKET'
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+  TopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref PageTopic, !Ref TicketTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # CloudWatch alarms (layers 10-30) and EventBridge rules (X-Ray Insights in layer 20)
+          # publish here, only from this account.
+          - Sid: AllowAwsServicesFromThisAccount
+            Effect: Allow
+            Principal:
+              Service: [cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: sns:Publish
+            Resource: [!Ref PageTopic, !Ref TicketTopic]
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  PageEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasPageEmail
+    Properties:
+      TopicArn: !Ref PageTopic
+      Protocol: email
+      Endpoint: !Ref PageEmail
+  TicketEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasTicketEmail
+    Properties:
+      TopicArn: !Ref TicketTopic
+      Protocol: email
+      Endpoint: !Ref TicketEmail
+
+  # Slack: the channel configuration subscribes to both topics and renders alarms with a graph.
+  # The role is what the chat integration may do *from the channel*; read-only here, and the
+  # guardrail policy caps it even if someone widens the role later.
+  ChatbotRole:
+    Type: AWS::IAM::Role
+    Condition: HasSlack
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-chatbot'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: chatbot.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: read-alarm-context
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:Describe*
+                  - cloudwatch:Get*
+                  - cloudwatch:List*
+                Resource: '*'   # CloudWatch read APIs (metric graphs for the notification) have no resource scope
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SlackChannel:
+    Type: AWS::Chatbot::SlackChannelConfiguration
+    Condition: HasSlack
+    Properties:
+      ConfigurationName: !Sub '${ProjectName}-${Environment}-alarms'
+      SlackWorkspaceId: !Ref SlackWorkspaceId
+      SlackChannelId: !Ref SlackChannelId
+      IamRoleArn: !GetAtt ChatbotRole.Arn
+      SnsTopicArns: [!Ref PageTopic, !Ref TicketTopic]
+      GuardrailPolicies:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchReadOnlyAccess'
+      LoggingLevel: ERROR
+      UserRoleRequired: false
+
+  # ---------------------------------------------------------------------------
+  # Sample workload. Small on purpose: the point is the telemetry it emits.
+  #   * structured JSON logs with correlation id, request id and trace id
+  #   * Embedded Metric Format (EMF): metrics written as log lines, no PutMetricData calls
+  #   * X-Ray active tracing
+  #   * failure injection through ?fail=1, ?slow=<ms> and the InjectedErrorRate parameter
+  # ---------------------------------------------------------------------------
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-sample-api'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: sample-api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppLogGroupArn'
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  SampleFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-sample-api'
+      Description: Sample API emitting structured logs, EMF metrics and traces - app-patterns-on-aws 21
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt FunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      # Text format on purpose: the function writes its own JSON lines (structured logs) and EMF
+      # lines, and both must reach the log group exactly as printed. Lambda's JSON LogFormat would
+      # wrap them inside a "message" string and break the metric filters and EMF extraction.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppLogGroupName'
+      Environment:
+        Variables:
+          METRIC_NAMESPACE:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+          SERVICE_NAME: !Sub '${ProjectName}-${Environment}-sample-api'
+          INJECTED_ERROR_RATE: !Ref InjectedErrorRate
+      Code:
+        ZipFile: |
+          import json, os, random, time, uuid
+          from datetime import datetime, timezone
+
+          NS = os.environ["METRIC_NAMESPACE"]
+          SVC = os.environ["SERVICE_NAME"]
+          ERR = float(os.environ.get("INJECTED_ERROR_RATE", "0"))
+
+
+          def log(level, message, **fields):
+              # Structured logging: one JSON object per line, same field names everywhere.
+              print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "level": level,
+                                "message": message, "service": SVC, **fields}))
+
+
+          def emf(route, ms, failed):
+              # Embedded Metric Format: this line becomes 3 metrics in 2 dimension sets
+              # (Service; Service+Route). Route is the route *family*, never a full path with ids.
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [
+                  {"Namespace": NS, "Dimensions": [["Service"], ["Service", "Route"]],
+                   "Metrics": [{"Name": "Requests", "Unit": "Count"}, {"Name": "Errors", "Unit": "Count"},
+                               {"Name": "Latency", "Unit": "Milliseconds"}]}]},
+                  "Service": SVC, "Route": route, "Requests": 1, "Errors": 1 if failed else 0, "Latency": ms}))
+
+
+          def handler(event, context):
+              t0 = time.time()
+              rc = event.get("requestContext") or {}
+              h = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+              # Correlation id: reuse the caller's, otherwise mint one. Returned in the response so the
+              # client (or the canary) can quote it in a bug report.
+              cid = h.get("x-correlation-id") or str(uuid.uuid4())
+              user = h.get("x-user-id", "anonymous")     # a real API takes this from the verified JWT
+              trace = os.environ.get("_X_AMZN_TRACE_ID", "").split(";")[0].replace("Root=", "")
+              path = event.get("path") or "/"
+              route = "/" + path.strip("/").split("/")[0] if path != "/" else "/"
+              qs = event.get("queryStringParameters") or {}
+              ctx = dict(route=route, path=path, user=user, correlationId=cid,
+                         requestId=rc.get("requestId"), traceId=trace)
+              status, body = 200, {"status": "ok"}
+              try:
+                  if route == "/health":
+                      body = {"status": "ok", "service": SVC}
+                  elif route == "/checkout":
+                      time.sleep(min(int(qs.get("slow", "0")), 5000) / 1000)   # ?slow=1500 adds latency
+                      if qs.get("fail") == "1" or random.random() < ERR:
+                          raise RuntimeError("payment provider timeout")
+                      body = {"orderId": str(uuid.uuid4()), "total": 42.0, "currency": "EUR"}
+                  elif route == "/inventory":
+                      body = {"sku": path.rsplit("/", 1)[-1], "available": random.randint(0, 100)}
+                  else:
+                      status, body = 404, {"message": "no route"}
+              except Exception as e:
+                  status, body = 500, {"message": "internal error", "correlationId": cid}
+                  log("ERROR", str(e), errorType=type(e).__name__, **ctx)
+              ms = round((time.time() - t0) * 1000)
+              log("INFO", "request", event="request", status=status, ms=ms, method=event.get("httpMethod"), **ctx)
+              emf(route, ms, status >= 500)
+              return {"statusCode": status, "body": json.dumps(body),
+                      "headers": {"Content-Type": "application/json", "X-Correlation-Id": cid}}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  SampleFunctionVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref SampleFunction
+      Description: !Sub 'revision ${CodeRevision}'
+  SampleFunctionAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref SampleFunction
+      FunctionVersion: !GetAtt SampleFunctionVersion.Version
+      Name: live
+  SampleFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SampleFunctionAlias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*'
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-sample-api'
+      Description: Sample API for the observability stack (app-patterns-on-aws 21)
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: '{proxy+}'
+  RootMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !GetAtt RestApi.RootResourceId
+      HttpMethod: ANY
+      AuthorizationType: NONE   # public sample; the real thing sits behind Cognito/IAM (see pattern 02)
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SampleFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+  ProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.proxy: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SampleFunctionAlias}/invocations'
+        TimeoutInMillis: 10000
+
+  # Rename this resource (ApiDeployment2, ...) after changing methods: CloudFormation only creates
+  # a new deployment when the logical id changes.
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [RootMethod, ProxyMethod]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: !Sub 'revision ${CodeRevision}'
+
+  # Account-level singleton: the role API Gateway uses to write execution/access logs. If another
+  # stack in the account already manages it, remove this resource and the DependsOn on the stage.
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      TracingEnabled: true   # the API Gateway segment is the root of every trace
+      # Access log: one JSON object per request into the centralised access log group (layer 00).
+      # status and latency are emitted as numbers (unquoted) so Logs Insights percentiles and the
+      # Contributor Insights numeric filter work; integrationLatency stays a string because it is
+      # empty when the integration was never called (throttled or rejected requests).
+      AccessLogSetting:
+        DestinationArn:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiAccessLogGroupArn'
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","userAgent":"$context.identity.userAgent",
+          "requestTime":"$context.requestTime","method":"$context.httpMethod","path":"$context.path",
+          "status":$context.status,"latency":$context.responseLatency,"integrationLatency":"$context.integrationLatency",
+          "responseLength":"$context.responseLength","error":"$context.error.message","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true                        # per-method metrics (Count, Latency, 4XX, 5XX by Resource/Method)
+          LoggingLevel: !If [IsProd, ERROR, INFO]
+          DataTraceEnabled: false                     # never log request/response bodies (PII)
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 200
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 21-observability-stack }
+
+  # ---------------------------------------------------------------------------
+  # Alarm pattern 1 - static threshold. Right when the metric has a meaning on its own
+  # (a throttle is always bad, an error is always an error).
+  # ---------------------------------------------------------------------------
+  FunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-errors'
+      AlarmDescription: >-
+        Sample API function returned more than 5 errors in 5 minutes. Runbook: open the top-errors
+        saved query, then the X-Ray trace of one failed request (traceId is in the log line).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref SampleFunction }
+        - { Name: Resource, Value: !Sub '${SampleFunction}:live' }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TicketTopic]
+      OKActions: [!Ref TicketTopic]
+  FunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-throttles'
+      AlarmDescription: Function invocations are being throttled - account concurrency limit reached or reserved concurrency too low
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref SampleFunction }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TicketTopic]
+  ApiLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-latency-p99'
+      AlarmDescription: >-
+        API p99 latency above the threshold for 3 of 5 minutes (user-visible symptom). Runbook: compare
+        Latency with IntegrationLatency (API Gateway vs function), then p99-latency-by-route query.
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-sample-api' }
+        - { Name: Stage, Value: !Ref ApiStage }
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref LatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TicketTopic]
+      OKActions: [!Ref TicketTopic]
+
+  # ---------------------------------------------------------------------------
+  # Alarm pattern 2 - metric math rate. "10 errors" means nothing without the request count;
+  # "5% of requests failed" means the same at 100 rps and at 10,000 rps.
+  # ---------------------------------------------------------------------------
+  ApiErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-5xx-rate'
+      AlarmDescription: >-
+        More than the allowed percentage of API requests failed with 5xx for 3 of 5 minutes
+        (user-visible symptom). Runbook: top-errors query, then trace one failed request.
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: 5XXError
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-sample-api' }
+                - { Name: Stage, Value: !Ref ApiStage }
+            Period: 60
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-sample-api' }
+                - { Name: Stage, Value: !Ref ApiStage }
+            Period: 60
+            Stat: Sum
+        - Id: rate
+          Label: 5xx percentage
+          ReturnData: true
+          # FILL turns "no 5xx datapoint" into 0; IF avoids dividing by zero when there is no traffic.
+          Expression: IF(requests > 0, 100 * FILL(errors, 0) / requests, 0)
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ErrorRatePercentThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TicketTopic]
+      OKActions: [!Ref TicketTopic]
+
+  # ---------------------------------------------------------------------------
+  # Alarm pattern 3 - anomaly detection. For metrics with a daily/weekly rhythm (traffic) where no
+  # static number is right at both 4 a.m. and 4 p.m. The detector learns the band; the alarm fires
+  # when the metric leaves it in either direction (a traffic *drop* is often the first sign of an
+  # outage upstream: DNS, CDN, a broken release of the mobile app).
+  # ---------------------------------------------------------------------------
+  ApiTrafficAnomalyDetector:
+    Type: AWS::CloudWatch::AnomalyDetector
+    Properties:
+      SingleMetricAnomalyDetector:
+        Namespace: AWS/ApiGateway
+        MetricName: Count
+        Stat: Sum
+        Dimensions:
+          - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-sample-api' }
+          - { Name: Stage, Value: !Ref ApiStage }
+      Configuration:
+        MetricTimeZone: UTC
+  ApiTrafficAnomalyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-traffic-anomaly'
+      AlarmDescription: >-
+        Request volume is outside the learned band (2 standard deviations) for 15 minutes. A drop
+        means clients cannot reach us; a spike means a campaign, a retry storm or an attack. The
+        model needs about two weeks of history before the band is trustworthy.
+      ComparisonOperator: LessThanLowerOrGreaterThanUpperThreshold
+      ThresholdMetricId: band
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: band
+          Label: expected traffic (band)
+          Expression: ANOMALY_DETECTION_BAND(traffic, 2)   # 2 = width in standard deviations; higher = fewer alarms
+        - Id: traffic
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApiGateway
+              MetricName: Count
+              Dimensions:
+                - { Name: ApiName, Value: !Sub '${ProjectName}-${Environment}-sample-api' }
+                - { Name: Stage, Value: !Ref ApiStage }
+            Period: 300
+            Stat: Sum
+      AlarmActions: [!Ref TicketTopic]
+
+  # ---------------------------------------------------------------------------
+  # Alarm pattern 4 - log-derived metric (metric filter from layer 00). Catches errors that never
+  # become an HTTP 5xx: a background task failing, a retry that eventually succeeded, a caught
+  # exception the code logged at ERROR level.
+  # ---------------------------------------------------------------------------
+  LogErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-log-errors'
+      AlarmDescription: >-
+        More than 10 ERROR-level log lines in 5 minutes. Runbook: the top-errors saved query groups
+        them by message and route.
+      Namespace:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+      MetricName: LogErrorCount
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TicketTopic]
+
+  # ---------------------------------------------------------------------------
+  # Alarm pattern 5 - Contributor Insights. Rules read the JSON access log and keep a live top-N of
+  # who contributes most to a metric: which IP sends the most requests, which route produces the
+  # most 5xx. No new metrics per contributor are created, so cardinality stays under control.
+  # ---------------------------------------------------------------------------
+  TopClientIpsRule:
+    Type: AWS::CloudWatch::InsightRule
+    Properties:
+      RuleName: !Sub '${ProjectName}-${Environment}-top-client-ips'
+      RuleState: ENABLED
+      RuleBody: !Sub
+        - |
+          {
+            "Schema": { "Name": "CloudWatchLogRule", "Version": 1 },
+            "LogGroupNames": [ "${AccessLogGroup}" ],
+            "LogFormat": "JSON",
+            "Contribution": { "Keys": [ "$.ip" ], "Filters": [] },
+            "AggregateOn": "Count"
+          }
+        - AccessLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiAccessLogGroupName'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TopFailingRoutesRule:
+    Type: AWS::CloudWatch::InsightRule
+    Properties:
+      RuleName: !Sub '${ProjectName}-${Environment}-top-5xx-routes'
+      RuleState: ENABLED
+      RuleBody: !Sub
+        - |
+          {
+            "Schema": { "Name": "CloudWatchLogRule", "Version": 1 },
+            "LogGroupNames": [ "${AccessLogGroup}" ],
+            "LogFormat": "JSON",
+            "Contribution": { "Keys": [ "$.path" ], "Filters": [ { "Match": "$.status", "GreaterThan": 499 } ] },
+            "AggregateOn": "Count"
+          }
+        - AccessLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiAccessLogGroupName'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TopTalkerAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-top-talker'
+      AlarmDescription: >-
+        A single client IP sent more requests in 5 minutes than the threshold. Open the
+        top-client-ips Contributor Insights report to see who; consider a WAF rate rule.
+      Metrics:
+        - Id: top
+          Label: requests from the busiest IP
+          # INSIGHT_RULE_METRIC exposes the rule's aggregates as a metric usable in alarms.
+          Expression: !Sub 'INSIGHT_RULE_METRIC("${TopClientIpsRule}", "MaxContributorValue")'
+          Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref TopTalkerRequestsPer5Minutes
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TicketTopic]
+
+  # ---------------------------------------------------------------------------
+  # Alarm pattern 6 - composite alarm with a maintenance suppressor.
+  # Symptoms page. SERVICE-IMPAIRED is the only alarm in this layer wired to the PAGE topic; it
+  # aggregates the user-visible signals so one incident produces one page, not five.
+  # During a planned maintenance window put MaintenanceMode=1 (see Validation); the suppressor
+  # alarm goes to ALARM and the composite stops notifying until it clears.
+  # ---------------------------------------------------------------------------
+  MaintenanceModeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-maintenance-mode'
+      AlarmDescription: >-
+        Not a problem: in ALARM while a maintenance window is open. Set with
+        aws cloudwatch put-metric-data --namespace <ns> --metric-name MaintenanceMode --value 1
+        (repeat every minute or run a scheduled action); clears itself when the metric stops.
+      Namespace:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+      MetricName: MaintenanceMode
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  ServiceImpairedAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SERVICE-IMPAIRED'
+      AlarmDescription: >-
+        Users are affected: too many 5xx or p99 latency above target. This is the alarm on-call is
+        paged for; the underlying alarms and the service dashboard explain why.
+      AlarmRule: !Sub 'ALARM("${ApiErrorRateAlarm}") OR ALARM("${ApiLatencyP99Alarm}")'
+      ActionsEnabled: true
+      ActionsSuppressor: !Ref MaintenanceModeAlarm
+      ActionsSuppressorWaitPeriod: 60         # seconds to wait for the suppressor to settle before acting
+      ActionsSuppressorExtensionPeriod: 300   # keep suppressing 5 minutes after maintenance ends (deploy settling)
+      AlarmActions: [!Ref PageTopic]
+      OKActions: [!Ref PageTopic]
+
+Outputs:
+  AlarmTopicArn:
+    Description: Topic for user-visible symptoms (page). Kept under the shared export name so other layers can reuse it.
+    Value: !Ref PageTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  PageTopicArn:
+    Value: !Ref PageTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PageTopicArn'
+  TicketTopicArn:
+    Description: Topic for causes and capacity signals (ticket queue, chat channel)
+    Value: !Ref TicketTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TicketTopicArn'
+  ApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiId'
+  ApiName:
+    Description: Dimension value for AWS/ApiGateway metrics
+    Value: !Sub '${ProjectName}-${Environment}-sample-api'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiName'
+  ApiStageName:
+    Value: !Ref ApiStage
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiStageName'
+  ApiUrl:
+    Description: Invoke URL of the sample API (try /health, /checkout?fail=1, /inventory/sku-1)
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${ApiStage}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiUrl'
+  FunctionName:
+    Value: !Ref SampleFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SampleFunctionName'
+  ServiceName:
+    Description: Value of the Service dimension in the EMF metrics and of the X-Ray service node
+    Value: !Sub '${ProjectName}-${Environment}-sample-api'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ServiceName'
+  ErrorRateAlarmName:
+    Value: !Ref ApiErrorRateAlarm
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ErrorRateAlarmName'
+  LatencyAlarmName:
+    Value: !Ref ApiLatencyP99Alarm
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LatencyAlarmName'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref ServiceImpairedAlarm
+  TopClientIpsRuleName:
+    Value: !Ref TopClientIpsRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TopClientIpsRuleName'

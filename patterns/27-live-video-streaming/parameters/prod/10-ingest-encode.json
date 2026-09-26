@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "ContributorCidr", "ParameterValue": "198.51.100.7/32" },
+  { "ParameterKey": "InputMaximumBitrate", "ParameterValue": "MAX_20_MBPS" },
+  { "ParameterKey": "SlateImageUri", "ParameterValue": "s3ssl://REPLACE-WITH-MEDIA-BUCKET-NAME/slate/standby.png" },
+  { "ParameterKey": "EnableArchive", "ParameterValue": "true" },
+  { "ParameterKey": "LogLevel", "ParameterValue": "WARNING" },
+  { "ParameterKey": "AutoStartAtUtc", "ParameterValue": "2026-08-12T16:30:00" },
+  { "ParameterKey": "AutoStopAtUtc", "ParameterValue": "2026-08-12T21:00:00" }
+]

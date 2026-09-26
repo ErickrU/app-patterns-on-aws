@@ -1,0 +1,544 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 18 Hub-and-spoke networking | Layer 10 - spoke VPCs.
+  Two spoke VPCs (for example "prod-app" and "shared-tools"), each with private application
+  subnets in 2 AZs (3 in prod), dedicated /28 transit gateway subnets, a default route to the
+  transit gateway, no internet gateway, an S3 gateway endpoint and VPC Flow Logs. Attachments are
+  associated with the "spoke" TGW route table and propagate into the "inspection" table.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Spoke addressing }
+        Parameters: [SpokeACidr, SpokeBCidr]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  SpokeACidr:
+    Type: String
+    Default: 10.1.0.0/16
+    Description: >-
+      /16 for spoke A. Application subnets are the first /24s (10.1.0.0/24, 10.1.1.0/24, ...),
+      transit gateway subnets are /28s carved from the last /24 (10.1.255.0/28, .16/28, .32/28).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/16$'
+    ConstraintDescription: must be a /16 (the subnet layout assumes it)
+  SpokeBCidr:
+    Type: String
+    Default: 10.2.0.0/16
+    Description: /16 for spoke B, same layout as spoke A. Must not overlap any other spoke, the hub or on-premises.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/16$'
+    ConstraintDescription: must be a /16 (the subnet layout assumes it)
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ===========================================================================
+  # Spoke A
+  # ===========================================================================
+  SpokeAVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref SpokeACidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true   # required for private hosted zones and interface endpoint names
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Application subnets: /24 per AZ. No public subnets exist in a spoke: every packet that
+  # leaves the VPC goes to the transit gateway and through the inspection VPC.
+  SpokeAAppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref SpokeACidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-app-a' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeAAppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref SpokeACidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-app-b' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeAAppSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref SpokeACidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-app-c' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Transit gateway subnets: a dedicated /28 per AZ that holds only the TGW attachment ENI.
+  # Keeping them separate means the attachment's network ACL / route table can never be
+  # changed by accident when someone reworks the application subnets.
+  SpokeATgwSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Select [255, !Cidr [!Ref SpokeACidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-tgw-a' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeATgwSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Select [255, !Cidr [!Ref SpokeACidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-tgw-b' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeATgwSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Select [255, !Cidr [!Ref SpokeACidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-tgw-c' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # One route table for all application subnets: everything non-local goes to the TGW.
+  # (There is no per-AZ NAT to point at, so one table is enough; the TGW attachment is AZ-aware.)
+  SpokeAAppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-app-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeADefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: SpokeAAttachment   # the route is only valid once the attachment exists
+    Properties:
+      RouteTableId: !Ref SpokeAAppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  SpokeAAppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeAAppSubnetA
+      RouteTableId: !Ref SpokeAAppRouteTable
+  SpokeAAppSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeAAppSubnetB
+      RouteTableId: !Ref SpokeAAppRouteTable
+  SpokeAAppSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref SpokeAAppSubnetC
+      RouteTableId: !Ref SpokeAAppRouteTable
+
+  # TGW subnets get a route table with only the implicit local route: the attachment ENIs
+  # deliver traffic into the VPC and never originate anything.
+  SpokeATgwRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-tgw-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeATgwSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeATgwSubnetA
+      RouteTableId: !Ref SpokeATgwRouteTable
+  SpokeATgwSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeATgwSubnetB
+      RouteTableId: !Ref SpokeATgwRouteTable
+  SpokeATgwSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref SpokeATgwSubnetC
+      RouteTableId: !Ref SpokeATgwRouteTable
+
+  # Attachment + association + propagation: the three resources that define a spoke's place
+  # in the network. Association -> which table is consulted for traffic FROM this spoke
+  # (the "spoke" table: everything to inspection). Propagation -> which tables learn this
+  # spoke's CIDR (the "inspection" table only, never the spoke table).
+  SpokeAAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      VpcId: !Ref SpokeAVpc
+      SubnetIds:
+        - !Ref SpokeATgwSubnetA
+        - !Ref SpokeATgwSubnetB
+        - !If [IsProd, !Ref SpokeATgwSubnetC, !Ref AWS::NoValue]
+      Options:
+        DnsSupport: enable
+        ApplianceModeSupport: disable   # only the inspection attachment needs appliance mode
+        SecurityGroupReferencingSupport: enable
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  SpokeAAssociation:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref SpokeAAttachment
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwSpokeRouteTableId'
+  SpokeAPropagationToInspection:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayAttachmentId: !Ref SpokeAAttachment
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwInspectionRouteTableId'
+
+  # S3 gateway endpoint: free, keeps bucket traffic on the AWS network and off the firewall and
+  # NAT path. Trade-off: this traffic is not inspected by Network Firewall; use an endpoint
+  # policy (aws:PrincipalOrgID, specific buckets) to control it instead.
+  SpokeAS3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref SpokeAVpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref SpokeAAppRouteTable]
+
+  # ===========================================================================
+  # Spoke B (identical layout)
+  # ===========================================================================
+  SpokeBVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref SpokeBCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  SpokeBAppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref SpokeBCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-app-a' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeBAppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref SpokeBCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-app-b' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeBAppSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref SpokeBCidr, 16, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-app-c' }
+        - { Key: Tier, Value: app }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  SpokeBTgwSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Select [255, !Cidr [!Ref SpokeBCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-tgw-a' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeBTgwSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Select [255, !Cidr [!Ref SpokeBCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-tgw-b' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeBTgwSubnetC:
+    Type: AWS::EC2::Subnet
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Select [255, !Cidr [!Ref SpokeBCidr, 256, 8]], 16, 4]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-tgw-c' }
+        - { Key: Tier, Value: tgw }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  SpokeBAppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-app-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeBDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: SpokeBAttachment
+    Properties:
+      RouteTableId: !Ref SpokeBAppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+  SpokeBAppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeBAppSubnetA
+      RouteTableId: !Ref SpokeBAppRouteTable
+  SpokeBAppSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeBAppSubnetB
+      RouteTableId: !Ref SpokeBAppRouteTable
+  SpokeBAppSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref SpokeBAppSubnetC
+      RouteTableId: !Ref SpokeBAppRouteTable
+
+  SpokeBTgwRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-tgw-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SpokeBTgwSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeBTgwSubnetA
+      RouteTableId: !Ref SpokeBTgwRouteTable
+  SpokeBTgwSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SpokeBTgwSubnetB
+      RouteTableId: !Ref SpokeBTgwRouteTable
+  SpokeBTgwSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsProd
+    Properties:
+      SubnetId: !Ref SpokeBTgwSubnetC
+      RouteTableId: !Ref SpokeBTgwRouteTable
+
+  SpokeBAttachment:
+    Type: AWS::EC2::TransitGatewayVpcAttachment
+    Properties:
+      TransitGatewayId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      VpcId: !Ref SpokeBVpc
+      SubnetIds:
+        - !Ref SpokeBTgwSubnetA
+        - !Ref SpokeBTgwSubnetB
+        - !If [IsProd, !Ref SpokeBTgwSubnetC, !Ref AWS::NoValue]
+      Options:
+        DnsSupport: enable
+        ApplianceModeSupport: disable
+        SecurityGroupReferencingSupport: enable
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 18-hub-and-spoke-networking }
+  SpokeBAssociation:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref SpokeBAttachment
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwSpokeRouteTableId'
+  SpokeBPropagationToInspection:
+    Type: AWS::EC2::TransitGatewayRouteTablePropagation
+    Properties:
+      TransitGatewayAttachmentId: !Ref SpokeBAttachment
+      TransitGatewayRouteTableId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TgwInspectionRouteTableId'
+
+  SpokeBS3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref SpokeBVpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref SpokeBAppRouteTable]
+
+  # ---------------------------------------------------------------------------
+  # VPC Flow Logs for both spokes (SEC 4). One log group per spoke, one delivery role.
+  # Encrypted with the pattern's CMK; 1-minute aggregation so a security investigation
+  # can correlate with firewall alerts.
+  # ---------------------------------------------------------------------------
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !GetAtt SpokeAFlowLogGroup.Arn
+                  - !GetAtt SpokeBFlowLogGroup.Arn
+  SpokeAFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/vpc/flow-logs/spoke-a'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  SpokeAFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref SpokeAVpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref SpokeAFlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-a-flow-log' }
+  SpokeBFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/vpc/flow-logs/spoke-b'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  SpokeBFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref SpokeBVpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref SpokeBFlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-spoke-b-flow-log' }
+
+Outputs:
+  SpokeAVpcId:
+    Description: Spoke A VPC id
+    Value: !Ref SpokeAVpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeAVpcId'
+  SpokeAVpcCidr:
+    Value: !Ref SpokeACidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeAVpcCidr'
+  SpokeAPrivateAppSubnetIds:
+    Description: Comma-separated application subnet ids of spoke A (launch workloads here)
+    Value: !If
+      - IsProd
+      - !Join [',', [!Ref SpokeAAppSubnetA, !Ref SpokeAAppSubnetB, !Ref SpokeAAppSubnetC]]
+      - !Join [',', [!Ref SpokeAAppSubnetA, !Ref SpokeAAppSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeAPrivateAppSubnetIds'
+  SpokeAAttachmentId:
+    Description: Transit gateway attachment id of spoke A (dimension for AWS/TransitGateway metrics)
+    Value: !Ref SpokeAAttachment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeAAttachmentId'
+  SpokeBVpcId:
+    Description: Spoke B VPC id
+    Value: !Ref SpokeBVpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeBVpcId'
+  SpokeBVpcCidr:
+    Value: !Ref SpokeBCidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeBVpcCidr'
+  SpokeBPrivateAppSubnetIds:
+    Description: Comma-separated application subnet ids of spoke B
+    Value: !If
+      - IsProd
+      - !Join [',', [!Ref SpokeBAppSubnetA, !Ref SpokeBAppSubnetB, !Ref SpokeBAppSubnetC]]
+      - !Join [',', [!Ref SpokeBAppSubnetA, !Ref SpokeBAppSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeBPrivateAppSubnetIds'
+  SpokeBAttachmentId:
+    Description: Transit gateway attachment id of spoke B
+    Value: !Ref SpokeBAttachment
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SpokeBAttachmentId'

@@ -1,0 +1,617 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 10 Data lake and analytics | Layer 30 - query.
+  Amazon Athena workgroup (enforced result location and SSE-KMS, per-query bytes-scanned cutoff,
+  engine v3) with named queries for the curated table, and an Amazon Redshift Serverless namespace
+  and workgroup (admin password managed by Secrets Manager, KMS, audit log exports, SSL required)
+  in a small private VPC (3 subnets, S3 gateway endpoint, Glue endpoint in prod, flow logs, no
+  internet route) with an IAM role for Redshift Spectrum, COPY and UNLOAD.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Network }
+        Parameters: [QueryVpcCidr]
+      - Label: { default: Athena }
+        Parameters: [AthenaBytesScannedCutoffDev, AthenaBytesScannedCutoffProd]
+      - Label: { default: Redshift Serverless }
+        Parameters: [BaseCapacityDev, BaseCapacityProd, MaxCapacityDev, MaxCapacityProd, AdminUsername]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  QueryVpcCidr:
+    Type: String
+    Default: 10.10.0.0/20
+    Description: >-
+      CIDR of the small VPC that hosts the Redshift Serverless workgroup. Three /24 subnets are carved
+      from it (Redshift Serverless needs subnets in three AZs and at least 3 free IPs each).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/(1[6-9]|2[01])$'
+    ConstraintDescription: must be a valid IPv4 CIDR between /16 and /21
+  AthenaBytesScannedCutoffDev:
+    Type: Number
+    Default: 10737418240
+    MinValue: 10000000
+    Description: Athena cancels any single query that would scan more than this (10 GB). Bytes.
+  AthenaBytesScannedCutoffProd:
+    Type: Number
+    Default: 1099511627776
+    MinValue: 10000000
+    Description: Per-query scan cutoff in prod (1 TB = USD 5). Bytes.
+  BaseCapacityDev:
+    Type: Number
+    Default: 8
+    AllowedValues: [4, 8, 16, 24, 32, 40, 48, 56, 64]
+    Description: Redshift Processing Units the workgroup starts with in dev (4, or multiples of 8 from 8 up).
+  BaseCapacityProd:
+    Type: Number
+    Default: 32
+    AllowedValues: [8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 192, 256, 512]
+    Description: Base RPUs in prod. Higher base = faster cold queries; you pay only while queries run.
+  MaxCapacityDev:
+    Type: Number
+    Default: 32
+    Description: RPU ceiling in dev (must be a multiple of 8 and at least the base). Caps the bill of a runaway query.
+  MaxCapacityProd:
+    Type: Number
+    Default: 128
+    Description: RPU ceiling in prod.
+  AdminUsername:
+    Type: String
+    Default: lakeadmin
+    AllowedPattern: '^[a-z][a-z0-9_]{1,63}$'
+    Description: Redshift admin user. The password is generated and rotated by Secrets Manager; it never appears in a template.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Small private VPC for the warehouse. No internet gateway, no NAT: Redshift Serverless reaches S3
+  # through the gateway endpoint and (with enhanced VPC routing in prod) the Glue catalog through an
+  # interface endpoint. Clients connect from inside the VPC (Query Editor v2, QuickSight VPC
+  # connection, Lambda) or through the Redshift Data API, which needs no network path at all.
+  # ---------------------------------------------------------------------------
+  QueryVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref QueryVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-query-vpc' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Three AZs in every environment: a Redshift Serverless requirement, not a prod luxury.
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref QueryVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref QueryVpcCidr, 3, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-query-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref QueryVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref QueryVpcCidr, 3, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-query-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref QueryVpc
+      AvailabilityZone: !Select [2, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref QueryVpcCidr, 3, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-query-c' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref QueryVpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-query-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref PrivateRouteTable
+  SubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref PrivateRouteTable
+  SubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetC
+      RouteTableId: !Ref PrivateRouteTable
+
+  # S3 gateway endpoint: the only route out of this VPC. Free, and required for COPY/UNLOAD and
+  # Spectrum scans when enhanced VPC routing is on.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref QueryVpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: IsProd
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-query-endpoints-sg'
+      GroupDescription: Glue interface endpoint - HTTPS from the warehouse
+      VpcId: !Ref QueryVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref RedshiftSecurityGroup
+          Description: HTTPS from Redshift Serverless (Spectrum catalog lookups)
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: No outbound traffic (endpoints only answer)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-query-endpoints-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  # With enhanced VPC routing (prod) Spectrum resolves tables through the Glue endpoint instead of
+  # the public Glue API, so no data-plane traffic ever leaves the VPC.
+  GlueEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: IsProd
+    Properties:
+      VpcId: !Ref QueryVpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.glue'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB, !Ref SubnetC]
+
+  # Security groups: the warehouse accepts 5439 only from members of the client security group.
+  # Attach the client group to whatever queries the warehouse (QuickSight VPC connection ENIs, a
+  # Lambda, an EC2 with a SQL client). Cross references are separate resources to avoid a cycle.
+  RedshiftSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-redshift-sg'
+      GroupDescription: Redshift Serverless workgroup - 5439 from the client security group only
+      VpcId: !Ref QueryVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to S3 (gateway endpoint) and the Glue endpoint; the VPC has no internet route
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-redshift-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  RedshiftClientSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-redshift-client-sg'
+      GroupDescription: Attach to anything that must connect to the warehouse on 5439
+      VpcId: !Ref QueryVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS APIs (Secrets Manager for credentials)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-redshift-client-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  RedshiftIngressFromClients:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RedshiftSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5439
+      ToPort: 5439
+      SourceSecurityGroupId: !Ref RedshiftClientSecurityGroup
+      Description: Redshift port from clients
+  ClientEgressToRedshift:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref RedshiftClientSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5439
+      ToPort: 5439
+      DestinationSecurityGroupId: !Ref RedshiftSecurityGroup
+      Description: Redshift port to the workgroup
+
+  # VPC Flow Logs (SEC 4)
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/vpc/query-flow-logs'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt FlowLogGroup.Arn
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref QueryVpc
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+
+  # ---------------------------------------------------------------------------
+  # IAM role the warehouse assumes for Spectrum (read the catalog and the curated/raw zones), COPY
+  # (read) and UNLOAD (write to the analytics zone). Attached as the namespace's default role, so
+  # SQL can say IAM_ROLE default.
+  # ---------------------------------------------------------------------------
+  RedshiftRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-redshift-lake'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - redshift.amazonaws.com
+                - redshift-serverless.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: spectrum-copy-unload
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadLakeZones
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedBucketArn'
+                  - !Sub
+                    - '${BucketArn}/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedBucketArn'
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+                  - !Sub
+                    - '${BucketArn}/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawBucketArn'
+              - Sid: UnloadToAnalyticsZone
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:DeleteObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AnalyticsBucketArn'
+                  - !Sub
+                    - '${BucketArn}/unload/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AnalyticsBucketArn'
+              - Sid: ReadCatalogForSpectrum
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:BatchGetPartition
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub
+                    - 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${Db}'
+                    - Db:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+                  - !Sub
+                    - 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${Db}/*'
+                    - Db:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+              - Sid: UseKeyViaS3
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Redshift Serverless. Namespace = the database, users, keys and logs (the durable part);
+  # workgroup = the compute (RPUs, network). You pay per RPU-second while queries run, nothing when
+  # idle, and storage separately. This is the "warehouse for dashboards and joins" next to Athena's
+  # "SQL over the lake for exploration".
+  # ---------------------------------------------------------------------------
+  Namespace:
+    Type: AWS::RedshiftServerless::Namespace
+    Properties:
+      NamespaceName: !Sub '${ProjectName}-${Environment}'
+      DbName: analytics
+      AdminUsername: !Ref AdminUsername
+      # Redshift creates and rotates the admin password in Secrets Manager under the pattern's key.
+      ManageAdminPassword: true
+      AdminPasswordSecretKmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      IamRoles: [!GetAtt RedshiftRole.Arn]
+      DefaultIamRoleArn: !GetAtt RedshiftRole.Arn
+      LogExports: [userlog, connectionlog, useractivitylog]   # who connected, who ran what
+      # Deleting a prod stack leaves a final snapshot behind for 30 days.
+      FinalSnapshotName: !If [IsProd, !Sub '${ProjectName}-${Environment}-final', !Ref AWS::NoValue]
+      FinalSnapshotRetentionPeriod: !If [IsProd, 30, !Ref AWS::NoValue]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  Workgroup:
+    Type: AWS::RedshiftServerless::Workgroup
+    Properties:
+      WorkgroupName: !Sub '${ProjectName}-${Environment}'
+      NamespaceName: !Ref Namespace
+      # Base = capacity every query starts with; Max = how far the workgroup may scale for one query.
+      BaseCapacity: !If [IsProd, !Ref BaseCapacityProd, !Ref BaseCapacityDev]
+      MaxCapacity: !If [IsProd, !Ref MaxCapacityProd, !Ref MaxCapacityDev]
+      # Enhanced VPC routing forces COPY/UNLOAD/Spectrum traffic through the VPC (endpoints, flow
+      # logs, no public path). Needs the S3 gateway endpoint and the Glue endpoint above.
+      EnhancedVpcRouting: !If [IsProd, true, false]
+      PubliclyAccessible: false
+      Port: 5439
+      SubnetIds: [!Ref SubnetA, !Ref SubnetB, !Ref SubnetC]
+      SecurityGroupIds: [!Ref RedshiftSecurityGroup]
+      ConfigParameters:
+        - { ParameterKey: require_ssl, ParameterValue: 'true' }
+        - { ParameterKey: enable_user_activity_logging, ParameterValue: 'true' }
+        - { ParameterKey: max_query_execution_time, ParameterValue: '3600' }   # seconds; kills runaway queries
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Athena: SQL directly over the lake, billed per TB scanned. The workgroup enforces where results
+  # go and how they are encrypted (clients cannot override), publishes metrics and caps the damage
+  # a single bad query can do.
+  # ---------------------------------------------------------------------------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}'
+      Description: !Sub '${ProjectName} ${Environment} lake queries (enforced results location and encryption)'
+      State: ENABLED
+      RecursiveDeleteOption: true   # delete named queries and history with the stack
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        RequesterPaysEnabled: false
+        BytesScannedCutoffPerQuery: !If [IsProd, !Ref AthenaBytesScannedCutoffProd, !Ref AthenaBytesScannedCutoffDev]
+        EngineVersion:
+          SelectedEngineVersion: Athena engine version 3
+        ResultConfiguration:
+          OutputLocation: !Sub
+            - 's3://${Bucket}/athena-results/'
+            - Bucket:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AnalyticsBucketName'
+          ExpectedBucketOwner: !Ref AWS::AccountId
+          EncryptionConfiguration:
+            EncryptionOption: SSE_KMS
+            KmsKey:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 10-data-lake-analytics }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Named queries: the team's shared, reviewed SQL. Every one filters on the partition column, which
+  # is the difference between scanning one day and scanning the whole lake.
+  DailyEventsByTypeQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment} daily events by type (7 days)'
+      Description: Events and distinct users per day and type over the last week, from the curated zone
+      WorkGroup: !Ref AthenaWorkGroup
+      Database:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+      QueryString: !Sub
+        - |
+          -- Partition pruning: event_date is the partition column, so only 7 folders are read.
+          SELECT event_date, event_type, count(*) AS events, count(DISTINCT user_id) AS users, round(sum(value), 2) AS revenue
+          FROM ${Db}.${Curated}
+          WHERE event_date >= date_format(current_date - interval '7' day, '%Y-%m-%d')
+          GROUP BY event_date, event_type
+          ORDER BY event_date DESC, events DESC;
+        - Db:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+          Curated:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+
+  TopPagesQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment} top pages (7 days)'
+      Description: Most viewed pages and their share of sessions
+      WorkGroup: !Ref AthenaWorkGroup
+      Database:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+      QueryString: !Sub
+        - |
+          SELECT page, count(*) AS views, count(DISTINCT session_id) AS sessions,
+                 round(100.0 * count(DISTINCT session_id) / (SELECT count(DISTINCT session_id) FROM ${Db}.${Curated}
+                        WHERE event_date >= date_format(current_date - interval '7' day, '%Y-%m-%d')), 2) AS pct_of_sessions
+          FROM ${Db}.${Curated}
+          WHERE event_date >= date_format(current_date - interval '7' day, '%Y-%m-%d') AND event_type = 'page_view'
+          GROUP BY page ORDER BY views DESC LIMIT 25;
+        - Db:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+          Curated:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+
+  PurchaseFunnelQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment} purchase funnel (7 days)'
+      Description: Sessions that viewed, added to cart and purchased, with conversion percentage
+      WorkGroup: !Ref AthenaWorkGroup
+      Database:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+      QueryString: !Sub
+        - |
+          WITH per_session AS (
+            SELECT session_id,
+                   max(CASE WHEN event_type = 'page_view'   THEN 1 ELSE 0 END) AS viewed,
+                   max(CASE WHEN event_type = 'add_to_cart' THEN 1 ELSE 0 END) AS carted,
+                   max(CASE WHEN event_type = 'purchase'    THEN 1 ELSE 0 END) AS purchased
+            FROM ${Db}.${Curated}
+            WHERE event_date >= date_format(current_date - interval '7' day, '%Y-%m-%d')
+            GROUP BY session_id)
+          SELECT sum(viewed) AS sessions, sum(carted) AS with_cart, sum(purchased) AS purchased,
+                 round(100.0 * sum(purchased) / nullif(sum(viewed), 0), 2) AS conversion_pct
+          FROM per_session;
+        - Db:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+          Curated:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+
+  RawVsCuratedQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment} data quality: raw vs curated per day'
+      Description: Rows landed by Firehose vs rows kept by the ETL (difference = rejected + duplicates)
+      WorkGroup: !Ref AthenaWorkGroup
+      Database:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+      QueryString: !Sub
+        - |
+          WITH raw AS (
+            SELECT concat(year, '-', month, '-', day) AS event_date, count(*) AS raw_rows
+            FROM ${Db}.${Raw} GROUP BY 1),
+          cur AS (
+            SELECT event_date, count(*) AS curated_rows FROM ${Db}.${Curated} GROUP BY 1)
+          SELECT coalesce(raw.event_date, cur.event_date) AS event_date, raw_rows, curated_rows,
+                 raw_rows - coalesce(curated_rows, 0) AS dropped
+          FROM raw FULL OUTER JOIN cur ON raw.event_date = cur.event_date
+          ORDER BY event_date DESC LIMIT 30;
+        - Db:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+          Raw:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RawTableName'
+          Curated:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+
+  GoldTableCtasQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment} create gold table (CTAS)'
+      Description: Materialise a small aggregate table in the analytics zone for dashboards (run once, then INSERT INTO daily)
+      WorkGroup: !Ref AthenaWorkGroup
+      Database:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+      QueryString: !Sub
+        - |
+          -- Gold zone: pre-aggregated, tiny, cheap to scan. Dashboards read this, not the curated events.
+          CREATE TABLE ${Db}.events_daily_by_country
+          WITH (format = 'PARQUET', parquet_compression = 'SNAPPY',
+                external_location = 's3://${Analytics}/gold/events_daily_by_country/',
+                partitioned_by = ARRAY['event_date']) AS
+          SELECT country, event_type, count(*) AS events, count(DISTINCT user_id) AS users, round(sum(value), 2) AS revenue, event_date
+          FROM ${Db}.${Curated}
+          GROUP BY country, event_type, event_date;
+        - Db:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GlueDatabaseName'
+          Curated:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CuratedTableName'
+          Analytics:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AnalyticsBucketName'
+
+Outputs:
+  QueryVpcId:
+    Value: !Ref QueryVpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcId'
+  RedshiftClientSecurityGroupId:
+    Description: Attach to clients (QuickSight VPC connection, Lambda, EC2) that connect to the warehouse
+    Value: !Ref RedshiftClientSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RedshiftClientSecurityGroupId'
+  AthenaWorkGroupName:
+    Value: !Ref AthenaWorkGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AthenaWorkGroupName'
+  RedshiftNamespaceName:
+    Value: !Ref Namespace
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RedshiftNamespaceName'
+  RedshiftWorkgroupName:
+    Value: !Ref Workgroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RedshiftWorkgroupName'
+  RedshiftEndpointAddress:
+    Description: JDBC/psql host of the workgroup (reachable only from inside the query VPC)
+    Value: !GetAtt Workgroup.Workgroup.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RedshiftEndpointAddress'
+  RedshiftAdminSecretLookup:
+    # CloudFormation does not expose the managed secret ARN as an attribute; look it up with the CLI.
+    Description: Command that prints the Secrets Manager ARN of the Redshift-managed admin credentials
+    Value: !Sub 'aws redshift-serverless get-namespace --namespace-name ${Namespace} --query namespace.adminPasswordSecretArn --output text'
+  RedshiftRoleArn:
+    Description: Default IAM role of the namespace (Spectrum, COPY, UNLOAD)
+    Value: !GetAtt RedshiftRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RedshiftRoleArn'

@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "MemorySizeMb", "ParameterValue": "1024" },
+  { "ParameterKey": "ProvisionedConcurrency", "ParameterValue": "5" },
+  { "ParameterKey": "ReservedConcurrency", "ParameterValue": "200" },
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "500" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "1000" },
+  { "ParameterKey": "AllowedOrigin", "ParameterValue": "https://app.example.com" },
+  { "ParameterKey": "WafRateLimitPer5Minutes", "ParameterValue": "5000" }
+]

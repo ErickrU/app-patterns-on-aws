@@ -1,0 +1,799 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 03 Microservices on ECS Fargate | Layer 30 - services.
+  Two ECS services ("orders" and "catalog") on Fargate / Fargate Spot with arm64 task definitions,
+  awslogs, container health checks, secrets from Secrets Manager, separate task and execution roles,
+  ECS Service Connect between services, path-based ALB routing (/orders*, /catalog*), deployment
+  circuit breaker with automatic rollback, target tracking auto scaling and ECS Exec for debugging.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Images }
+        Parameters: [OrdersImage, CatalogImage]
+      - Label: { default: Sizing }
+        Parameters: [ContainerPort, TaskCpu, TaskMemory, DesiredCountDev, DesiredCountProd, MaxCountProd]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  OrdersImage:
+    Type: String
+    Default: public.ecr.aws/nginx/nginx-unprivileged:1.28-alpine
+    Description: >-
+      Container image of the orders service. The default is a public, multi-arch, non-root nginx
+      configured at start-up to behave like a small JSON API. Replace with your image in the ECR
+      repository created by layer 10 (pulled through the interface endpoints, no NAT needed).
+  CatalogImage:
+    Type: String
+    Default: public.ecr.aws/nginx/nginx-unprivileged:1.28-alpine
+    Description: Container image of the catalog service (same note as OrdersImage).
+  ContainerPort:
+    Type: Number
+    Default: 8080
+    Description: Port the containers listen on. Must match layer 10.
+  TaskCpu:
+    Type: String
+    Default: '512'
+    AllowedValues: ['256', '512', '1024', '2048', '4096']
+    Description: vCPU units per task (1024 = 1 vCPU). Service Connect's proxy needs ~256 of headroom.
+  TaskMemory:
+    Type: String
+    Default: '1024'
+    AllowedValues: ['512', '1024', '2048', '4096', '8192']
+    Description: Memory (MiB) per task. Fargate only allows specific CPU/memory combinations.
+  DesiredCountDev:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Tasks per service in dev/staging (2 = one per AZ).
+  DesiredCountProd:
+    Type: Number
+    Default: 3
+    MinValue: 2
+    Description: Baseline tasks per service in prod (one per AZ). Auto scaling grows from here.
+  MaxCountProd:
+    Type: Number
+    Default: 30
+    MinValue: 2
+    Description: Auto scaling ceiling per service in prod.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups: one per service plus one for the Service Connect proxies.
+  # ---------------------------------------------------------------------------
+  OrdersLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ecs/orders'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  CatalogLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ecs/catalog'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ServiceConnectLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ecs/service-connect'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # IAM. Two kinds of role per task:
+  #   execution role - used by the ECS agent to start the task: pull the image, write logs,
+  #                    fetch secrets to inject as environment variables.
+  #   task role      - used by the application code inside the container (AWS SDK calls).
+  # Keeping them apart means a compromised application cannot read other services' secrets.
+  # ---------------------------------------------------------------------------
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-task-execution'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: task-execution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: EcrAuth
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken   # no resource-level scope exists for this call
+                Resource: '*'
+              - Sid: EcrPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersRepositoryArn'
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CatalogRepositoryArn'
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !GetAtt OrdersLogGroup.Arn
+                  - !GetAtt CatalogLogGroup.Arn
+                  - !GetAtt ServiceConnectLogGroup.Arn
+              - Sid: ReadDatabaseSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+              - Sid: DecryptViaServices
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+                      - !Sub 'ecr.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ECS Exec (interactive shell via SSM) needs these on the *task* role. Shared by both services.
+  EcsExecPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-ecs-exec'
+      Description: Permissions a task needs so operators can open an ECS Exec session into it
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: SsmSession
+            Effect: Allow
+            Action:
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:OpenDataChannel
+            Resource: '*'   # ssmmessages has no resource-level permissions
+          - Sid: SessionLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:DescribeLogStreams
+              - logs:PutLogEvents
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${LogGroup}:*'
+              - LogGroup:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ExecLogGroupName'
+          - Sid: DescribeLogGroups
+            Effect: Allow
+            Action: logs:DescribeLogGroups
+            Resource: '*'
+          - Sid: SessionEncryption
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  OrdersTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-orders-task'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns: [!Ref EcsExecPolicy]
+      Policies:
+        - PolicyName: orders-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # The orders service owns the orders table. No other service gets these permissions:
+              # they call the orders API instead of reading its data.
+              - Sid: OrdersTable
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+                  - !Sub
+                    - '${TableArn}/index/*'
+                    - TableArn:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: orders }
+
+  CatalogTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-catalog-task'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns: [!Ref EcsExecPolicy]
+      # The database password is injected at start by the execution role. If the application
+      # fetched it at runtime instead (to pick up rotations without a restart), add
+      # secretsmanager:GetSecretValue on the secret here.
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: catalog }
+
+  # ---------------------------------------------------------------------------
+  # Task definitions. arm64 Fargate (Graviton, ~20% cheaper), read-only root filesystem with a
+  # writable /tmp volume, non-root image, container health check, structured JSON access logs.
+  # The default image is configured at start-up to act as a tiny JSON API; a real service replaces
+  # Image and drops the Command.
+  # ---------------------------------------------------------------------------
+  OrdersTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${Environment}-orders'
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt OrdersTaskRole.Arn
+      Volumes:
+        - Name: tmp   # ephemeral, task-scoped; the only writable path with ReadonlyRootFilesystem
+      ContainerDefinitions:
+        - Name: orders
+          Image: !Ref OrdersImage
+          Essential: true
+          PortMappings:
+            - Name: http                # referenced by Service Connect (PortName)
+              ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+              AppProtocol: http         # lets Service Connect emit HTTP metrics (2xx/5xx, latency)
+          Environment:
+            - { Name: SERVICE_NAME, Value: orders }
+            - { Name: PORT, Value: !Sub '${ContainerPort}' }   # read by the start command and the health check
+            - Name: ORDERS_TABLE
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+            - { Name: CATALOG_URL, Value: !Sub 'http://catalog:${ContainerPort}' }   # Service Connect alias
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+          Command:
+            - /bin/sh
+            - -c
+            - |
+              cat > /tmp/nginx.conf <<'NGINX'
+              worker_processes auto;
+              pid /tmp/nginx.pid;
+              error_log /dev/stderr warn;
+              events { worker_connections 1024; }
+              http {
+                client_body_temp_path /tmp/client_temp; proxy_temp_path /tmp/proxy_temp;
+                fastcgi_temp_path /tmp/fastcgi_temp; uwsgi_temp_path /tmp/uwsgi_temp; scgi_temp_path /tmp/scgi_temp;
+                log_format json escape=json '{"time":"$time_iso8601","service":"orders","method":"$request_method","uri":"$request_uri","status":$status,"bytes":$body_bytes_sent,"duration":$request_time,"upstream":"$upstream_addr","task":"$hostname"}';
+                access_log /dev/stdout json;
+                default_type application/json;
+                server {
+                  listen __PORT__;
+                  location = /health { access_log off; return 200 '{"status":"ok","service":"orders"}'; }
+                  # Service-to-service call: "catalog" is resolved by ECS Service Connect to the local proxy,
+                  # which load-balances over healthy catalog tasks and retries transient failures.
+                  location = /orders/catalog-check { proxy_pass http://catalog:__PORT__/catalog/items; proxy_connect_timeout 2s; proxy_read_timeout 5s; }
+                  location /orders { return 200 '{"service":"orders","table":"__TABLE__","path":"$request_uri","task":"$hostname"}'; }
+                  location / { return 404 '{"message":"not found","service":"orders"}'; }
+                }
+              }
+              NGINX
+              sed -i "s|__PORT__|$PORT|g; s|__TABLE__|$ORDERS_TABLE|g" /tmp/nginx.conf
+              exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+          ReadonlyRootFilesystem: true
+          MountPoints:
+            - { SourceVolume: tmp, ContainerPath: /tmp, ReadOnly: false }
+          LinuxParameters:
+            InitProcessEnabled: true   # required by ECS Exec; also reaps zombie processes
+          HealthCheck:
+            Command: ['CMD-SHELL', 'wget -q -O /dev/null http://localhost:$PORT/health || exit 1']
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 10
+          StopTimeout: 30   # SIGTERM, then 30 s to finish in-flight requests before SIGKILL
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref OrdersLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: orders
+              mode: non-blocking          # never block the app when CloudWatch Logs is slow
+              max-buffer-size: 25m
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: Service, Value: orders }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  CatalogTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${Environment}-catalog'
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt CatalogTaskRole.Arn
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: catalog
+          Image: !Ref CatalogImage
+          Essential: true
+          PortMappings:
+            - Name: http
+              ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+              AppProtocol: http
+          Environment:
+            - { Name: SERVICE_NAME, Value: catalog }
+            - { Name: PORT, Value: !Sub '${ContainerPort}' }
+            - Name: DB_HOST
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+            - Name: DB_READER_HOST
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbReaderEndpoint'
+            - Name: DB_PORT
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbPort'
+            - Name: DB_NAME
+              Value:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbName'
+            - { Name: DB_SSLMODE, Value: require }
+            - { Name: AWS_REGION, Value: !Ref AWS::Region }
+          # Secrets are fetched by the execution role when the task starts and injected as
+          # environment variables; they never appear in the task definition or the console.
+          Secrets:
+            - Name: DB_USERNAME
+              ValueFrom: !Sub
+                - '${SecretArn}:username::'
+                - SecretArn:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+            - Name: DB_PASSWORD
+              ValueFrom: !Sub
+                - '${SecretArn}:password::'
+                - SecretArn:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+          Command:
+            - /bin/sh
+            - -c
+            - |
+              cat > /tmp/nginx.conf <<'NGINX'
+              worker_processes auto;
+              pid /tmp/nginx.pid;
+              error_log /dev/stderr warn;
+              events { worker_connections 1024; }
+              http {
+                client_body_temp_path /tmp/client_temp; proxy_temp_path /tmp/proxy_temp;
+                fastcgi_temp_path /tmp/fastcgi_temp; uwsgi_temp_path /tmp/uwsgi_temp; scgi_temp_path /tmp/scgi_temp;
+                log_format json escape=json '{"time":"$time_iso8601","service":"catalog","method":"$request_method","uri":"$request_uri","status":$status,"bytes":$body_bytes_sent,"duration":$request_time,"task":"$hostname"}';
+                access_log /dev/stdout json;
+                default_type application/json;
+                server {
+                  listen __PORT__;
+                  location = /health { access_log off; return 200 '{"status":"ok","service":"catalog"}'; }
+                  location = /catalog/items { return 200 '[{"sku":"ITEM-1","name":"Sample item","price":9.99},{"sku":"ITEM-2","name":"Another item","price":19.99}]'; }
+                  location /catalog { return 200 '{"service":"catalog","database":"__DBHOST__","user":"__DBUSER__","path":"$request_uri","task":"$hostname"}'; }
+                  location / { return 404 '{"message":"not found","service":"catalog"}'; }
+                }
+              }
+              NGINX
+              # The password is available to the process as DB_PASSWORD; it is never written anywhere.
+              sed -i "s|__PORT__|$PORT|g; s|__DBHOST__|$DB_HOST|g; s|__DBUSER__|$DB_USERNAME|g" /tmp/nginx.conf
+              exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+          ReadonlyRootFilesystem: true
+          MountPoints:
+            - { SourceVolume: tmp, ContainerPath: /tmp, ReadOnly: false }
+          LinuxParameters:
+            InitProcessEnabled: true
+          HealthCheck:
+            Command: ['CMD-SHELL', 'wget -q -O /dev/null http://localhost:$PORT/health || exit 1']
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 10
+          StopTimeout: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CatalogLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: catalog
+              mode: non-blocking
+              max-buffer-size: 25m
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: Service, Value: catalog }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Load balancer routing: one target group per service (IP targets, because awsvpc tasks have
+  # their own ENI), path-based rules on the listener created in layer 10.
+  # ---------------------------------------------------------------------------
+  OrdersTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-orders-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      TargetType: ip
+      Protocol: HTTP
+      Port: !Ref ContainerPort
+      ProtocolVersion: HTTP1
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '15' }   # tasks are stateless; drain quickly
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: orders }
+  CatalogTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-catalog-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      TargetType: ip
+      Protocol: HTTP
+      Port: !Ref ContainerPort
+      ProtocolVersion: HTTP1
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '15' }
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Service, Value: catalog }
+
+  # Rules on the routing listener exported by layer 10 (HTTPS when a certificate exists, HTTP otherwise).
+  OrdersRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RoutingListenerArn'
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: ['/orders', '/orders/*'] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref OrdersTargetGroup
+  CatalogRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RoutingListenerArn'
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: ['/catalog', '/catalog/*'] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref CatalogTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # Services. Catalog first (orders calls it), then orders.
+  #   - Capacity: prod keeps a base of 2 on-demand tasks and mixes Spot 1:2 beyond that; dev runs
+  #     entirely on Fargate Spot (up to 70% cheaper, tasks may be interrupted with 2 minutes notice).
+  #   - Deployments: rolling, 100% healthy minimum, up to 200% during the roll. The circuit breaker
+  #     stops a deployment whose tasks keep failing and rolls back to the last good revision.
+  #   - Service Connect: each service publishes its port under a short name in the namespace and
+  #     gets a sidecar proxy that resolves other services' names, load-balances and retries.
+  # ---------------------------------------------------------------------------
+  CatalogService:
+    Type: AWS::ECS::Service
+    # A target group must be attached to a listener before a service can register with it.
+    DependsOn: CatalogRule
+    Properties:
+      ServiceName: catalog
+      Cluster:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      TaskDefinition: !Ref CatalogTaskDefinition
+      DesiredCount: !If [IsProd, !Ref DesiredCountProd, !Ref DesiredCountDev]
+      PlatformVersion: LATEST
+      CapacityProviderStrategy: !If
+        - IsProd
+        - - { CapacityProvider: FARGATE, Base: 2, Weight: 2 }
+          - { CapacityProvider: FARGATE_SPOT, Base: 0, Weight: 1 }
+        - - { CapacityProvider: FARGATE_SPOT, Base: 0, Weight: 1 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+          Subnets:
+            Fn::Split:
+              - ','
+              - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      LoadBalancers:
+        - ContainerName: catalog
+          ContainerPort: !Ref ContainerPort
+          TargetGroupArn: !Ref CatalogTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentController: { Type: ECS }
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      AvailabilityZoneRebalancing: ENABLED   # re-spread tasks after an AZ recovers
+      EnableExecuteCommand: true
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ServiceConnectNamespaceArn'
+        Services:
+          - PortName: http
+            DiscoveryName: catalog
+            ClientAliases:
+              - { Port: !Ref ContainerPort, DnsName: catalog }
+            Timeout: { IdleTimeoutSeconds: 60, PerRequestTimeoutSeconds: 15 }
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref ServiceConnectLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: catalog
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: Service, Value: catalog }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  OrdersService:
+    Type: AWS::ECS::Service
+    # Also waits for the catalog service so the "catalog" alias exists when orders tasks start.
+    DependsOn: [OrdersRule, CatalogService]
+    Properties:
+      ServiceName: orders
+      Cluster:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      TaskDefinition: !Ref OrdersTaskDefinition
+      DesiredCount: !If [IsProd, !Ref DesiredCountProd, !Ref DesiredCountDev]
+      PlatformVersion: LATEST
+      CapacityProviderStrategy: !If
+        - IsProd
+        - - { CapacityProvider: FARGATE, Base: 2, Weight: 2 }
+          - { CapacityProvider: FARGATE_SPOT, Base: 0, Weight: 1 }
+        - - { CapacityProvider: FARGATE_SPOT, Base: 0, Weight: 1 }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+          Subnets:
+            Fn::Split:
+              - ','
+              - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      LoadBalancers:
+        - ContainerName: orders
+          ContainerPort: !Ref ContainerPort
+          TargetGroupArn: !Ref OrdersTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentController: { Type: ECS }
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      AvailabilityZoneRebalancing: ENABLED
+      EnableExecuteCommand: true
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ServiceConnectNamespaceArn'
+        Services:
+          - PortName: http
+            DiscoveryName: orders
+            ClientAliases:
+              - { Port: !Ref ContainerPort, DnsName: orders }
+            Timeout: { IdleTimeoutSeconds: 60, PerRequestTimeoutSeconds: 15 }
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref ServiceConnectLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: orders
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 03-microservices-ecs-fargate }
+        - { Key: Service, Value: orders }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Auto scaling: target tracking on CPU (catches compute-bound load) and on requests per target
+  # (catches I/O-bound load that barely moves CPU). Application Auto Scaling uses its service-linked
+  # role, created automatically on first use.
+  # ---------------------------------------------------------------------------
+  OrdersScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub
+        - 'service/${Cluster}/${Service}'
+        - Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+          Service: !GetAtt OrdersService.Name
+      MinCapacity: !If [IsProd, !Ref DesiredCountProd, !Ref DesiredCountDev]
+      MaxCapacity: !If [IsProd, !Ref MaxCountProd, 4]
+  OrdersCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-orders-cpu'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref OrdersScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 60
+        ScaleInCooldown: 300   # scale in slowly, scale out fast
+        ScaleOutCooldown: 60
+  OrdersRequestScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-orders-requests'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref OrdersScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub
+            - '${Alb}/${Tg}'
+            - Alb:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+              Tg: !GetAtt OrdersTargetGroup.TargetGroupFullName
+        TargetValue: 500   # requests per minute per task; tune from load tests
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+  CatalogScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub
+        - 'service/${Cluster}/${Service}'
+        - Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+          Service: !GetAtt CatalogService.Name
+      MinCapacity: !If [IsProd, !Ref DesiredCountProd, !Ref DesiredCountDev]
+      MaxCapacity: !If [IsProd, !Ref MaxCountProd, 4]
+  CatalogCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-catalog-cpu'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref CatalogScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 60
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+  CatalogRequestScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-catalog-requests'
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref CatalogScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub
+            - '${Alb}/${Tg}'
+            - Alb:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+              Tg: !GetAtt CatalogTargetGroup.TargetGroupFullName
+        TargetValue: 500
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+Outputs:
+  OrdersServiceName:
+    Value: !GetAtt OrdersService.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersServiceName'
+  CatalogServiceName:
+    Value: !GetAtt CatalogService.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CatalogServiceName'
+  OrdersTargetGroupFullName:
+    Description: Dimension value for AWS/ApplicationELB target group metrics
+    Value: !GetAtt OrdersTargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTargetGroupFullName'
+  CatalogTargetGroupFullName:
+    Value: !GetAtt CatalogTargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CatalogTargetGroupFullName'
+  OrdersLogGroupName:
+    Value: !Ref OrdersLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersLogGroupName'
+  CatalogLogGroupName:
+    Value: !Ref CatalogLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CatalogLogGroupName'

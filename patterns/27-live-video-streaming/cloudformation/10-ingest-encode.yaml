@@ -1,0 +1,712 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain the archive in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 27 Live video streaming | Layer 10 - ingest and encode.
+  AWS Elemental MediaLive: input security group restricted to the contribution encoder's CIDR,
+  RTMP push input (two endpoints in prod for two pipelines), least-privilege channel role, media
+  bucket (slate image, optional archive), and a channel with an adaptive-bitrate H.264/AAC ladder
+  delivered to MediaPackage v2 (layer 00). The channel is created IDLE and never started by
+  CloudFormation because a RUNNING channel bills per hour; optional EventBridge Scheduler
+  one-shot schedules start it before the event and stop it after.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Contribution (input) }
+        Parameters: [ContributorCidr, InputMaximumBitrate]
+      - Label: { default: Encoding }
+        Parameters: [SlateImageUri, EnableArchive, LogLevel]
+      - Label: { default: Event window (optional, UTC) }
+        Parameters: [AutoStartAtUtc, AutoStopAtUtc]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ContributorCidr:
+    Type: String
+    Default: 203.0.113.0/24
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+    ConstraintDescription: IPv4 CIDR, for example 198.51.100.7/32
+    Description: >-
+      Public CIDR of the contribution encoder (OBS, vMix, Elemental Live, a truck at the venue).
+      Only this range may push RTMP into the input. The default is the RFC 5737 documentation range,
+      i.e. nobody: replace it with your encoder's IP/32 (scripts/deploy-pattern.sh ... ContributorCidr=x.x.x.x/32).
+  InputMaximumBitrate:
+    Type: String
+    Default: MAX_10_MBPS
+    AllowedValues: [MAX_10_MBPS, MAX_20_MBPS, MAX_50_MBPS]
+    Description: Upper bound of the contribution bitrate. Affects the input price tier; 10 Mbps covers 1080p60 contribution.
+  SlateImageUri:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional slate image shown when the input is lost (s3ssl://<media-bucket>/slate/standby.png,
+      PNG or BMP, same resolution as the input). Empty = black frames. Upload it to the media bucket
+      created by this layer, which the channel role can read.
+  EnableArchive:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Also write a 720p MPEG-TS archive of the event to the media bucket (VOD source, compliance recording).
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [ERROR, WARNING, INFO, DEBUG, DISABLED]
+    Description: Channel log verbosity (CloudWatch Logs group ElementalMediaLive, created by MediaLive on first start).
+  AutoStartAtUtc:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+    ConstraintDescription: empty or yyyy-mm-ddThh:mm:ss (UTC)
+    Description: Optional one-shot start time (UTC), e.g. 2026-08-12T16:30:00. Start 30-60 min before the event for rehearsal.
+  AutoStopAtUtc:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+    ConstraintDescription: empty or yyyy-mm-ddThh:mm:ss (UTC)
+    Description: Optional one-shot stop time (UTC), e.g. 2026-08-12T21:00:00. The kill switch that guarantees the per-hour billing ends.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasSlate: !Not [!Equals [!Ref SlateImageUri, '']]
+  ArchiveEnabled: !Equals [!Ref EnableArchive, 'true']
+  HasAutoStart: !Not [!Equals [!Ref AutoStartAtUtc, '']]
+  HasAutoStop: !Not [!Equals [!Ref AutoStopAtUtc, '']]
+  HasSchedule: !Or [!Condition HasAutoStart, !Condition HasAutoStop]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Media bucket: slate image(s) and, when enabled, the MPEG-TS archive of the event. Private,
+  # versioned, encrypted with the pattern's CMK. Archive segments roll over every 5 minutes.
+  # ---------------------------------------------------------------------------
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-media-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          # The archive is a VOD source: move it to Intelligent-Tiering right away, expire old versions.
+          - Id: archive-tiering
+            Status: Enabled
+            Prefix: archive/
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 2
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt MediaBucket.Arn
+              - !Sub '${MediaBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Input security group: the allowlist of source IPs that may push into the RTMP input. This is
+  # the only network control on contribution, so keep it to the encoder's /32 (or the venue's
+  # uplink range). Never 0.0.0.0/0: anyone who guesses the stream key could hijack the event.
+  # ---------------------------------------------------------------------------
+  InputSecurityGroup:
+    Type: AWS::MediaLive::InputSecurityGroup
+    Properties:
+      WhitelistRules:   # property name is fixed by the MediaLive API; it is an allowlist
+        - Cidr: !Ref ContributorCidr
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 27-live-video-streaming
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # RTMP push input. MediaLive allocates one ingest endpoint per destination; the contribution
+  # encoder pushes the same programme to both (prod) so each pipeline has its own feed. In dev a
+  # single destination is enough because the channel runs a single pipeline. The endpoint URLs
+  # (rtmp://<ip>:1935/live/primary) only exist after creation: see the RtmpEndpoints output.
+  # ---------------------------------------------------------------------------
+  RtmpInput:
+    Type: AWS::MediaLive::Input
+    Metadata:
+      # False positive: cfn-lint's schema labels InputSecurityGroups as EC2 security group ids
+      # (sg-...). MediaLive input security groups are a different resource with numeric ids, and
+      # Ref/GetAtt Id of AWS::MediaLive::InputSecurityGroup is exactly what the API expects.
+      cfn-lint:
+        config:
+          ignore_checks: [E1040, E1041]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-rtmp'
+      Type: RTMP_PUSH
+      InputSecurityGroups: [!Ref InputSecurityGroup]
+      Destinations: !If
+        - IsProd
+        - - StreamName: live/primary     # rtmp://<endpoint-a>/live/primary  -> pipeline 0
+          - StreamName: live/backup      # rtmp://<endpoint-b>/live/backup   -> pipeline 1
+        - - StreamName: live/primary
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 27-live-video-streaming
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Channel role ("trusted entity"). MediaLive assumes it while the channel runs to push CMAF
+  # segments into MediaPackage v2, write the archive and slate reads to S3, and send channel logs
+  # to CloudWatch Logs. It is scoped to this pattern's channel, bucket and key: no MediaConnect,
+  # EC2/VPC or SSM permissions because this pattern uses none of those input types.
+  # ---------------------------------------------------------------------------
+  ChannelRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-medialive'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: medialive.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: channel-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PushSegmentsToMediaPackage
+                Effect: Allow
+                Action:
+                  - mediapackagev2:PutObject
+                  - mediapackagev2:GetChannel
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelArn'
+              - Sid: MediaBucketReadWrite
+                Effect: Allow
+                Action:
+                  - s3:GetObject          # slate image
+                  - s3:PutObject          # archive segments
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt MediaBucket.Arn
+                  - !Sub '${MediaBucket.Arn}/*'
+              - Sid: UseKeyViaS3
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'
+              # MediaLive writes channel logs to a log group it owns, named ElementalMediaLive.
+              - Sid: ChannelLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:PutRetentionPolicy
+                  - logs:PutMetricFilter
+                  - logs:DescribeLogStreams
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:ElementalMediaLive*'
+              - Sid: DescribeLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*'   # list call, no finer scope exists
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The channel: input -> decode -> N encodes (the ABR ladder) -> CMAF ingest to MediaPackage v2.
+  #
+  # Class: STANDARD in prod runs two identical pipelines in two AZs, each reading its own input
+  # endpoint and writing to its own MediaPackage ingest endpoint; MediaPackage picks the healthy
+  # one per segment. SINGLE_PIPELINE in dev is half the price and has no redundancy.
+  #
+  # CloudFormation creates the channel in state IDLE. Starting it is an operational decision
+  # (aws medialive start-channel) because a RUNNING channel is billed by the hour per input and
+  # per output whether or not anybody is watching.
+  # ---------------------------------------------------------------------------
+  Channel:
+    Type: AWS::MediaLive::Channel
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-event'
+      ChannelClass: !If [IsProd, STANDARD, SINGLE_PIPELINE]
+      RoleArn: !GetAtt ChannelRole.Arn
+      LogLevel: !Ref LogLevel
+      # Maintenance windows never fall on the event if you set a maintenance deadline before it
+      # (aws medialive update-channel ... --maintenance MaintenanceScheduledDate=...).
+      Maintenance:
+        MaintenanceDay: SUNDAY
+        MaintenanceStartTime: '04:00'
+      # Input specification sets the input price tier and must cover the contribution stream.
+      InputSpecification:
+        Codec: AVC
+        MaximumBitrate: !Ref InputMaximumBitrate
+        Resolution: HD
+      InputAttachments:
+        - InputAttachmentName: rtmp-contribution
+          InputId: !Ref RtmpInput
+          InputSettings:
+            SourceEndBehavior: CONTINUE     # keep running (slate) when the encoder disconnects
+            InputFilter: AUTO
+            FilterStrength: 1
+            DeblockFilter: DISABLED
+            DenoiseFilter: DISABLED
+            Smpte2038DataPreference: IGNORE
+            AudioSelectors:
+              - Name: default             # first audio track of the RTMP stream
+      Destinations:
+        # MediaLive resolves the two CMAF ingest endpoints from the channel group + channel name
+        # and maps pipeline 0 -> ingest endpoint 1, pipeline 1 -> ingest endpoint 2.
+        - Id: mediapackage
+          MediaPackageSettings:
+            - ChannelGroup:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+              ChannelName:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+        # Archive destination (one URL per pipeline). s3ssl:// = S3 over TLS.
+        - !If
+          - ArchiveEnabled
+          - Id: archive
+            Settings: !If
+              - IsProd
+              - - Url: !Sub 's3ssl://${MediaBucket}/archive/${Environment}/pipeline-0/event'
+                - Url: !Sub 's3ssl://${MediaBucket}/archive/${Environment}/pipeline-1/event'
+              - - Url: !Sub 's3ssl://${MediaBucket}/archive/${Environment}/pipeline-0/event'
+          - !Ref AWS::NoValue
+      EncoderSettings:
+        TimecodeConfig:
+          Source: SYSTEMCLOCK
+        GlobalConfiguration:
+          InputEndAction: NONE            # do not switch inputs or stop when the source ends
+          # Input loss behaviour: after 1 s of no frames, repeat the last frame for 1 s, then show
+          # the slate image (or black) until frames come back. Viewers see "we'll be right back"
+          # instead of a frozen picture or a player error.
+          InputLossBehavior:
+            BlackFrameMsec: 1000
+            RepeatFrameMsec: 1000
+            InputLossImageType: !If [HasSlate, SLATE, COLOR]
+            InputLossImageColor: '000000'
+            InputLossImageSlate: !If
+              - HasSlate
+              - Uri: !Ref SlateImageUri
+              - !Ref AWS::NoValue
+          SupportLowFramerateInputs: DISABLED
+        # --- Video: the adaptive-bitrate ladder --------------------------------------------
+        # One VideoDescription per rendition. 2-second GOPs aligned with the 2-second segments so
+        # every segment starts on a key frame (players can switch renditions at every segment).
+        # QVBR = quality-defined variable bitrate: MediaLive spends bits where the picture needs
+        # them and never exceeds MaxBitrate, which is also what the manifest advertises.
+        VideoDescriptions:
+          - !If
+            - IsProd
+            - Name: video_1080p
+              Width: 1920
+              Height: 1080
+              RespondToAfd: NONE
+              ScalingBehavior: DEFAULT
+              Sharpness: 50
+              CodecSettings:
+                H264Settings:
+                  RateControlMode: QVBR
+                  QvbrQualityLevel: 8
+                  MaxBitrate: 5000000
+                  Profile: HIGH
+                  Level: H264_LEVEL_AUTO
+                  GopSize: 2
+                  GopSizeUnits: SECONDS
+                  GopClosedCadence: 1
+                  GopNumBFrames: 2
+                  GopBReference: ENABLED
+                  NumRefFrames: 3
+                  FramerateControl: INITIALIZE_FROM_SOURCE
+                  ParControl: INITIALIZE_FROM_SOURCE
+                  ScanType: PROGRESSIVE
+                  LookAheadRateControl: HIGH
+                  AdaptiveQuantization: HIGH
+                  SpatialAq: ENABLED
+                  TemporalAq: ENABLED
+                  FlickerAq: ENABLED
+                  SceneChangeDetect: ENABLED
+                  EntropyEncoding: CABAC
+                  Syntax: DEFAULT
+                  ColorMetadata: INSERT
+                  AfdSignaling: NONE
+                  TimecodeInsertion: DISABLED
+                  Slices: 1
+            - !Ref AWS::NoValue
+          - Name: video_720p
+            Width: 1280
+            Height: 720
+            RespondToAfd: NONE
+            ScalingBehavior: DEFAULT
+            Sharpness: 50
+            CodecSettings:
+              H264Settings:
+                RateControlMode: QVBR
+                QvbrQualityLevel: 7
+                MaxBitrate: 3000000
+                Profile: HIGH
+                Level: H264_LEVEL_AUTO
+                GopSize: 2
+                GopSizeUnits: SECONDS
+                GopClosedCadence: 1
+                GopNumBFrames: 2
+                GopBReference: ENABLED
+                NumRefFrames: 3
+                FramerateControl: INITIALIZE_FROM_SOURCE
+                ParControl: INITIALIZE_FROM_SOURCE
+                ScanType: PROGRESSIVE
+                LookAheadRateControl: HIGH
+                AdaptiveQuantization: HIGH
+                SpatialAq: ENABLED
+                TemporalAq: ENABLED
+                FlickerAq: ENABLED
+                SceneChangeDetect: ENABLED
+                EntropyEncoding: CABAC
+                Syntax: DEFAULT
+                ColorMetadata: INSERT
+                AfdSignaling: NONE
+                TimecodeInsertion: DISABLED
+                Slices: 1
+          - Name: video_480p
+            Width: 848
+            Height: 480
+            RespondToAfd: NONE
+            ScalingBehavior: DEFAULT
+            Sharpness: 50
+            CodecSettings:
+              H264Settings:
+                RateControlMode: QVBR
+                QvbrQualityLevel: 6
+                MaxBitrate: 1500000
+                Profile: MAIN
+                Level: H264_LEVEL_AUTO
+                GopSize: 2
+                GopSizeUnits: SECONDS
+                GopClosedCadence: 1
+                GopNumBFrames: 2
+                GopBReference: ENABLED
+                NumRefFrames: 3
+                FramerateControl: INITIALIZE_FROM_SOURCE
+                ParControl: INITIALIZE_FROM_SOURCE
+                ScanType: PROGRESSIVE
+                LookAheadRateControl: HIGH
+                AdaptiveQuantization: HIGH
+                SpatialAq: ENABLED
+                TemporalAq: ENABLED
+                FlickerAq: ENABLED
+                SceneChangeDetect: ENABLED
+                EntropyEncoding: CABAC
+                Syntax: DEFAULT
+                ColorMetadata: INSERT
+                AfdSignaling: NONE
+                TimecodeInsertion: DISABLED
+                Slices: 1
+          - Name: video_360p
+            Width: 640
+            Height: 360
+            RespondToAfd: NONE
+            ScalingBehavior: DEFAULT
+            Sharpness: 50
+            CodecSettings:
+              H264Settings:
+                RateControlMode: QVBR
+                QvbrQualityLevel: 5
+                MaxBitrate: 800000
+                Profile: MAIN
+                Level: H264_LEVEL_AUTO
+                GopSize: 2
+                GopSizeUnits: SECONDS
+                GopClosedCadence: 1
+                GopNumBFrames: 2
+                GopBReference: ENABLED
+                NumRefFrames: 3
+                FramerateControl: INITIALIZE_FROM_SOURCE
+                ParControl: INITIALIZE_FROM_SOURCE
+                ScanType: PROGRESSIVE
+                LookAheadRateControl: HIGH
+                AdaptiveQuantization: HIGH
+                SpatialAq: ENABLED
+                TemporalAq: ENABLED
+                FlickerAq: ENABLED
+                SceneChangeDetect: ENABLED
+                EntropyEncoding: CABAC
+                Syntax: DEFAULT
+                ColorMetadata: INSERT
+                AfdSignaling: NONE
+                TimecodeInsertion: DISABLED
+                Slices: 1
+        # --- Audio: one stereo AAC-LC encode shared by every rendition -------------------------
+        AudioDescriptions:
+          - Name: audio_aac_128
+            AudioSelectorName: default
+            AudioTypeControl: FOLLOW_INPUT
+            LanguageCodeControl: FOLLOW_INPUT
+            CodecSettings:
+              AacSettings:
+                Bitrate: 128000
+                CodingMode: CODING_MODE_2_0
+                SampleRate: 48000
+                Profile: LC
+                RateControlMode: CBR
+                InputType: NORMAL
+                RawFormat: NONE
+                Spec: MPEG4
+        OutputGroups:
+          # --- MediaPackage v2 (CMAF ingest): one output per video rendition + one audio -------
+          - Name: mediapackage
+            OutputGroupSettings:
+              MediaPackageGroupSettings:
+                Destination:
+                  DestinationRefId: mediapackage
+                MediapackageV2GroupSettings:
+                  SegmentLength: 2
+                  SegmentLengthUnits: SECONDS
+                  Scte35Type: SCTE_35_WITHOUT_SEGMENTATION   # pass ad markers from the contribution feed
+                  Id3Behavior: DISABLED
+                  KlvBehavior: NO_PASSTHROUGH
+                  NielsenId3Behavior: NO_PASSTHROUGH
+                  TimedMetadataPassthrough: DISABLED
+            Outputs:
+              - !If
+                - IsProd
+                - OutputName: video_1080p
+                  VideoDescriptionName: video_1080p
+                  OutputSettings:
+                    MediaPackageOutputSettings:
+                      MediaPackageV2DestinationSettings:
+                        AudioRenditionSets: program_audio
+                - !Ref AWS::NoValue
+              - OutputName: video_720p
+                VideoDescriptionName: video_720p
+                OutputSettings:
+                  MediaPackageOutputSettings:
+                    MediaPackageV2DestinationSettings:
+                      AudioRenditionSets: program_audio
+              - OutputName: video_480p
+                VideoDescriptionName: video_480p
+                OutputSettings:
+                  MediaPackageOutputSettings:
+                    MediaPackageV2DestinationSettings:
+                      AudioRenditionSets: program_audio
+              - OutputName: video_360p
+                VideoDescriptionName: video_360p
+                OutputSettings:
+                  MediaPackageOutputSettings:
+                    MediaPackageV2DestinationSettings:
+                      AudioRenditionSets: program_audio
+              - OutputName: audio_aac_128
+                AudioDescriptionNames: [audio_aac_128]
+                OutputSettings:
+                  MediaPackageOutputSettings:
+                    MediaPackageV2DestinationSettings:
+                      AudioGroupId: program_audio
+                      HlsAutoSelect: 'YES'
+                      HlsDefault: 'YES'
+          # --- Optional archive: a 720p MPEG-TS recording, one file every 5 minutes ------------
+          - !If
+            - ArchiveEnabled
+            - Name: archive
+              OutputGroupSettings:
+                ArchiveGroupSettings:
+                  Destination:
+                    DestinationRefId: archive
+                  RolloverInterval: 300
+                  ArchiveCdnSettings:
+                    ArchiveS3Settings:
+                      CannedAcl: BUCKET_OWNER_FULL_CONTROL
+              Outputs:
+                - OutputName: archive_720p
+                  VideoDescriptionName: video_720p
+                  AudioDescriptionNames: [audio_aac_128]
+                  OutputSettings:
+                    ArchiveOutputSettings:
+                      NameModifier: _720p
+                      Extension: ts
+                      ContainerSettings:
+                        M2tsSettings:
+                          AudioBufferModel: ATSC
+                          BufferModel: MULTIPLEX
+                          RateMode: VBR
+                          SegmentationStyle: MAINTAIN_CADENCE
+            - !Ref AWS::NoValue
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 27-live-video-streaming
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Event window automation (optional). EventBridge Scheduler calls the MediaLive API directly
+  # (no Lambda): start the channel before the event, stop it after. The stop schedule is the
+  # kill switch that guarantees the per-hour meter stops even if everyone forgets.
+  # ---------------------------------------------------------------------------
+  SchedulerDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasSchedule
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-medialive-schedule-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: HasSchedule
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start-stop-channel
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [medialive:StartChannel, medialive:StopChannel]
+                Resource: !GetAtt Channel.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt SchedulerDeadLetterQueue.Arn
+              - Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+  AutoStartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasAutoStart
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-medialive-start'
+      Description: Start the MediaLive channel before the event (one-shot)
+      ScheduleExpression: !Sub 'at(${AutoStartAtUtc})'
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      State: ENABLED
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:medialive:startChannel'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ChannelId": "${Channel}"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 5
+          MaximumEventAgeInSeconds: 900
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+  AutoStopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasAutoStop
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-medialive-stop'
+      Description: Stop the MediaLive channel after the event (one-shot kill switch)
+      ScheduleExpression: !Sub 'at(${AutoStopAtUtc})'
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      State: ENABLED
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:medialive:stopChannel'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"ChannelId": "${Channel}"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 10
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDeadLetterQueue.Arn
+
+Outputs:
+  ChannelId:
+    Description: MediaLive channel id (aws medialive start-channel --channel-id ...)
+    Value: !Ref Channel
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MediaLiveChannelId'
+  ChannelArn:
+    Value: !GetAtt Channel.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MediaLiveChannelArn'
+  ChannelClass:
+    Value: !If [IsProd, STANDARD, SINGLE_PIPELINE]
+  InputId:
+    Value: !Ref RtmpInput
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MediaLiveInputId'
+  RtmpEndpoints:
+    Description: >-
+      RTMP ingest URLs for the contribution encoder (one per pipeline). Stream key is the last path
+      segment. Also available with aws medialive describe-input --input-id <InputId>.
+    Value: !Join [' | ', !GetAtt RtmpInput.Destinations]
+  InputSecurityGroupId:
+    Value: !Ref InputSecurityGroup
+  ChannelRoleArn:
+    Value: !GetAtt ChannelRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MediaLiveRoleArn'
+  MediaBucketName:
+    Description: Slate images (slate/) and archive (archive/) bucket
+    Value: !Ref MediaBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MediaBucketName'
+  SchedulerDeadLetterQueueName:
+    Description: DLQ of the start/stop schedules (empty string when no schedule is configured)
+    Value: !If [HasSchedule, !GetAtt SchedulerDeadLetterQueue.QueueName, '']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MediaLiveScheduleDlqName'
+  StartCommand:
+    Value: !Sub 'aws medialive start-channel --channel-id ${Channel} --region ${AWS::Region}'
+  StopCommand:
+    Value: !Sub 'aws medialive stop-channel --channel-id ${Channel} --region ${AWS::Region}'

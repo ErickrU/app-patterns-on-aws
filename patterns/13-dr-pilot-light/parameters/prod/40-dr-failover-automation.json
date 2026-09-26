@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "HostedZoneId", "ParameterValue": "Z0123456789ABCDEFGHIJ" },
+  { "ParameterKey": "DomainName", "ParameterValue": "app.example.com" },
+  { "ParameterKey": "HealthCheckPath", "ParameterValue": "/health" },
+  { "ParameterKey": "ReplicationLagThresholdMs", "ParameterValue": "1000" }
+]

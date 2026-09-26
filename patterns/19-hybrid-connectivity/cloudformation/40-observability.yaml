@@ -1,0 +1,307 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 19 Hybrid connectivity | Layer 40 - observability.
+  CloudWatch alarms for the VPN (all tunnels down, redundancy lost, traffic anomaly), the transit
+  gateway (blackhole and no-route drops) and hybrid DNS (SERVFAIL from on-premises servers), an
+  EventBridge rule that forwards AWS Health events for VPN and Direct Connect to the alarm topic,
+  and a dashboard with tunnel state, throughput, transit gateway traffic per attachment and DNS.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [DnsServfailPer5MinThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DnsServfailPer5MinThreshold:
+    Type: Number
+    Default: 20
+    Description: SERVFAIL responses in 5 minutes (forwarded queries the on-premises servers did not answer) that trigger the DNS alarm.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # VPN alarms. TunnelState is 1 (UP) or 0 (DOWN) per tunnel. Aggregated on the VpnId dimension:
+  #   Maximum = 0  -> both tunnels down  -> on-premises unreachable over VPN (critical)
+  #   Average < 1  -> one tunnel down    -> no redundancy left (warning, fix before the other fails)
+  # This avoids hard-coding tunnel outside IPs, which CloudFormation does not expose.
+  # ---------------------------------------------------------------------------
+  VpnAllTunnelsDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-vpn-all-tunnels-down'
+      AlarmDescription: Both VPN tunnels are DOWN - on-premises is unreachable over VPN (Direct Connect, if present, carries the traffic). Check IKE logs and the customer gateway.
+      Namespace: AWS/VPN
+      MetricName: TunnelState
+      Dimensions:
+        - Name: VpnId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnConnectionId'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching   # a VPN that stops reporting is down for our purposes
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  VpnRedundancyLostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-vpn-redundancy-lost'
+      AlarmDescription: One of the two VPN tunnels has been DOWN for 15 minutes - traffic still flows, but a second failure is an outage. Check the tunnel's IKE log stream.
+      Namespace: AWS/VPN
+      MetricName: TunnelState
+      Dimensions:
+        - Name: VpnId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnConnectionId'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Throughput anomaly: bytes in + out compared with a learned band (2 standard deviations).
+  # Catches "the tunnels are up but nothing flows" (routing/BGP problem) and sudden floods.
+  VpnTrafficAnomalyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-vpn-traffic-anomaly'
+      AlarmDescription: VPN throughput is outside its normal band - tunnels up but no traffic (BGP/route issue) or an unexpected flood. Compare with TGW BytesIn per attachment.
+      ComparisonOperator: LessThanLowerOrGreaterThanUpperThreshold
+      ThresholdMetricId: band
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: bytesIn
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/VPN
+              MetricName: TunnelDataIn
+              Dimensions:
+                - Name: VpnId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnConnectionId'
+            Period: 300
+            Stat: Sum
+        - Id: bytesOut
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/VPN
+              MetricName: TunnelDataOut
+              Dimensions:
+                - Name: VpnId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnConnectionId'
+            Period: 300
+            Stat: Sum
+        - Id: total
+          Expression: bytesIn + bytesOut
+          Label: VPN bytes in + out (5 min)
+          ReturnData: true
+        - Id: band
+          Expression: ANOMALY_DETECTION_BAND(total, 2)
+          Label: Expected band
+          ReturnData: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Transit gateway alarms. NoRoute drops after a BGP session flaps mean the on-premises prefixes
+  # were withdrawn and nothing (no static route, no Direct Connect) replaced them.
+  # ---------------------------------------------------------------------------
+  TgwBlackholeDropsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-tgw-blackhole-drops'
+      AlarmDescription: Transit gateway is dropping bytes on blackhole routes - a static route points at a deleted attachment
+      Namespace: AWS/TransitGateway
+      MetricName: BytesDropCountBlackhole
+      Dimensions:
+        - Name: TransitGateway
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  TgwNoRouteDropsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-tgw-no-route-drops'
+      AlarmDescription: Transit gateway has no route for some traffic - on-premises prefixes withdrawn (BGP down on VPN and Direct Connect) or a CIDR nobody advertises
+      Namespace: AWS/TransitGateway
+      MetricName: BytesDropCountNoRoute
+      Dimensions:
+        - Name: TransitGateway
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Hybrid DNS: SERVFAIL on forwarded queries = the outbound endpoint could not get an answer from
+  # the on-premises servers (link down, firewall blocking 53, server down).
+  # ---------------------------------------------------------------------------
+  DnsForwardingFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-dns-forwarding-failures'
+      AlarmDescription: Many SERVFAIL answers - the on-premises DNS servers are not answering forwarded queries. Check the VPN/DX state, then the outbound endpoint security group and the on-premises firewall for UDP/TCP 53.
+      Namespace: !Sub '${ProjectName}/${Environment}/Hybrid'
+      MetricName: DnsServfailResponses
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DnsServfailPer5MinThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # AWS Health events for Site-to-Site VPN and Direct Connect (tunnel endpoint replacements,
+  # single-tunnel notifications, Direct Connect maintenance and connection-down notices) go to
+  # the alarm topic. There is no EventBridge event for a tunnel state change itself; the
+  # TunnelState alarms above cover that.
+  # ---------------------------------------------------------------------------
+  HealthEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-hybrid-health-events'
+      Description: AWS Health events for VPN and Direct Connect to the alarm topic
+      State: ENABLED
+      EventPattern:
+        source: [aws.health]
+        detail-type: [AWS Health Event]
+        detail:
+          service: [VPN, DIRECTCONNECT]
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              service: $.detail.service
+              type: $.detail.eventTypeCode
+              description: $.detail.eventDescription[0].latestDescription
+              resources: $.resources
+            InputTemplate: |
+              "AWS Health: <service> <type>. Resources: <resources>. <description>"
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: alarms, VPN tunnels and throughput, transit gateway per attachment, DNS.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-hybrid-connectivity'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - hybrid connectivity. Rows: alarms, VPN, transit gateway, DNS." } },
+
+              { "type": "alarm", "x": 0, "y": 1, "width": 24, "height": 3,
+                "properties": { "title": "Alarm status", "alarms": [
+                  "${VpnAllTunnelsDownAlarm.Arn}", "${VpnRedundancyLostAlarm.Arn}", "${VpnTrafficAnomalyAlarm.Arn}",
+                  "${TgwBlackholeDropsAlarm.Arn}", "${TgwNoRouteDropsAlarm.Arn}", "${DnsForwardingFailuresAlarm.Arn}" ] } },
+
+              { "type": "metric", "x": 0, "y": 4, "width": 8, "height": 6,
+                "properties": { "title": "VPN tunnel state per tunnel (1 = up)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/VPN,TunnelIpAddress,VpnId} MetricName=\"TunnelState\" VpnId=\"${VpnId}\"', 'Maximum', 60)", "label": "", "id": "tunnels" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 1 } } } },
+              { "type": "metric", "x": 8, "y": 4, "width": 8, "height": 6,
+                "properties": { "title": "VPN bytes in / out (all tunnels)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/VPN", "TunnelDataIn", "VpnId", "${VpnId}" ],
+                               [ ".", "TunnelDataOut", ".", "." ] ] } },
+              { "type": "log", "x": 16, "y": 4, "width": 8, "height": 6,
+                "properties": { "title": "Latest IKE log lines", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${VpnLogGroup}' | fields @timestamp, @message | sort @timestamp desc | limit 20" } },
+
+              { "type": "metric", "x": 0, "y": 10, "width": 12, "height": 6,
+                "properties": { "title": "TGW bytes in per attachment", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/TransitGateway", "BytesIn", "TransitGateway", "${TgwId}", "TransitGatewayAttachment", "${VpcAttachment}", { "label": "from VPC" } ],
+                               [ "...", "${VpnAttachment}", { "label": "from VPN" } ],
+                               [ "...", "${DxAttachment}", { "label": "from Direct Connect" } ] ] } },
+              { "type": "metric", "x": 12, "y": 10, "width": 12, "height": 6,
+                "properties": { "title": "TGW drops (blackhole / no route)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/TransitGateway", "BytesDropCountBlackhole", "TransitGateway", "${TgwId}" ],
+                               [ ".", "BytesDropCountNoRoute", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 16, "width": 8, "height": 6,
+                "properties": { "title": "Resolver query volume", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Route53Resolver", "InboundQueryVolume", "EndpointId", "${InboundEndpoint}", { "label": "inbound (from on-prem)" } ],
+                               [ ".", "OutboundQueryVolume", ".", "${OutboundEndpoint}", { "label": "outbound (to on-prem)" } ] ] } },
+              { "type": "metric", "x": 8, "y": 16, "width": 8, "height": 6,
+                "properties": { "title": "DNS SERVFAIL responses", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "${ProjectName}/${Environment}/Hybrid", "DnsServfailResponses" ] ] } },
+              { "type": "log", "x": 16, "y": 16, "width": 8, "height": 6,
+                "properties": { "title": "Names failing to resolve (last 3h)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${QueryLogGroup}' | filter rcode = \"SERVFAIL\" | stats count() as failures by query_name | sort failures desc | limit 20" } }
+            ]
+          }
+        - VpnId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnConnectionId'
+          VpnLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnLogGroupName'
+          TgwId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransitGatewayId'
+          VpcAttachment:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcAttachmentId'
+          VpnAttachment:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpnAttachmentId'
+          DxAttachment:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DxAttachmentId'
+          InboundEndpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResolverInboundEndpointId'
+          OutboundEndpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResolverOutboundEndpointId'
+          QueryLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ResolverQueryLogGroupName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CriticalAlarmName:
+    Description: The alarm to page on (both tunnels down); the others are for diagnosis
+    Value: !Ref VpnAllTunnelsDownAlarm
+  LogRetentionDays:
+    Value: !If [IsProd, '365', '30']

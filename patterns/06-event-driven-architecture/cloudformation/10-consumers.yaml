@@ -1,0 +1,1146 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 06 Event-driven architecture | Layer 10 - consumers.
+  EventBridge rules with content filtering on the domain bus, SNS fan-out topic with per-subscriber
+  filter policies, three SQS queues (fulfillment, notifications, fraud review) each with its own
+  dead-letter queue, Python 3.12 / arm64 Lambda consumers with DynamoDB-backed idempotency and
+  partial batch failure reporting, an EventBridge Pipe (SQS -> enrichment Lambda -> event bus),
+  an audit rule that taps every event into CloudWatch Logs, and an optional API destination that
+  pushes high-risk orders to an external HTTPS webhook.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Consumers }
+        Parameters: [IdempotencyTtlDays, NotificationsMaxConcurrency]
+      - Label: { default: External webhook (optional) }
+        Parameters: [WebhookUrl]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  IdempotencyTtlDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      How long a consumer remembers an eventId. Must be longer than the longest plausible redelivery
+      window (SQS retention 4 days + replay window). Records expire through DynamoDB TTL for free.
+  NotificationsMaxConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 2
+    MaxValue: 1000
+    Description: >-
+      Maximum concurrent invocations of the notifications consumer (SQS event source
+      MaximumConcurrency). Protects a downstream e-mail/SMS provider with a rate limit.
+  WebhookUrl:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional HTTPS endpoint that receives high-risk order events through an EventBridge API
+      destination (for example https://webhook.example.com/fraud). Leave empty to skip. The API key
+      EventBridge sends in the x-api-key header is generated into Secrets Manager.
+    AllowedPattern: '^$|^https://.+'
+    ConstraintDescription: must be empty or an https:// URL
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasWebhook: !Not [!Equals [!Ref WebhookUrl, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups: created explicitly so retention and encryption are under our control.
+  # ---------------------------------------------------------------------------
+  FulfillmentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/event-driven/fulfillment'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  NotificationsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/event-driven/notifications'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  RiskScorerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/event-driven/risk-scorer'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  PipeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/event-driven/pipes'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  # Audit tap: every event on the bus is copied here by the audit rule below. Named under
+  # /aws/events/ (the EventBridge convention) and left on the default CloudWatch Logs encryption so
+  # the delivery path stays free of key-policy dependencies. Short retention: it is a debugging aid,
+  # the archive (layer 00) is the record.
+  AuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/events/${ProjectName}-${Environment}-bus-audit'
+      RetentionInDays: !If [IsProd, 30, 7]
+  # CloudWatch Logs needs a *resource policy* (not an IAM role) to accept events from EventBridge.
+  # Accounts have a quota of 10 such policies per Region, hence one policy per pattern.
+  AuditLogResourcePolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${ProjectName}-${Environment}-bus-audit'
+      PolicyDocument: !Sub
+        - '{"Version":"2012-10-17","Statement":[{"Sid":"AllowEventBridgeDelivery","Effect":"Allow","Principal":{"Service":["events.amazonaws.com","delivery.logs.amazonaws.com"]},"Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${AuditLogGroup.Arn}","Condition":{"ArnLike":{"aws:SourceArn":"arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${BusName}/*"}}}]}'
+        - BusName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+
+  # ---------------------------------------------------------------------------
+  # Idempotency store. Every hop in this pattern is at-least-once (EventBridge, SNS, SQS, Lambda
+  # retries, replays), so consumers must tolerate duplicates. A conditional PutItem on the eventId
+  # is the cheapest general-purpose answer; TTL deletes old records for free.
+  # ---------------------------------------------------------------------------
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-idempotency'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: idempotencyKey, AttributeType: S }
+      KeySchema:
+        - { AttributeName: idempotencyKey, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      # Not a system of record: losing it means at worst one round of duplicates, so no PITR and
+      # no deletion protection.
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Fan-out: one EventBridge rule delivers matching events to this SNS topic; SNS copies each
+  # message to every subscribed queue whose filter policy matches. SNS is used here instead of
+  # one rule target per queue because a rule takes at most 5 targets, SNS filter policies are
+  # evaluated for free, and a topic can have millions of subscribers (including other accounts).
+  # ---------------------------------------------------------------------------
+  FanoutTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-order-events'
+      DisplayName: Order and payment domain events (fan-out)
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+  FanoutTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref FanoutTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Only the fan-out rule may publish: nobody can inject "events" by calling sns:Publish.
+          - Sid: AllowFanoutRule
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref FanoutTopic
+            Condition:
+              ArnEquals: { 'aws:SourceArn': !GetAtt DomainEventsRule.Arn }
+
+  # ---------------------------------------------------------------------------
+  # Queues. One per consumer: each consumer scales, fails and is retried on its own, and a slow
+  # consumer never delays a fast one. Visibility timeout = 6 x the consumer's Lambda timeout, as
+  # AWS recommends, so a message is never handed to a second invocation while the first one is
+  # still working on it (Lambda may take up to the full timeout plus the batching window).
+  # Retention is 4 days on work queues (time to fix a broken consumer over a weekend) and 14 days
+  # (the maximum) on dead-letter queues.
+  # ---------------------------------------------------------------------------
+  FulfillmentDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-fulfillment-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      # Only the fulfillment queue may redrive into this DLQ (the ARN is spelled out to avoid a
+      # circular reference between queue and DLQ).
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${ProjectName}-${Environment}-fulfillment'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+  FulfillmentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-fulfillment'
+      VisibilityTimeout: 180             # 6 x 30 s function timeout
+      MessageRetentionPeriod: 345600     # 4 days
+      ReceiveMessageWaitTimeSeconds: 20  # long polling: fewer empty receives, lower cost
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      # After 3 failed receives the message is a poison message: park it, alarm, keep the queue moving.
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FulfillmentDeadLetterQueue.Arn
+        maxReceiveCount: 3
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  NotificationsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-notifications-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${ProjectName}-${Environment}-notifications'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+  NotificationsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-notifications'
+      VisibilityTimeout: 180             # 6 x 30 s function timeout
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      # Notifications are retried more (5x): the downstream e-mail provider is the usual flaky part.
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  FraudReviewDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-fraud-review-dlq'
+      MessageRetentionPeriod: 1209600
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${ProjectName}-${Environment}-fraud-review'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+  FraudReviewQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-fraud-review'
+      VisibilityTimeout: 90              # 6 x 15 s enrichment function timeout (the Pipe is the consumer)
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FraudReviewDeadLetterQueue.Arn
+        maxReceiveCount: 3
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # SNS delivers to SQS as a service principal: the queues must allow it explicitly, scoped to our topic.
+  WorkQueuesPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref FulfillmentQueue, !Ref NotificationsQueue, !Ref FraudReviewQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowFanoutTopic
+            Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource:
+              - !GetAtt FulfillmentQueue.Arn
+              - !GetAtt NotificationsQueue.Arn
+              - !GetAtt FraudReviewQueue.Arn
+            Condition:
+              ArnEquals: { 'aws:SourceArn': !Ref FanoutTopic }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource:
+              - !GetAtt FulfillmentQueue.Arn
+              - !GetAtt NotificationsQueue.Arn
+              - !GetAtt FraudReviewQueue.Arn
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+  # The DLQs also receive messages SNS itself could not deliver to a queue (subscription redrive),
+  # so the same principal is allowed. Consumer-side redrives (SQS -> DLQ) need no policy.
+  DeadLetterQueuesPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref FulfillmentDeadLetterQueue, !Ref NotificationsDeadLetterQueue, !Ref FraudReviewDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSnsSubscriptionRedrive
+            Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource:
+              - !GetAtt FulfillmentDeadLetterQueue.Arn
+              - !GetAtt NotificationsDeadLetterQueue.Arn
+              - !GetAtt FraudReviewDeadLetterQueue.Arn
+            Condition:
+              ArnEquals: { 'aws:SourceArn': !Ref FanoutTopic }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource:
+              - !GetAtt FulfillmentDeadLetterQueue.Arn
+              - !GetAtt NotificationsDeadLetterQueue.Arn
+              - !GetAtt FraudReviewDeadLetterQueue.Arn
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # Subscriptions with filter policies (evaluated on the message *body*, which is the EventBridge
+  # event because RawMessageDelivery strips the SNS envelope). Each subscriber declares what it
+  # wants; the producer knows nothing about them. Failed deliveries to a queue (misconfigured
+  # policy, KMS denial) are redriven to that consumer's DLQ instead of being dropped.
+  # ---------------------------------------------------------------------------
+  FulfillmentSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref FanoutTopic
+      Protocol: sqs
+      Endpoint: !GetAtt FulfillmentQueue.Arn
+      RawMessageDelivery: true
+      FilterPolicyScope: MessageBody
+      FilterPolicy:
+        detail-type: [OrderPlaced]
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FulfillmentDeadLetterQueue.Arn
+  NotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref FanoutTopic
+      Protocol: sqs
+      Endpoint: !GetAtt NotificationsQueue.Arn
+      RawMessageDelivery: true
+      FilterPolicyScope: MessageBody
+      FilterPolicy:
+        detail-type: [OrderPlaced, PaymentFailed]
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationsDeadLetterQueue.Arn
+  FraudReviewSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref FanoutTopic
+      Protocol: sqs
+      Endpoint: !GetAtt FraudReviewQueue.Arn
+      RawMessageDelivery: true
+      FilterPolicyScope: MessageBody
+      # Only high-value orders are worth a fraud review: numeric matching on a nested body field.
+      FilterPolicy:
+        detail-type: [OrderPlaced]
+        detail:
+          data:
+            total:
+              - numeric: ['>=', 500]
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FraudReviewDeadLetterQueue.Arn
+
+  # ---------------------------------------------------------------------------
+  # IAM: one role per function, scoped to the queue it reads, the table it claims in and the key.
+  # The event source mapping polls SQS with the *function's* role, so the role needs the receive /
+  # delete / visibility permissions, plus kms:Decrypt through SQS for the encrypted queue.
+  # ---------------------------------------------------------------------------
+  FulfillmentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-fulfillment-consumer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: fulfillment-consumer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt FulfillmentLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: PollQueue
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource: !GetAtt FulfillmentQueue.Arn
+              - Sid: ClaimEvents
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !GetAtt IdempotencyTable.Arn
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  NotificationsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-notifications-consumer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: notifications-consumer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt NotificationsLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'
+              - Sid: PollQueue
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource: !GetAtt NotificationsQueue.Arn
+              - Sid: ClaimEvents
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !GetAtt IdempotencyTable.Arn
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Fulfillment consumer: the reference idempotent consumer. Claim the eventId with a conditional
+  # write, do the work, and if the work fails release the claim so the retry is not mistaken for a
+  # duplicate. Records that fail are reported individually (ReportBatchItemFailures) so the rest of
+  # the batch is deleted from the queue and only the bad ones come back.
+  # ---------------------------------------------------------------------------
+  FulfillmentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-fulfillment-consumer'
+      Description: Idempotent OrderPlaced consumer (reserve stock, create shipment) - app-patterns-on-aws 06
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30                      # queue visibility timeout is 6x this value
+      Role: !GetAtt FulfillmentRole.Arn
+      TracingConfig: { Mode: Active }
+      # Text format on purpose: the function prints CloudWatch Embedded Metric Format lines, which
+      # must reach the log group unwrapped to become metrics.
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref FulfillmentLogGroup
+      Environment:
+        Variables:
+          CONSUMER_NAME: fulfillment
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+          IDEMPOTENCY_TTL_DAYS: !Ref IdempotencyTtlDays
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+      Code:
+        ZipFile: |
+          import json, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          TABLE = boto3.resource("dynamodb").Table(os.environ["IDEMPOTENCY_TABLE"])
+          TTL = int(os.environ.get("IDEMPOTENCY_TTL_DAYS", "7")) * 86400
+          NAME, NAMESPACE = os.environ["CONSUMER_NAME"], os.environ["METRIC_NAMESPACE"]
+
+
+          def claim(key):
+              """First writer wins. A duplicate delivery (SNS/SQS at-least-once, Lambda retry, replay) fails the condition."""
+              now = int(time.time())
+              try:
+                  TABLE.put_item(Item={"idempotencyKey": key, "consumer": NAME, "processedAt": now, "expiresAt": now + TTL},
+                                 ConditionExpression="attribute_not_exists(idempotencyKey)")
+                  return True
+              except ClientError as e:
+                  if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                      return False
+                  raise
+
+
+          def fulfil(evt):
+              meta, data = evt["detail"]["metadata"], evt["detail"]["data"]
+              # Business logic goes here: reserve stock, create the shipment, call the WMS...
+              print(json.dumps({"event": "fulfilled", "orderId": data["orderId"], "total": data.get("total"),
+                                "items": len(data.get("items", [])), "correlationId": meta["correlationId"],
+                                "replay": evt.get("replay-name")}))
+
+
+          def handler(event, context):
+              failures, done, dupes = [], 0, 0
+              for rec in event["Records"]:
+                  try:
+                      evt = json.loads(rec["body"])                      # raw delivery: the body is the EventBridge event
+                      key = f"{NAME}#{evt['detail']['metadata']['eventId']}"
+                      if not claim(key):
+                          dupes += 1
+                          continue
+                      try:
+                          fulfil(evt)
+                          done += 1
+                      except Exception:
+                          TABLE.delete_item(Key={"idempotencyKey": key})   # release the claim so the retry can run
+                          raise
+                  except Exception as e:
+                      print(json.dumps({"event": "record_failed", "messageId": rec["messageId"], "error": str(e),
+                                        "receiveCount": rec["attributes"].get("ApproximateReceiveCount")}))
+                      failures.append({"itemIdentifier": rec["messageId"]})
+              # Embedded Metric Format: one log line becomes three custom metrics, no API call needed.
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [
+                                    {"Namespace": NAMESPACE, "Dimensions": [["Consumer"]],
+                                     "Metrics": [{"Name": "EventsProcessed", "Unit": "Count"},
+                                                 {"Name": "DuplicatesSkipped", "Unit": "Count"},
+                                                 {"Name": "EventsFailed", "Unit": "Count"}]}]},
+                                "Consumer": NAME, "EventsProcessed": done, "DuplicatesSkipped": dupes,
+                                "EventsFailed": len(failures), "requestId": context.aws_request_id}))
+              return {"batchItemFailures": failures}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  FulfillmentEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt FulfillmentQueue.Arn
+      FunctionName: !Ref FulfillmentFunction
+      Enabled: true
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5      # wait up to 5 s to fill a batch: fewer, larger invocations
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  # ---------------------------------------------------------------------------
+  # Notifications consumer: e-mail / SMS. Same idempotency, plus a concurrency cap so the fan-out
+  # never floods the messaging provider (MaximumConcurrency on the event source), and the
+  # failure-injection hook the Validation section uses (customerId "cust-poison").
+  # ---------------------------------------------------------------------------
+  NotificationsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-notifications-consumer'
+      Description: Customer notifications consumer (OrderPlaced, PaymentFailed) - app-patterns-on-aws 06
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt NotificationsRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref NotificationsLogGroup
+      Environment:
+        Variables:
+          CONSUMER_NAME: notifications
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+          IDEMPOTENCY_TTL_DAYS: !Ref IdempotencyTtlDays
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}'
+          POISON_CUSTOMER: cust-poison
+      Code:
+        ZipFile: |
+          import json, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          TABLE = boto3.resource("dynamodb").Table(os.environ["IDEMPOTENCY_TABLE"])
+          TTL = int(os.environ.get("IDEMPOTENCY_TTL_DAYS", "7")) * 86400
+          NAME, NAMESPACE = os.environ["CONSUMER_NAME"], os.environ["METRIC_NAMESPACE"]
+          POISON = os.environ.get("POISON_CUSTOMER", "cust-poison")
+          TEMPLATES = {"OrderPlaced": "Thanks for your order {orderId} ({total} {currency})",
+                       "PaymentFailed": "Payment for order {orderId} failed ({reason}), please update your card"}
+
+
+          def claim(key):
+              now = int(time.time())
+              try:
+                  TABLE.put_item(Item={"idempotencyKey": key, "consumer": NAME, "processedAt": now, "expiresAt": now + TTL},
+                                 ConditionExpression="attribute_not_exists(idempotencyKey)")
+                  return True
+              except ClientError as e:
+                  if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                      return False
+                  raise
+
+
+          def notify(evt):
+              data = evt["detail"]["data"]
+              if data.get("reason") == "user_cancelled":
+                  return                                        # the customer cancelled: nothing to tell them
+              if data.get("customerId") == POISON:
+                  # Simulates a permanently failing message. SQS redelivers it maxReceiveCount times,
+                  # then parks it in the DLQ, and the DLQ alarm fires. See README, Validation.
+                  raise RuntimeError("downstream provider rejected the message")
+              text = TEMPLATES.get(evt["detail-type"], "Update on order {orderId}").format(**{**{"reason": "-"}, **data})
+              # A real consumer calls SES / SNS SMS / a push provider here.
+              print(json.dumps({"event": "notified", "customerId": data["customerId"], "type": evt["detail-type"], "text": text}))
+
+
+          def handler(event, context):
+              failures, done, dupes = [], 0, 0
+              for rec in event["Records"]:
+                  try:
+                      evt = json.loads(rec["body"])
+                      key = f"{NAME}#{evt['detail']['metadata']['eventId']}"
+                      if not claim(key):
+                          dupes += 1
+                          continue
+                      try:
+                          notify(evt)
+                          done += 1
+                      except Exception:
+                          TABLE.delete_item(Key={"idempotencyKey": key})
+                          raise
+                  except Exception as e:
+                      print(json.dumps({"event": "record_failed", "messageId": rec["messageId"], "error": str(e),
+                                        "receiveCount": rec["attributes"].get("ApproximateReceiveCount")}))
+                      failures.append({"itemIdentifier": rec["messageId"]})
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [
+                                    {"Namespace": NAMESPACE, "Dimensions": [["Consumer"]],
+                                     "Metrics": [{"Name": "EventsProcessed", "Unit": "Count"},
+                                                 {"Name": "DuplicatesSkipped", "Unit": "Count"},
+                                                 {"Name": "EventsFailed", "Unit": "Count"}]}]},
+                                "Consumer": NAME, "EventsProcessed": done, "DuplicatesSkipped": dupes,
+                                "EventsFailed": len(failures), "requestId": context.aws_request_id}))
+              return {"batchItemFailures": failures}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  NotificationsEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt NotificationsQueue.Arn
+      FunctionName: !Ref NotificationsFunction
+      Enabled: true
+      BatchSize: 5
+      MaximumBatchingWindowInSeconds: 0      # deliver as soon as messages arrive: notifications are latency-sensitive
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      # Caps the number of concurrent invocations the poller may start. Unlike reserved concurrency
+      # it never throttles (and never redelivers) messages: the poller simply waits.
+      ScalingConfig:
+        MaximumConcurrency: !Ref NotificationsMaxConcurrency
+
+  # ---------------------------------------------------------------------------
+  # Risk scorer: the *enrichment* step of the EventBridge Pipe. Pipes hands it the whole SQS batch
+  # as a JSON array and publishes each element of the array it returns as a separate event on the
+  # bus (OrderRiskScored). No queue polling, no PutEvents call, no boilerplate in the code.
+  # ---------------------------------------------------------------------------
+  RiskScorerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-risk-scorer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: risk-scorer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt RiskScorerLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  RiskScorerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-risk-scorer'
+      Description: Pipe enrichment - scores high-value orders and emits OrderRiskScored - app-patterns-on-aws 06
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 15                      # fraud-review queue visibility timeout is 6x this value
+      Role: !GetAtt RiskScorerRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref RiskScorerLogGroup
+      Code:
+        ZipFile: |
+          import json, logging, time, uuid
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          LOW_RISK_COUNTRIES = {"US", "GB", "DE", "FR"}
+
+
+          def score(data):
+              """Toy risk model. A real one calls a fraud service or a SageMaker endpoint here."""
+              total = float(data.get("total", 0))
+              s = 40 if total >= 2000 else 25 if total >= 1000 else 10
+              s += 20 if data.get("channel") == "web" else 5
+              s += 15 if data.get("country") not in LOW_RISK_COUNTRIES else 0
+              s += 15 if sum(int(i.get("qty", 1)) for i in data.get("items", [])) > 5 else 0
+              return s
+
+
+          def handler(event, context):
+              out = []
+              for rec in event:                       # Pipes delivers the SQS batch as a JSON array
+                  evt = json.loads(rec["body"])
+                  meta, data = evt["detail"]["metadata"], evt["detail"]["data"]
+                  s = score(data)
+                  level = "high" if s >= 60 else "medium" if s >= 35 else "low"
+                  # New event, same envelope. correlationId ties it to the checkout; causationId says
+                  # which event produced it (the original OrderPlaced).
+                  out.append({"metadata": {"eventId": str(uuid.uuid4()), "eventVersion": "1",
+                                           "correlationId": meta["correlationId"], "causationId": meta["eventId"],
+                                           "producer": "fraud-service",
+                                           "occurredAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                              "data": {"orderId": data["orderId"], "customerId": data["customerId"],
+                                       "total": data["total"], "riskScore": s, "riskLevel": level}})
+                  log.info(json.dumps({"event": "scored", "orderId": data["orderId"], "riskScore": s, "riskLevel": level}))
+              return out                              # one OrderRiskScored event per element
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 06-event-driven-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Pipes uses one execution role for all three stages: read the source, invoke the enrichment,
+  # publish to the target.
+  PipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-fraud-review-pipe'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pipes.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: fraud-review-pipe
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSource
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt FraudReviewQueue.Arn
+              - Sid: DecryptSourceViaSqs
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'sqs.${AWS::Region}.amazonaws.com'
+              - Sid: InvokeEnrichment
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt RiskScorerFunction.Arn
+              - Sid: PublishTarget
+                Effect: Allow
+                Action: events:PutEvents
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusArn'
+              - Sid: WriteExecutionLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt PipeLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  FraudReviewPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-fraud-review-enrich'
+      Description: High-value orders -> risk scorer -> OrderRiskScored events on the domain bus
+      RoleArn: !GetAtt PipeRole.Arn
+      DesiredState: RUNNING
+      Source: !GetAtt FraudReviewQueue.Arn
+      SourceParameters:
+        SqsQueueParameters:
+          BatchSize: 10                     # matches the PutEvents batch limit of the target
+          MaximumBatchingWindowInSeconds: 5
+      Enrichment: !GetAtt RiskScorerFunction.Arn
+      Target:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusArn'
+      TargetParameters:
+        EventBridgeEventBusParameters:
+          Source: com.example.fraud
+          DetailType: OrderRiskScored
+      # Execution logs: ERROR only in prod (payloads may contain customer data), everything in dev.
+      LogConfiguration:
+        Level: !If [IsProd, ERROR, INFO]
+        IncludeExecutionData: !If [IsProd, !Ref AWS::NoValue, [ALL]]
+        CloudwatchLogsLogDestination:
+          LogGroupArn: !GetAtt PipeLogGroup.Arn
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 06-event-driven-architecture
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Rules. A rule is a filter (event pattern) plus up to 5 targets. Patterns match on the envelope
+  # and on the detail: exact values, prefixes, numeric ranges, anything-but, exists. Content
+  # filtering here means consumers never receive - and never pay for - events they do not want.
+  # ---------------------------------------------------------------------------
+  DomainEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-domain-events-to-sns'
+      Description: Orders and payments events with a positive amount, fanned out through SNS
+      EventBusName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      State: ENABLED
+      EventPattern:
+        source: [com.example.orders, com.example.payments]
+        detail-type: [OrderPlaced, PaymentFailed, OrderCancelled]
+        detail:
+          metadata:
+            eventVersion: ['1']                       # consumers below understand v1 only
+          data:
+            orderId:
+              - prefix: ord-                          # prefix matching
+            customerId:
+              - anything-but: { prefix: test- }       # synthetic test traffic never reaches real consumers
+      Targets:
+        - Id: fanout-topic
+          Arn: !Ref FanoutTopic
+          # EventBridge retries a failed delivery with exponential back-off for up to 24 h by
+          # default. One hour and ~10 attempts is plenty for a topic; after that the event is
+          # parked in the shared DLQ with the error code attached.
+          RetryPolicy:
+            MaximumRetryAttempts: 10
+            MaximumEventAgeInSeconds: 3600
+          DeadLetterConfig:
+            Arn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RuleDlqArn'
+
+  # Every application event, unfiltered, into CloudWatch Logs. Invaluable while developing
+  # ("did my event even reach the bus?") and for Logs Insights queries by correlationId.
+  AuditRule:
+    Type: AWS::Events::Rule
+    DependsOn: AuditLogResourcePolicy
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-audit-to-logs'
+      Description: Copies every com.example.* event to CloudWatch Logs
+      EventBusName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      State: ENABLED
+      EventPattern:
+        source:
+          - prefix: com.example.
+      Targets:
+        - Id: audit-log-group
+          # The log group ARN without the trailing ":*" that Fn::GetAtt returns.
+          Arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AuditLogGroup}'
+          RetryPolicy:
+            MaximumRetryAttempts: 4
+            MaximumEventAgeInSeconds: 600
+          DeadLetterConfig:
+            Arn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RuleDlqArn'
+
+  # ---------------------------------------------------------------------------
+  # API destination (optional): EventBridge calls an external HTTPS endpoint directly - no Lambda
+  # to write, retries and rate limiting included. The connection holds the credential (EventBridge
+  # stores it in a Secrets Manager secret it manages); the API destination is the endpoint; the
+  # rule's IAM role is allowed to invoke exactly that destination.
+  # ---------------------------------------------------------------------------
+  WebhookApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasWebhook
+    Properties:
+      Name: !Sub '${ProjectName}/${Environment}/webhook-api-key'
+      Description: API key EventBridge presents (x-api-key) to the fraud webhook; configure the receiver with this value
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  WebhookConnection:
+    Type: AWS::Events::Connection
+    Condition: HasWebhook
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-fraud-webhook'
+      Description: API-key authentication for the fraud webhook
+      AuthorizationType: API_KEY
+      AuthParameters:
+        ApiKeyAuthParameters:
+          ApiKeyName: x-api-key
+          ApiKeyValue: !Sub '{{resolve:secretsmanager:${WebhookApiKeySecret}:SecretString}}'
+        InvocationHttpParameters:
+          HeaderParameters:
+            - Key: Content-Type
+              Value: application/json
+              IsValueSecret: false
+            - Key: X-Event-Bus
+              Value: !Sub '${ProjectName}-${Environment}-domain-events'
+              IsValueSecret: false
+
+  WebhookApiDestination:
+    Type: AWS::Events::ApiDestination
+    Condition: HasWebhook
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-fraud-webhook'
+      Description: External fraud case-management webhook
+      ConnectionArn: !GetAtt WebhookConnection.Arn
+      InvocationEndpoint: !Ref WebhookUrl
+      HttpMethod: POST
+      InvocationRateLimitPerSecond: 10   # EventBridge queues and retries above this rate, the endpoint never sees a burst
+
+  WebhookInvokeRole:
+    Type: AWS::IAM::Role
+    Condition: HasWebhook
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-fraud-webhook-rule'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke-api-destination
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: events:InvokeApiDestination
+                Resource: !GetAtt WebhookApiDestination.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  HighRiskOrderRule:
+    Type: AWS::Events::Rule
+    Condition: HasWebhook
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-high-risk-to-webhook'
+      Description: OrderRiskScored events with riskLevel high are pushed to the external fraud webhook
+      EventBusName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+      State: ENABLED
+      EventPattern:
+        source: [com.example.fraud]
+        detail-type: [OrderRiskScored]
+        detail:
+          data:
+            riskScore:
+              - numeric: ['>=', 60]                   # numeric matching; equivalent to riskLevel: [high]
+      Targets:
+        - Id: fraud-webhook
+          Arn: !GetAtt WebhookApiDestination.Arn
+          RoleArn: !GetAtt WebhookInvokeRole.Arn
+          # Send the partner a compact payload instead of the whole envelope.
+          InputTransformer:
+            InputPathsMap:
+              orderId: $.detail.data.orderId
+              customerId: $.detail.data.customerId
+              score: $.detail.data.riskScore
+              correlationId: $.detail.metadata.correlationId
+              occurredAt: $.detail.metadata.occurredAt
+            InputTemplate: '{"orderId": <orderId>, "customerId": <customerId>, "riskScore": <score>, "correlationId": <correlationId>, "occurredAt": <occurredAt>}'
+          # Webhooks go down. Keep trying for an hour, then park the event in the DLQ for re-delivery.
+          RetryPolicy:
+            MaximumRetryAttempts: 8
+            MaximumEventAgeInSeconds: 3600
+          DeadLetterConfig:
+            Arn:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RuleDlqArn'
+
+Outputs:
+  FanoutTopicArn:
+    Value: !Ref FanoutTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FanoutTopicArn'
+  FanoutTopicName:
+    Value: !GetAtt FanoutTopic.TopicName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FanoutTopicName'
+  FulfillmentQueueName:
+    Value: !GetAtt FulfillmentQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FulfillmentQueueName'
+  FulfillmentQueueUrl:
+    Value: !Ref FulfillmentQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FulfillmentQueueUrl'
+  FulfillmentDlqName:
+    Value: !GetAtt FulfillmentDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FulfillmentDlqName'
+  FulfillmentDlqUrl:
+    Value: !Ref FulfillmentDeadLetterQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FulfillmentDlqUrl'
+  NotificationsQueueName:
+    Value: !GetAtt NotificationsQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NotificationsQueueName'
+  NotificationsQueueUrl:
+    Value: !Ref NotificationsQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NotificationsQueueUrl'
+  NotificationsDlqName:
+    Value: !GetAtt NotificationsDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NotificationsDlqName'
+  NotificationsDlqUrl:
+    Value: !Ref NotificationsDeadLetterQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NotificationsDlqUrl'
+  FraudReviewQueueName:
+    Value: !GetAtt FraudReviewQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FraudReviewQueueName'
+  FraudReviewDlqName:
+    Value: !GetAtt FraudReviewDeadLetterQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FraudReviewDlqName'
+  FulfillmentFunctionName:
+    Value: !Ref FulfillmentFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FulfillmentFunctionName'
+  NotificationsFunctionName:
+    Value: !Ref NotificationsFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NotificationsFunctionName'
+  RiskScorerFunctionName:
+    Value: !Ref RiskScorerFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RiskScorerFunctionName'
+  FraudReviewPipeName:
+    Value: !Ref FraudReviewPipe
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FraudReviewPipeName'
+  IdempotencyTableName:
+    Value: !Ref IdempotencyTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-IdempotencyTableName'
+  DomainEventsRuleName:
+    Description: Rule name (dimension for AWS/Events metrics)
+    Value: !Ref DomainEventsRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DomainEventsRuleName'
+  AuditRuleName:
+    Value: !Ref AuditRule
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AuditRuleName'
+  AuditLogGroupName:
+    Description: Tail this to watch events flow (aws logs tail <name> --follow)
+    Value: !Ref AuditLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AuditLogGroupName'
+  HighRiskOrderRuleName:
+    Description: Webhook rule name, or none when WebhookUrl is empty
+    Value: !If [HasWebhook, !Ref HighRiskOrderRule, none]
+  WebhookApiKeySecretArn:
+    Description: Read with aws secretsmanager get-secret-value and configure the webhook receiver with it
+    Value: !If [HasWebhook, !Ref WebhookApiKeySecret, none]

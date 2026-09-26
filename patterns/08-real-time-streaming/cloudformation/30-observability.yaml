@@ -1,0 +1,534 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 08 Real-time streaming | Layer 30 - observability.
+  CloudWatch alarms for every hop of the pipeline (producer, stream, enhanced fan-out consumer,
+  on-failure queue, Firehose delivery), "silence is failure" alarms for environments that expect
+  continuous traffic, a composite "streaming unhealthy" alarm to page on, and a dashboard that
+  tells the story of an event from ingest to S3.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [IteratorAgeThresholdMs, DataFreshnessThresholdSeconds]
+      - Label: { default: Traffic expectations }
+        Parameters: [ExpectContinuousTraffic]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  IteratorAgeThresholdMs:
+    Type: Number
+    Default: 60000
+    MinValue: 1000
+    Description: >-
+      Consumer lag (milliseconds) above which the lag alarms fire. Applies to the shared-throughput
+      iterator age, the enhanced fan-out MillisBehindLatest and the Lambda IteratorAge metric.
+      Keep it well below the stream retention, otherwise records expire before they are read.
+  DataFreshnessThresholdSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    Description: >-
+      Age (seconds) of the oldest record inside Firehose not yet delivered to S3 above which the
+      freshness alarm fires. Must be larger than the Firehose buffer interval of layer 20, or the
+      alarm fires during normal buffering.
+  ExpectContinuousTraffic:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      When true, the absence of records for 15 minutes is treated as a failure (the scheduled
+      producer of layer 10 should never stop). Set to false when the producer is disabled or the
+      workload is bursty by nature.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  ExpectTraffic: !Equals [!Ref ExpectContinuousTraffic, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Stream (Kinesis Data Streams) alarms
+  # ---------------------------------------------------------------------------
+  # GetRecords.IteratorAgeMilliseconds is the age of the last record returned to a
+  # shared-throughput (GetRecords) reader. In this pattern the only GetRecords reader is the
+  # Firehose delivery stream of layer 20, so a growing iterator age means Firehose is falling
+  # behind the producer. If it approaches the retention period, records expire unread.
+  StreamIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-stream-iterator-age'
+      AlarmDescription: Shared-throughput readers (Firehose) are falling behind the head of the stream; records may expire unread
+      Namespace: AWS/Kinesis
+      MetricName: GetRecords.IteratorAgeMilliseconds
+      Dimensions:
+        - Name: StreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref IteratorAgeThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # SubscribeToShardEvent.MillisBehindLatest is the enhanced fan-out equivalent of iterator age,
+  # reported per registered consumer (dimension ConsumerName). It measures how far the Lambda
+  # consumer of layer 10 is behind the tip of each shard: growing values mean the function is too
+  # slow for the incoming rate (raise ParallelizationFactor, reduce batch processing time or add
+  # shards) or is failing and retrying the same batch.
+  EfoConsumerLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-efo-consumer-lag'
+      AlarmDescription: Enhanced fan-out consumer (Lambda) is falling behind the tip of the stream
+      Namespace: AWS/Kinesis
+      MetricName: SubscribeToShardEvent.MillisBehindLatest
+      Dimensions:
+        - Name: StreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+        - Name: ConsumerName
+          Value: !Sub '${ProjectName}-${Environment}-analytics'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref IteratorAgeThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # WriteProvisionedThroughputExceeded counts records rejected because a shard received more than
+  # 1 MB/s or 1,000 records/s. In PROVISIONED mode (prod) it means the stream is under-provisioned
+  # or one partition key is hot; in ON_DEMAND mode (dev) the stream scales itself, so throttling
+  # points at a hot partition key, since a single shard never grows beyond its per-shard limit.
+  StreamWriteThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-stream-write-throttled'
+      AlarmDescription: !If
+        - IsProd
+        - Producers are throttled on a PROVISIONED stream - add shards (UpdateShardCount) or fix a hot partition key
+        - Producers are throttled on an ON_DEMAND stream - a partition key is hot (on-demand scales shards, not a single hot shard)
+      Namespace: AWS/Kinesis
+      MetricName: WriteProvisionedThroughputExceeded
+      Dimensions:
+        - Name: StreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ReadProvisionedThroughputExceeded counts GetRecords calls throttled because shared-throughput
+  # readers pulled more than 2 MB/s or 5 GetRecords/s from a shard. Enhanced fan-out consumers are
+  # not affected (they get a dedicated 2 MB/s per shard), so this fires when Firehose plus any ad-hoc
+  # reader (CLI, KCL debugging) compete for the shared pipe. Register more EFO consumers or add shards.
+  StreamReadThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-stream-read-throttled'
+      AlarmDescription: Shared-throughput readers are throttled (too many GetRecords readers per shard or under-provisioned stream)
+      Namespace: AWS/Kinesis
+      MetricName: ReadProvisionedThroughputExceeded
+      Dimensions:
+        - Name: StreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # PutRecords.FailedRecords counts records inside PutRecords batches that the stream rejected
+  # (throttling or internal errors). A PutRecords call returns 200 even when some records fail, so
+  # a producer that does not retry the failed subset silently loses data. Sustained failures mean
+  # data loss unless the producer's retry logic (layer 10) is absorbing them.
+  PutRecordsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-stream-put-failed-records'
+      AlarmDescription: Records inside PutRecords batches are being rejected by the stream - potential data loss at ingest
+      Namespace: AWS/Kinesis
+      MetricName: PutRecords.FailedRecords
+      Dimensions:
+        - Name: StreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Processing (Lambda) alarms
+  # ---------------------------------------------------------------------------
+  # The producer runs on a schedule; errors mean no synthetic traffic reaches the stream (bad
+  # credentials/KMS grant, throttled PutRecords that exhausted retries, code bug).
+  ProducerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-producer-errors'
+      AlarmDescription: Scheduled producer function is failing - no new events are reaching the stream
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProducerFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # Consumer errors block the shard: the event source mapping retries the same batch (bisecting
+  # it) until MaximumRetryAttempts, then ships the batch metadata to the on-failure queue. While
+  # this happens the shard's iterator age grows, so errors and lag usually alarm together.
+  ConsumerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-consumer-errors'
+      AlarmDescription: Stream consumer function is failing - batches are retried, the shard stalls and poison records end in the failure queue
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # AWS/Lambda IteratorAge is emitted by the event source mapping: age of the last record in each
+  # batch when the function is invoked. Unlike the Kinesis-side metrics it also covers time spent
+  # queued inside the poller, so it is the most honest end-to-end lag figure for the consumer.
+  ConsumerIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-consumer-iterator-age'
+      AlarmDescription: Lambda event source mapping is delivering old records - consumer throughput is below the incoming rate
+      Namespace: AWS/Lambda
+      MetricName: IteratorAge
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFunctionName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref IteratorAgeThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # On-failure queue alarm
+  # ---------------------------------------------------------------------------
+  # Every message in the failure queue is the metadata (shard, sequence-number range) of a batch
+  # the consumer could not process after all retries: a poison record or a persistent dependency
+  # failure. Nothing drains this queue automatically; a human (or a replay tool) must look at it,
+  # which is why any visible message alarms immediately and the alarm sits in the composite.
+  FailureQueueNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-consumer-failure-queue-not-empty'
+      AlarmDescription: Consumer failure queue has messages - batches were skipped after exhausting retries and need manual replay
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Delivery (Firehose to S3) alarms
+  # ---------------------------------------------------------------------------
+  # DeliveryToS3.Success is 1 for a successful PutObject and 0 for a failed one; the Average over
+  # a period is therefore the delivery success ratio. Anything below 1 means Firehose is retrying
+  # (bucket policy or KMS grant broken, bucket deleted, Glue schema conversion failing). Firehose
+  # keeps retrying for up to 24 h, after which data is lost.
+  FirehoseDeliveryFailingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-delivery-failing'
+      AlarmDescription: Firehose cannot write to the landing bucket (permissions, KMS, bucket or format conversion) - data retained for 24 h then lost
+      Namespace: AWS/Firehose
+      MetricName: DeliveryToS3.Success
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirehoseDeliveryStreamName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # DeliveryToS3.DataFreshness is the age of the oldest record inside Firehose that has not yet
+  # landed in S3. In steady state it hovers around the buffer interval; a climbing value means
+  # delivery is slower than ingest (S3 throttling, retries) and the Athena tables are going stale.
+  FirehoseDataFreshnessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-data-freshness'
+      AlarmDescription: Oldest record not yet delivered to S3 is older than the freshness threshold - analytics data is going stale
+      Namespace: AWS/Firehose
+      MetricName: DeliveryToS3.DataFreshness
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirehoseDeliveryStreamName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref DataFreshnessThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ThrottledRecords counts records Firehose could not read from the Kinesis source because
+  # GetRecords was throttled (it shares the 2 MB/s per shard with any other shared-throughput
+  # reader). Pair it with the stream read-throttled alarm: same root cause, seen from the other side.
+  FirehoseThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-throttled'
+      AlarmDescription: Firehose is throttled reading the Kinesis source - shared read throughput is exhausted
+      Namespace: AWS/Firehose
+      MetricName: ThrottledRecords
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirehoseDeliveryStreamName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # "Silence is failure" alarms (only when continuous traffic is expected)
+  # ---------------------------------------------------------------------------
+  # Error alarms cannot see a pipeline that simply stopped: a disabled schedule, a producer that
+  # exits early, a consumer whose event source mapping was disabled. These two alarms treat missing
+  # data as breaching so that 15 minutes of silence pages, at the stream and at the consumer.
+  NoIncomingRecordsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ExpectTraffic
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-stream-no-incoming-records'
+      AlarmDescription: No records reached the stream in 15 minutes - producer stopped, schedule disabled or credentials broken
+      Namespace: AWS/Kinesis
+      MetricName: IncomingRecords
+      Dimensions:
+        - Name: StreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # EventsProcessed is the EMF business metric the consumer emits per tumbling window. Records
+  # can be flowing into the stream while nobody processes them (event source mapping disabled,
+  # function reserved concurrency set to 0): this alarm catches exactly that gap.
+  NoEventsProcessedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ExpectTraffic
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-consumer-no-events-processed'
+      AlarmDescription: Consumer processed no events in 15 minutes while traffic is expected - event source mapping disabled or consumer stalled
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: EventsProcessed
+      Dimensions:
+        - Name: Service
+          Value: stream-consumer
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on. Individual alarms explain *why*; this one says *whether* data is at risk:
+  # readers falling behind, consumer failing, poison batches parked, S3 delivery broken, or
+  # records rejected at ingest.
+  # ---------------------------------------------------------------------------
+  StreamingUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-STREAMING-UNHEALTHY'
+      AlarmDescription: Data is at risk somewhere in the pipeline (lag, consumer errors, failure queue, S3 delivery or ingest rejections)
+      AlarmRule: !Sub >-
+        ALARM("${StreamIteratorAgeAlarm}") OR ALARM("${ConsumerErrorsAlarm}") OR
+        ALARM("${FailureQueueNotEmptyAlarm}") OR ALARM("${FirehoseDeliveryFailingAlarm}") OR
+        ALARM("${PutRecordsFailedAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it top to bottom like an event - ingest, consume, deliver, failures.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-streaming'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - real-time streaming (${StreamMode} stream). Read top to bottom: ingest, consume, deliver, failures." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Ingest: incoming records / bytes", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Kinesis", "IncomingRecords", "StreamName", "${StreamName}" ],
+                               [ ".", "IncomingBytes", ".", ".", { "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Ingest: PutRecords successful calls vs failed records", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Kinesis", "PutRecords.FailedRecords", "StreamName", "${StreamName}" ],
+                               [ ".", "PutRecords.Success", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Ingest: write / read throughput exceeded", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/Kinesis", "WriteProvisionedThroughputExceeded", "StreamName", "${StreamName}" ],
+                               [ ".", "ReadProvisionedThroughputExceeded", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Consume: lag (ms) - iterator age (GetRecords) / EFO millis behind latest", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/Kinesis", "GetRecords.IteratorAgeMilliseconds", "StreamName", "${StreamName}" ],
+                               [ "AWS/Kinesis", "SubscribeToShardEvent.MillisBehindLatest", "StreamName", "${StreamName}", "ConsumerName", "${ProjectName}-${Environment}-analytics" ] ],
+                  "annotations": { "horizontal": [ { "label": "lag threshold", "value": ${IteratorAgeThresholdMs} } ] } } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Consume: Lambda invocations / errors / duration p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Invocations", "FunctionName", "${ConsumerFunctionName}", { "stat": "Sum" } ],
+                               [ ".", "Errors", ".", ".", { "stat": "Sum" } ],
+                               [ ".", "Duration", ".", ".", { "stat": "p99", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Consume: business metrics (EMF) - events / purchases / distinct users", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "EventsProcessed", "Service", "stream-consumer", { "stat": "Sum" } ],
+                               [ ".", "Purchases", ".", ".", { "stat": "Sum" } ],
+                               [ ".", "DistinctUsers", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Deliver: Firehose incoming records / bytes", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "IncomingRecords", "DeliveryStreamName", "${DeliveryStreamName}" ],
+                               [ ".", "IncomingBytes", ".", ".", { "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Deliver: S3 success ratio / data freshness (s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "DeliveryToS3.Success", "DeliveryStreamName", "${DeliveryStreamName}", { "stat": "Average" } ],
+                               [ ".", "DeliveryToS3.DataFreshness", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 1 } },
+                  "annotations": { "horizontal": [ { "label": "freshness threshold (s)", "value": ${DataFreshnessThresholdSeconds}, "yAxis": "right" } ] } } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Deliver: Firehose throttled records", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "ThrottledRecords", "DeliveryStreamName", "${DeliveryStreamName}" ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 24, "height": 6,
+                "properties": { "title": "Failures: consumer failure queue - messages waiting (each one is a batch that exhausted retries) / messages sent", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${FailureQueueName}", { "stat": "Maximum" } ],
+                               [ ".", "NumberOfMessagesSent", ".", ".", { "stat": "Sum" } ] ] } }
+            ]
+          }
+        - StreamName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-StreamName'
+          ConsumerFunctionName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFunctionName'
+          DeliveryStreamName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FirehoseDeliveryStreamName'
+          FailureQueueName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerFailureQueueName'
+          StreamMode: !If [IsProd, PROVISIONED, ON_DEMAND]
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref StreamingUnhealthyAlarm

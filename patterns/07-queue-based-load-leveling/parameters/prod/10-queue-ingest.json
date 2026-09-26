@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "EnableFifoVariant", "ParameterValue": "false" },
+  { "ParameterKey": "ApiThrottleRateLimit", "ParameterValue": "500" },
+  { "ParameterKey": "ApiThrottleBurstLimit", "ParameterValue": "1000" },
+  { "ParameterKey": "UsagePlanMonthlyQuota", "ParameterValue": "50000000" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "REPLACE-WITH-ONCALL-ALIAS@example.com" }
+]

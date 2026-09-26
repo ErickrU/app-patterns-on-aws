@@ -1,0 +1,414 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 04 Static website with CDN | Layer 10 - observability.
+  CloudFront additional metrics subscription, CloudWatch alarms on 5xx error rate, origin latency,
+  low cache hit rate, 4xx error rate and WAF blocks (CloudFront metrics live in us-east-1 with the
+  Region=Global dimension, so the alarms are created only there), an optional Synthetics canary
+  probing the site from outside, a composite alarm and a dashboard.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [ErrorRate5xxPercent, OriginLatencyP90Ms, CacheHitRateMinPercent]
+      - Label: { default: Canary }
+        Parameters: [EnableCanary, CanaryRuntimeVersion, CanarySchedule]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ErrorRate5xxPercent:
+    Type: Number
+    Default: 1
+    Description: Percentage of requests answered with 5xx that triggers the error alarm.
+  OriginLatencyP90Ms:
+    Type: Number
+    Default: 1000
+    Description: p90 origin latency (ms, cache misses only) above which the origin alarm fires. S3 normally answers in 20-100 ms.
+  CacheHitRateMinPercent:
+    Type: Number
+    Default: 80
+    Description: Cache hit rate below which the alarm fires (sustained 30 minutes). A static site should sit above 90%.
+  EnableCanary:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create a CloudWatch Synthetics canary that loads the home page from outside AWS (billed per run).
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-10.0
+    Description: >-
+      CloudWatch Synthetics runtime. Runtimes are deprecated periodically; check the current list at
+      https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Synthetics_Library.html
+  CanarySchedule:
+    Type: String
+    Default: rate(5 minutes)
+    Description: How often the canary runs.
+
+Conditions:
+  # Environment does not change the shape of this layer (thresholds are parameters), so there is no
+  # IsProd condition here; the prod parameter file tightens thresholds and enables the canary.
+  # CloudFront publishes its metrics to us-east-1 only; alarms on them must live there too.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+  CanaryEnabled: !Equals [!Ref EnableCanary, 'true']
+  CanaryInUsEast1: !And [!Condition CanaryEnabled, !Condition IsUsEast1]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Additional metrics: cache hit rate, origin latency and per-status-code error rates are not free;
+  # this subscription turns them on (billed as 8 custom metrics, ~USD 2.40/month).
+  # ---------------------------------------------------------------------------
+  AdditionalMetrics:
+    Type: AWS::CloudFront::MonitoringSubscription
+    Properties:
+      DistributionId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+      MonitoringSubscription:
+        RealtimeMetricsSubscriptionConfig:
+          RealtimeMetricsSubscriptionStatus: Enabled
+
+  # ---------------------------------------------------------------------------
+  # Alarms (us-east-1). Dimensions: DistributionId + Region=Global.
+  # ---------------------------------------------------------------------------
+  ErrorRate5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-site-5xx-rate'
+      AlarmDescription: CloudFront is returning 5xx to viewers - the S3 origin is failing or unreachable, or the bucket policy/OAC is broken. Check the origin group failover and the CloudFront logs.
+      Namespace: AWS/CloudFront
+      MetricName: 5xxErrorRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - { Name: Region, Value: Global }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref ErrorRate5xxPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ErrorRate4xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-site-4xx-rate'
+      AlarmDescription: More than 20% of requests are 4xx - broken links after a deploy, a missing 404.html/index.html, or a scanner. Not paging.
+      Namespace: AWS/CloudFront
+      MetricName: 4xxErrorRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - { Name: Region, Value: Global }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 20
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  OriginLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-site-origin-latency-p90'
+      AlarmDescription: Cache misses are slow - S3 is degraded, objects are huge, or the failover origin is being used. Only misses count, so a low hit rate amplifies this.
+      Namespace: AWS/CloudFront
+      MetricName: OriginLatency
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - { Name: Region, Value: Global }
+      ExtendedStatistic: p90
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref OriginLatencyP90Ms
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  CacheHitRateLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-site-cache-hit-rate-low'
+      AlarmDescription: Cache hit rate below target for 30 minutes - Cache-Control headers too short, query strings varying the key, or a deploy that invalidated everything. Costs origin requests and latency.
+      Namespace: AWS/CloudFront
+      MetricName: CacheHitRate
+      Dimensions:
+        - Name: DistributionId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+        - { Name: Region, Value: Global }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 6
+      DatapointsToAlarm: 6
+      Threshold: !Ref CacheHitRateMinPercent
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching   # no traffic, no data, no alarm
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # CloudFront-scope web ACL metrics also live in us-east-1 with Region=Global.
+  WafBlockedSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-site-waf-blocked-spike'
+      AlarmDescription: More than 1000 requests blocked by WAF in 5 minutes - review sampled requests and consider tightening the rate limit
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - Name: WebACL
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SiteWebAclName'
+        - { Name: Region, Value: Global }
+        - { Name: Rule, Value: ALL }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Optional canary: loads the home page in a headless browser from outside AWS every few minutes.
+  # ---------------------------------------------------------------------------
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Condition: CanaryEnabled
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-canary-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 31
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 04-static-website-cdn }
+  CanaryRole:
+    Type: AWS::IAM::Role
+    Condition: CanaryEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: canary-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets   # required by the Synthetics runtime; no resource-level scope exists
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': CloudWatchSynthetics }
+  HomePageCanary:
+    Type: AWS::Synthetics::Canary
+    Condition: CanaryEnabled
+    Properties:
+      # Canary names are limited to 21 characters: "app-patterns-staging" is 20.
+      Name: !Sub '${ProjectName}-${Environment}'
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/home'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref CanarySchedule
+      RunConfig:
+        TimeoutInSeconds: 60
+        EnvironmentVariables:
+          TARGET_URL:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SiteUrl'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          // Loads the home page in headless Chromium: DNS, TLS, CloudFront, the routing function
+          // and the origin are all exercised. Fails on non-2xx or a page load over 15 s.
+          exports.handler = async () => {
+            const url = process.env.TARGET_URL;
+            const page = await synthetics.getPage();
+            log.info(`Loading ${url}`);
+            const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+            if (!response || response.status() >= 400) {
+              throw new Error(`Home page returned ${response ? response.status() : 'no response'}`);
+            }
+            await synthetics.takeScreenshot('home', 'loaded');
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  CanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CanaryEnabled
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-site-canary-failed'
+      AlarmDescription: The home page is failing to load from outside AWS - users are affected
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref HomePageCanary
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on (us-east-1: the CloudFront alarms exist there).
+  # ---------------------------------------------------------------------------
+  SiteUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Condition: IsUsEast1
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SITE-UNHEALTHY'
+      AlarmDescription: Viewers are getting errors (5xx rate) or the canary cannot load the home page
+      AlarmRule: !If
+        - CanaryInUsEast1
+        - !Sub 'ALARM("${ErrorRate5xxAlarm}") OR ALARM("${CanaryFailedAlarm}")'
+        - !Sub 'ALARM("${ErrorRate5xxAlarm}")'
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 04-static-website-cdn }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Dashboard. Widgets can point at us-east-1 explicitly, so the dashboard works from any Region.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-static-site'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - static website with CDN. CloudFront metrics are global (us-east-1)." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Requests", "region": "us-east-1", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/CloudFront", "Requests", "DistributionId", "${DistributionId}", "Region", "Global" ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Error rates % (4xx / 5xx)", "region": "us-east-1", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "AWS/CloudFront", "4xxErrorRate", "DistributionId", "${DistributionId}", "Region", "Global" ],
+                               [ ".", "5xxErrorRate", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Cache hit rate %", "region": "us-east-1", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "AWS/CloudFront", "CacheHitRate", "DistributionId", "${DistributionId}", "Region", "Global" ] ],
+                  "yAxis": { "left": { "min": 0, "max": 100 } } } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Origin latency p50 / p90 (ms, misses only)", "region": "us-east-1", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/CloudFront", "OriginLatency", "DistributionId", "${DistributionId}", "Region", "Global", { "stat": "p50" } ],
+                               [ "...", { "stat": "p90" } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Bytes downloaded", "region": "us-east-1", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/CloudFront", "BytesDownloaded", "DistributionId", "${DistributionId}", "Region", "Global" ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "WAF allowed vs blocked (us-east-1 ACL)", "region": "us-east-1", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/WAFV2", "AllowedRequests", "WebACL", "${WebAclName}", "Region", "Global", "Rule", "ALL" ],
+                               [ ".", "BlockedRequests", ".", ".", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "S3 site bucket: requests and 4xx/5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/S3", "AllRequests", "BucketName", "${BucketName}", "FilterId", "EntireBucket" ],
+                               [ ".", "4xxErrors", ".", ".", ".", "." ],
+                               [ ".", "5xxErrors", ".", ".", ".", "." ] ] } },
+              { "type": "text", "x": 12, "y": 13, "width": 12, "height": 6,
+                "properties": { "markdown": "### Runbook\n* **5xx rate**: check the origin group (failover in use?), the bucket policy and OAC, then the CloudFront logs in `/${ProjectName}/${Environment}/static-site/cloudfront`.\n* **Low hit rate**: verify `Cache-Control` on uploaded objects and that hashed assets live under `/assets/` or `/static/`.\n* **Origin latency**: S3 slow or huge objects; enable Origin Shield if many edges miss on the same objects.\n* S3 request metrics need a bucket metrics configuration (`EntireBucket` filter) to appear." } }
+            ]
+          }
+        - DistributionId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DistributionId'
+          WebAclName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SiteWebAclName'
+          BucketName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SiteBucketName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call (created in us-east-1 only)
+    Value: !If [IsUsEast1, !Ref SiteUnhealthyAlarm, 'not created outside us-east-1']
+  CanaryName:
+    Value: !If [CanaryEnabled, !Ref HomePageCanary, none]

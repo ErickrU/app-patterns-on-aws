@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "StepErrorsPer5Minutes", "ParameterValue": "50" },
+  { "ParameterKey": "ProjectorIteratorAgeMs", "ParameterValue": "30000" },
+  { "ParameterKey": "ApiLatencyP99Ms", "ParameterValue": "1500" },
+  { "ParameterKey": "FailedOrdersPerHour", "ParameterValue": "100" }
+]

@@ -1,0 +1,549 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 10 Data lake and analytics | Layer 40 - observability.
+  Alarms across the pipeline: Firehose delivery failures, data freshness, throttling, format
+  conversion and partition-count errors; Glue job and crawler failures (EventBridge rules to the
+  alarm topic, failed-task metric); transform workflow failures, timeouts and missing runs;
+  scheduler dead letters; Athena daily scan budget and failed queries; Redshift Serverless RPU and
+  storage. A composite "lake pipeline unhealthy" alarm and a dashboard from ingest to query.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [DataFreshnessThresholdSeconds, AthenaDailyScanBudgetGb, AthenaFailedQueriesPerHour, RedshiftStorageGbThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DataFreshnessThresholdSeconds:
+    Type: Number
+    Default: 1800
+    Description: Oldest record still inside Firehose older than this (30 min) alarms. Buffering is 60-300 s, so this means delivery is stuck.
+  AthenaDailyScanBudgetGb:
+    Type: Number
+    Default: 1000
+    Description: Bytes scanned by successful Athena queries per day above which the cost alarm fires (1,000 GB = about USD 5).
+  AthenaFailedQueriesPerHour:
+    Type: Number
+    Default: 10
+    Description: Failed Athena queries per hour above which the alarm fires (typos happen; a spike means a broken table or permission).
+  RedshiftStorageGbThreshold:
+    Type: Number
+    Default: 1000
+    Description: Redshift managed storage (GB) above which the alarm fires - a reminder that the warehouse is duplicating the lake.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Ingest: Firehose. These five metrics cover "data is not arriving" (success, freshness),
+  # "producers are being rejected" (throttling) and "data is arriving but unusable" (conversion,
+  # partition explosion).
+  # ---------------------------------------------------------------------------
+  FirehoseDeliveryFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-delivery-failures'
+      AlarmDescription: Firehose could not write some buffers to the raw zone (bucket policy, KMS permission, role). Records are retried for 24 h, then lost.
+      Namespace: AWS/Firehose
+      MetricName: DeliveryToS3.Success
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FirehoseDataFreshnessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-data-freshness'
+      AlarmDescription: The oldest undelivered record is older than the threshold - delivery is stuck or the raw bucket is unreachable; dashboards are going stale.
+      Namespace: AWS/Firehose
+      MetricName: DeliveryToS3.DataFreshness
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref DataFreshnessThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FirehoseThrottledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-throttled'
+      AlarmDescription: Producers are hitting the stream's Direct PUT quota (records/s, MB/s). Batch with PutRecordBatch, or request a quota increase.
+      Namespace: AWS/Firehose
+      MetricName: ThrottledRecords
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FirehoseConversionFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-conversion-failed'
+      AlarmDescription: Records could not be converted to Parquet (not JSON, or a field does not match the raw table schema). They are in clickstream-errors/format-conversion-failed/.
+      Namespace: AWS/Firehose
+      MetricName: FailedConversion.Records
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FirehosePartitionCountExceededAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-firehose-partition-count-exceeded'
+      AlarmDescription: More than 500 distinct partition keys were active in one buffer window - usually garbage event_time values creating one partition per record. Check clickstream-errors/.
+      Namespace: AWS/Firehose
+      MetricName: PartitionCountExceeded
+      Dimensions:
+        - Name: DeliveryStreamName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Transform: Glue emits state-change events, not failure metrics, so EventBridge rules turn a
+  # failed job run or crawl into a readable notification. The failed-task metric catches partial
+  # failures inside a run that still completes.
+  # ---------------------------------------------------------------------------
+  GlueJobFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-glue-job-failed'
+      Description: Notify when the ETL job run fails, times out or errors
+      State: ENABLED
+      EventPattern:
+        source: [aws.glue]
+        detail-type: [Glue Job State Change]
+        detail:
+          jobName:
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EtlJobName'
+          state: [FAILED, TIMEOUT, ERROR]
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              jobName: $.detail.jobName
+              runId: $.detail.jobRunId
+              state: $.detail.state
+              message: $.detail.message
+              time: $.time
+            InputTemplate: '"Glue job <jobName> run <runId> ended in <state> at <time>: <message>. Logs: /aws-glue/jobs/error and the lake/etl log group."'
+
+  GlueCrawlerFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-glue-crawler-failed'
+      Description: Notify when the raw crawler fails
+      State: ENABLED
+      EventPattern:
+        source: [aws.glue]
+        detail-type: [Glue Crawler State Change]
+        detail:
+          crawlerName:
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CrawlerName'
+          state: [Failed]
+      Targets:
+        - Id: alarm-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              crawlerName: $.detail.crawlerName
+              message: $.detail.message
+              time: $.time
+            InputTemplate: '"Glue crawler <crawlerName> failed at <time>: <message>. Logs: /aws-glue/crawlers."'
+
+  GlueFailedTasksAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-glue-failed-tasks'
+      AlarmDescription: Spark tasks failed inside the ETL run (executor OOM, S3 throttling, a corrupt Parquet file). The run may still succeed after task retries; investigate before it does not.
+      Namespace: Glue
+      MetricName: glue.driver.aggregate.numFailedTasks
+      Dimensions:
+        - Name: JobName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EtlJobName'
+        - Name: JobRunId
+          Value: ALL
+        - Name: Type
+          Value: count
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  TransformFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lake-transform-failed'
+      AlarmDescription: The daily transform workflow failed (crawler or job). The notification carries the error; curated data is stale until it is re-run.
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransformStateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  TransformTimedOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lake-transform-timed-out'
+      AlarmDescription: The transform workflow exceeded its timeout - the crawler never became READY or the job ran far longer than usual (data volume jump, skew).
+      Namespace: AWS/States
+      MetricName: ExecutionsTimedOut
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransformStateMachineArn'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # "The daily transform did not run" (prod only: dev schedules are often paused).
+  TransformMissingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lake-transform-missing'
+      AlarmDescription: No transform execution started in the last 24 hours - schedule disabled, scheduler role broken or StartExecution failing (check the scheduler DLQ).
+      Namespace: AWS/States
+      MetricName: ExecutionsStarted
+      Dimensions:
+        - Name: StateMachineArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransformStateMachineArn'
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  SchedulerDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lake-scheduler-dlq-not-empty'
+      AlarmDescription: A scheduled transform start could not be delivered and sits in the dead-letter queue. Fix the cause and start the workflow by hand.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LakeSchedulerDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Query: cost and health of the two engines. Athena bills per byte scanned, so scanned bytes IS
+  # the cost metric; Redshift Serverless bills per RPU-second, so sustained capacity is.
+  # ---------------------------------------------------------------------------
+  AthenaScanBudgetAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-athena-daily-scan-budget'
+      AlarmDescription: Successful Athena queries scanned more than the daily budget. Look for queries without a partition filter, SELECT * over the curated table, or a dashboard refreshing too often.
+      Metrics:
+        - Id: bytes
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Athena
+              MetricName: ProcessedBytes
+              Dimensions:
+                - Name: WorkGroup
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AthenaWorkGroupName'
+                - Name: QueryState
+                  Value: SUCCEEDED
+                - Name: QueryType
+                  Value: DML
+            Period: 86400
+            Stat: Sum
+        - Id: gb
+          Expression: bytes / 1073741824
+          Label: GB scanned per day
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref AthenaDailyScanBudgetGb
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  AthenaFailedQueriesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-athena-failed-queries'
+      AlarmDescription: Many Athena queries are failing in the workgroup - a dropped table, a schema change, missing Lake Formation grants or the bytes-scanned cutoff being hit.
+      Namespace: AWS/Athena
+      MetricName: TotalExecutionTime
+      Dimensions:
+        - Name: WorkGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AthenaWorkGroupName'
+        - Name: QueryState
+          Value: FAILED
+        - Name: QueryType
+          Value: DML
+      Statistic: SampleCount   # one sample per failed query
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref AthenaFailedQueriesPerHour
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RedshiftCapacityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-redshift-capacity-high'
+      AlarmDescription: The workgroup has run near its RPU ceiling for 30 minutes - either a heavy query is pinned at MaxCapacity (cost) or the base capacity is too small for the concurrency (latency).
+      Namespace: AWS/Redshift-Serverless
+      MetricName: ComputeCapacity
+      Dimensions:
+        - Name: Workgroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RedshiftWorkgroupName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 6
+      # 75% of the MaxCapacity defaults in layer 30 (128 prod, 32 dev).
+      Threshold: !If [IsProd, 96, 24]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  RedshiftStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-redshift-storage-high'
+      AlarmDescription: Managed storage in the namespace crossed the threshold. Are you copying the whole lake into the warehouse? Keep history in S3 and query it with Spectrum.
+      # DataStorage is published in megabytes; metric math converts it so the threshold reads in GB.
+      # (Verify the unit in your Region with aws cloudwatch get-metric-statistics if in doubt.)
+      Metrics:
+        - Id: mb
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Redshift-Serverless
+              MetricName: DataStorage
+              Dimensions:
+                - Name: Namespace
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RedshiftNamespaceName'
+            Period: 3600
+            Stat: Maximum
+        - Id: gb
+          Expression: mb / 1024
+          Label: Managed storage (GB)
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref RedshiftStorageGbThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: "fresh data is not reaching the people who query it".
+  # ---------------------------------------------------------------------------
+  LakePipelineUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-LAKE-PIPELINE-UNHEALTHY'
+      AlarmDescription: Ingestion is failing or stale, or the daily transform failed or did not start
+      AlarmRule: !Sub >-
+        ALARM("${FirehoseDeliveryFailuresAlarm}") OR ALARM("${FirehoseDataFreshnessAlarm}") OR
+        ALARM("${FirehoseConversionFailedAlarm}") OR ALARM("${TransformFailedAlarm}") OR
+        ALARM("${TransformTimedOutAlarm}") OR ALARM("${SchedulerDlqAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it left to right like the data - ingest, transform, query.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-data-lake'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - data lake. Rows: ingest (Firehose), transform (workflow + Glue), query (Athena + Redshift Serverless)." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Firehose: records in / delivered", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "IncomingRecords", "DeliveryStreamName", "${Stream}" ],
+                               [ ".", "DeliveryToS3.Records", ".", "." ],
+                               [ ".", "FailedConversion.Records", ".", "." ],
+                               [ ".", "ThrottledRecords", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Firehose: incoming MB and data freshness (s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ { "expression": "m1 / 1048576", "label": "incoming MB", "id": "e1" } ],
+                               [ "AWS/Firehose", "IncomingBytes", "DeliveryStreamName", "${Stream}", { "stat": "Sum", "id": "m1", "visible": false } ],
+                               [ ".", "DeliveryToS3.DataFreshness", ".", ".", { "stat": "Maximum", "yAxis": "right", "label": "freshness (s)" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Firehose: delivery success (1 = healthy)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "AWS/Firehose", "DeliveryToS3.Success", "DeliveryStreamName", "${Stream}" ] ], "yAxis": { "left": { "min": 0, "max": 1 } } } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Transform workflow: started / succeeded / failed", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "AWS/States", "ExecutionsStarted", "StateMachineArn", "${StateMachineArn}" ],
+                               [ ".", "ExecutionsSucceeded", ".", "." ],
+                               [ ".", "ExecutionsFailed", ".", "." ],
+                               [ ".", "ExecutionsTimedOut", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Glue job: elapsed time (min) and executors", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ { "expression": "m1 / 60000", "label": "elapsed (min)", "id": "e1" } ],
+                               [ "Glue", "glue.driver.aggregate.elapsedTime", "JobName", "${JobName}", "JobRunId", "ALL", "Type", "gauge", { "stat": "Maximum", "id": "m1", "visible": false } ],
+                               [ ".", "glue.driver.ExecutorAllocationManager.executors.numberAllExecutors", ".", ".", ".", ".", ".", ".", { "stat": "Maximum", "yAxis": "right", "label": "executors" } ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Glue job: completed / failed tasks", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "Glue", "glue.driver.aggregate.numCompletedTasks", "JobName", "${JobName}", "JobRunId", "ALL", "Type", "count" ],
+                               [ ".", "glue.driver.aggregate.numFailedTasks", ".", ".", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Athena: GB scanned per hour", "region": "${AWS::Region}", "view": "timeSeries", "period": 3600,
+                  "metrics": [ [ { "expression": "m1 / 1073741824", "label": "GB scanned", "id": "e1" } ],
+                               [ "AWS/Athena", "ProcessedBytes", "WorkGroup", "${WorkGroup}", "QueryState", "SUCCEEDED", "QueryType", "DML", { "stat": "Sum", "id": "m1", "visible": false } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Athena: queries by state (count) and p90 runtime (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 3600,
+                  "metrics": [ [ "AWS/Athena", "TotalExecutionTime", "WorkGroup", "${WorkGroup}", "QueryState", "SUCCEEDED", "QueryType", "DML", { "stat": "SampleCount", "label": "succeeded" } ],
+                               [ "...", "FAILED", ".", ".", { "stat": "SampleCount", "label": "failed" } ],
+                               [ "...", "SUCCEEDED", ".", ".", { "stat": "p90", "yAxis": "right", "label": "p90 ms" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Redshift Serverless: RPUs, connections, storage (GB)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/Redshift-Serverless", "ComputeCapacity", "Workgroup", "${Workgroup}", { "stat": "Average" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum" } ],
+                               [ ".", "DataStorage", "Namespace", "${Namespace}", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Scheduler dead-letter queue", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 300,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${SchedulerDlqName}" ] ] } },
+              { "type": "log", "x": 8, "y": 19, "width": 16, "height": 6,
+                "properties": { "title": "Last ETL run log lines", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${EtlLogGroupName}' | fields @timestamp, @message | filter @message like /\\[etl\\]/ | sort @timestamp desc | limit 20" } }
+            ]
+          }
+        - Stream:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DeliveryStreamName'
+          StateMachineArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TransformStateMachineArn'
+          JobName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EtlJobName'
+          WorkGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AthenaWorkGroupName'
+          Workgroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RedshiftWorkgroupName'
+          Namespace:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-RedshiftNamespaceName'
+          SchedulerDlqName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LakeSchedulerDlqName'
+          EtlLogGroupName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EtlLogGroupName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref LakePipelineUnhealthyAlarm

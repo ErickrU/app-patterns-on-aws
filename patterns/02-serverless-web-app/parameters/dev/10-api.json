@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ThrottleRateLimit", "ParameterValue": "20" },
+  { "ParameterKey": "ThrottleBurstLimit", "ParameterValue": "50" },
+  { "ParameterKey": "RequireApiKey", "ParameterValue": "false" }
+]

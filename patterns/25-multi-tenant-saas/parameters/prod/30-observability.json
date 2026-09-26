@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "NoisyNeighbourPercent", "ParameterValue": "30" },
+  { "ParameterKey": "LatencyP99ThresholdMs", "ParameterValue": "1000" }
+]

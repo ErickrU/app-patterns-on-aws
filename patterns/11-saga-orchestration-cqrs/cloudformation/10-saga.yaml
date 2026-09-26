@@ -1,0 +1,1493 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 11 Saga orchestration and CQRS | Layer 10 - saga.
+  Five Python 3.12 / arm64 Lambda functions (reserve and release inventory, charge and refund
+  payment, create shipment), each idempotent through conditional writes to its own table; a
+  Step Functions Standard workflow that orchestrates the order saga with retries, compensating
+  transactions, an optional human-approval step (task token on an SQS queue) and domain events on
+  completion; and a REST API whose POST integrates directly with StartExecution (execution name =
+  orderId for deduplication) and whose GETs read the read model and the execution status.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Saga }
+        Parameters: [ApprovalThreshold, ApprovalTimeoutSeconds, SagaTimeoutSeconds, InitialStock]
+      - Label: { default: API }
+        Parameters: [ApiAuthorization, StageName, ThrottleRateLimit, ThrottleBurstLimit]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  ApprovalThreshold:
+    Type: Number
+    Default: 1000
+    MinValue: 0
+    Description: Orders with a total above this amount wait for a human approval (task token) before payment.
+  ApprovalTimeoutSeconds:
+    Type: Number
+    Default: 86400
+    MinValue: 60
+    Description: How long an order waits for approval before it is compensated and failed (24 h by default).
+  SagaTimeoutSeconds:
+    Type: Number
+    Default: 172800
+    MinValue: 60
+    Description: Whole-saga timeout (48 h by default, approval wait plus everything else). Standard workflows allow up to a year.
+  InitialStock:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: Demo only - stock assigned to a SKU the first time it is reserved (a real inventory service loads stock elsewhere).
+  ApiAuthorization:
+    Type: String
+    Default: AWS_IAM
+    AllowedValues: [AWS_IAM, NONE]
+    Description: >-
+      AWS_IAM requires SigV4-signed requests (awscurl, SDKs, test-invoke-method). NONE makes the API
+      public - only for a throwaway lab; pair it with WAF and a usage plan otherwise.
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: API stage name (first path segment of the invoke URL).
+  ThrottleRateLimit:
+    Type: Number
+    Default: 50
+    Description: Stage-level steady-state requests per second.
+  ThrottleBurstLimit:
+    Type: Number
+    Default: 100
+    Description: Stage-level burst.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups: one per function, one for the workflow, one for API access logs. Explicit so
+  # retention and encryption are ours.
+  # ---------------------------------------------------------------------------
+  ReserveInventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/reserve-inventory'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ReleaseInventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/release-inventory'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ChargePaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/charge-payment'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  RefundPaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/refund-payment'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  CreateShipmentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/create-shipment'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/state-machine'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/saga/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # Human approval inbox. Orders above the threshold park a task token here; an approver (or, in a
+  # real system, a case-management tool) calls SendTaskSuccess/SendTaskFailure with that token.
+  # ---------------------------------------------------------------------------
+  ApprovalQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-${Environment}-order-approvals'
+      MessageRetentionPeriod: 172800   # 2 days: longer than the approval timeout, so a token is never lost first
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      KmsDataKeyReusePeriodSeconds: 3600
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+
+  # ---------------------------------------------------------------------------
+  # IAM: one role per service (not per function): the two inventory functions share a role scoped
+  # to the inventory table, and so on. No role can touch another service's table.
+  # ---------------------------------------------------------------------------
+  InventoryServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-inventory-service'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: inventory-service
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !GetAtt ReserveInventoryLogGroup.Arn
+                  - !GetAtt ReleaseInventoryLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: OwnTable
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InventoryTableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  PaymentServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-payment-service'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: payment-service
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !GetAtt ChargePaymentLogGroup.Arn
+                  - !GetAtt RefundPaymentLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'
+              - Sid: OwnTable
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PaymentsTableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  ShippingServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-shipping-service'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: shipping-service
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt CreateShipmentLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'
+              - Sid: OwnTable
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ShipmentsTableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Inventory service. Reserve = one DynamoDB transaction per SKU: create the reservation row (fails
+  # if it exists => this is a retry, treat as done) and decrement stock (fails if not enough =>
+  # OutOfStock). Release = the exact inverse, and a no-op when there is nothing to release.
+  # ---------------------------------------------------------------------------
+  ReserveInventoryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-reserve-inventory'
+      Description: Saga step - reserve stock per SKU (idempotent, transactional) - app-patterns-on-aws 11
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt InventoryServiceRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ReserveInventoryLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InventoryTableName'
+          INITIAL_STOCK: !Ref InitialStock
+      Code:
+        ZipFile: |
+          import logging, os
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ddb = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE_NAME"]
+          INITIAL_STOCK = os.environ.get("INITIAL_STOCK", "100")
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          class OutOfStock(Exception):
+              """Business failure: the saga catches it by name and compensates."""
+
+
+          def seed_sku(sku):
+              """Demo only: give an unknown SKU some stock. A real inventory service loads stock elsewhere."""
+              try:
+                  ddb.put_item(TableName=TABLE, Item={"pk": {"S": f"SKU#{sku}"}, "available": {"N": INITIAL_STOCK}},
+                               ConditionExpression="attribute_not_exists(pk)")
+              except ClientError as e:
+                  if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                      raise
+
+
+          def handler(event, context):
+              order_id, reserved = event["orderId"], []
+              for item in event["items"]:
+                  sku, qty = item["sku"], str(int(item["quantity"]))
+                  res_key = f"RES#{order_id}#{sku}"
+                  seed_sku(sku)
+                  try:
+                      # Atomic: the reservation row and the stock decrement succeed or fail together.
+                      ddb.transact_write_items(TransactItems=[
+                          {"Put": {"TableName": TABLE, "ConditionExpression": "attribute_not_exists(pk)",
+                                   "Item": {"pk": {"S": res_key}, "orderId": {"S": order_id}, "sku": {"S": sku},
+                                            "quantity": {"N": qty}, "status": {"S": "RESERVED"}}}},
+                          {"Update": {"TableName": TABLE, "Key": {"pk": {"S": f"SKU#{sku}"}},
+                                      "UpdateExpression": "SET available = available - :q",
+                                      "ConditionExpression": "available >= :q",
+                                      "ExpressionAttributeValues": {":q": {"N": qty}}}}])
+                      reserved.append(res_key)
+                  except ClientError as e:
+                      if e.response["Error"]["Code"] != "TransactionCanceledException":
+                          raise
+                      reasons = [r.get("Code") for r in e.response.get("CancellationReasons", [])]
+                      if reasons and reasons[0] == "ConditionalCheckFailed":
+                          # The reservation row already exists: a previous attempt did the work. Idempotent success.
+                          log.info({"event": "already-reserved", "orderId": order_id, "sku": sku})
+                          reserved.append(res_key)
+                          continue
+                      raise OutOfStock(f"sku {sku}: requested {qty}, not enough available")
+              log.info({"event": "reserved", "orderId": order_id, "reservations": reserved})
+              return {"reservationIds": reserved}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ReleaseInventoryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-release-inventory'
+      Description: Saga compensation - release reserved stock (idempotent) - app-patterns-on-aws 11
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt InventoryServiceRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ReleaseInventoryLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-InventoryTableName'
+      Code:
+        ZipFile: |
+          import logging, os
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ddb = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE_NAME"]
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def handler(event, context):
+              """Compensation. Must be idempotent (may run twice) and safe when the forward step never ran."""
+              order_id, released = event["orderId"], []
+              for item in event["items"]:
+                  sku = item["sku"]
+                  res_key = f"RES#{order_id}#{sku}"
+                  row = ddb.get_item(TableName=TABLE, Key={"pk": {"S": res_key}}, ConsistentRead=True).get("Item")
+                  if not row or row["status"]["S"] != "RESERVED":
+                      continue   # never reserved, or already released: nothing to undo
+                  try:
+                      ddb.transact_write_items(TransactItems=[
+                          {"Update": {"TableName": TABLE, "Key": {"pk": {"S": res_key}},
+                                      "UpdateExpression": "SET #s = :released",
+                                      "ConditionExpression": "#s = :reserved",
+                                      "ExpressionAttributeNames": {"#s": "status"},
+                                      "ExpressionAttributeValues": {":released": {"S": "RELEASED"}, ":reserved": {"S": "RESERVED"}}}},
+                          {"Update": {"TableName": TABLE, "Key": {"pk": {"S": f"SKU#{sku}"}},
+                                      "UpdateExpression": "SET available = available + :q",
+                                      "ExpressionAttributeValues": {":q": {"N": row["quantity"]["N"]}}}}])
+                      released.append(res_key)
+                  except ClientError as e:
+                      if e.response["Error"]["Code"] != "TransactionCanceledException":
+                          raise
+                      # Lost a race with a concurrent release of the same reservation: already done.
+              log.info({"event": "released", "orderId": order_id, "released": released})
+              return {"released": released}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Payment service. paymentId = orderId is the idempotency key: a retried charge returns the first
+  # outcome instead of charging twice. "simulate": "payment-failure" in the order stands in for a
+  # declined card so the compensation path can be demonstrated.
+  # ---------------------------------------------------------------------------
+  ChargePaymentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-charge-payment'
+      Description: Saga step - charge the customer once (idempotent) - app-patterns-on-aws 11
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt PaymentServiceRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref ChargePaymentLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PaymentsTableName'
+      Code:
+        ZipFile: |
+          import logging, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ddb = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE_NAME"]
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          class PaymentDeclined(Exception):
+              """Business failure: the saga catches it by name and compensates."""
+
+
+          def outcome(row):
+              status = row["status"]["S"]
+              if status == "DECLINED":
+                  raise PaymentDeclined(row.get("reason", {}).get("S", "declined"))
+              return {"paymentId": row["paymentId"]["S"], "status": status}
+
+
+          def handler(event, context):
+              order_id = event["orderId"]
+              existing = ddb.get_item(TableName=TABLE, Key={"paymentId": {"S": order_id}}, ConsistentRead=True).get("Item")
+              if existing:
+                  # Retry after a timeout or a crash: replay the recorded outcome, never call the provider again.
+                  log.info({"event": "replayed", "orderId": order_id, "status": existing["status"]["S"]})
+                  return outcome(existing)
+              # <-- call the payment provider here, with order_id as its idempotency key too -->
+              declined = event.get("simulate") == "payment-failure"
+              row = {"paymentId": {"S": order_id}, "orderId": {"S": order_id}, "customerId": {"S": event["customerId"]},
+                     "amount": {"N": str(event["amount"])}, "status": {"S": "DECLINED" if declined else "CHARGED"},
+                     "chargedAt": {"S": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
+              if declined:
+                  row["reason"] = {"S": "card declined (simulated)"}
+              try:
+                  ddb.put_item(TableName=TABLE, Item=row, ConditionExpression="attribute_not_exists(paymentId)")
+              except ClientError as e:
+                  if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                      raise
+                  # Two concurrent attempts raced; the first one's record is the truth.
+                  row = ddb.get_item(TableName=TABLE, Key={"paymentId": {"S": order_id}}, ConsistentRead=True)["Item"]
+              log.info({"event": "charged", "orderId": order_id, "status": row["status"]["S"], "amount": row["amount"]["N"]})
+              return outcome(row)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  RefundPaymentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-refund-payment'
+      Description: Saga compensation - refund a charged payment (idempotent) - app-patterns-on-aws 11
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt PaymentServiceRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref RefundPaymentLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PaymentsTableName'
+      Code:
+        ZipFile: |
+          import logging, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ddb = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE_NAME"]
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def handler(event, context):
+              """Compensation: CHARGED -> REFUNDED exactly once; anything else (declined, never charged,
+              already refunded) is a no-op. Safe to run after a ChargePayment that failed half-way."""
+              order_id = event["orderId"]
+              try:
+                  ddb.update_item(TableName=TABLE, Key={"paymentId": {"S": order_id}},
+                                  UpdateExpression="SET #s = :refunded, refundedAt = :t",
+                                  ConditionExpression="#s = :charged",
+                                  ExpressionAttributeNames={"#s": "status"},
+                                  ExpressionAttributeValues={":refunded": {"S": "REFUNDED"}, ":charged": {"S": "CHARGED"},
+                                                             ":t": {"S": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}})
+                  # <-- call the payment provider's refund API here, idempotent on order_id -->
+                  log.info({"event": "refunded", "orderId": order_id})
+                  return {"paymentId": order_id, "status": "REFUNDED"}
+              except ClientError as e:
+                  if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                      raise
+                  log.info({"event": "nothing-to-refund", "orderId": order_id})
+                  return {"paymentId": order_id, "status": "NOTHING_TO_REFUND"}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Shipping service. shipmentId = orderId; "simulate": "shipment-failure" stands in for a carrier
+  # outage, which triggers refund + release upstream.
+  # ---------------------------------------------------------------------------
+  CreateShipmentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-create-shipment'
+      Description: Saga step - create the shipment label (idempotent) - app-patterns-on-aws 11
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt ShippingServiceRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref CreateShipmentLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ShipmentsTableName'
+      Code:
+        ZipFile: |
+          import json, logging, os, time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ddb = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE_NAME"]
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          class CarrierUnavailable(Exception):
+              """Dependency failure: the saga catches it by name and compensates payment and inventory."""
+
+
+          def handler(event, context):
+              order_id = event["orderId"]
+              if event.get("simulate") == "shipment-failure":
+                  raise CarrierUnavailable("carrier API unavailable (simulated)")
+              # <-- call the carrier API here, idempotent on order_id -->
+              try:
+                  ddb.put_item(TableName=TABLE, ConditionExpression="attribute_not_exists(shipmentId)",
+                               Item={"shipmentId": {"S": order_id}, "orderId": {"S": order_id},
+                                     "customerId": {"S": event["customerId"]}, "carrier": {"S": "ACME"},
+                                     "status": {"S": "LABEL_CREATED"}, "items": {"S": json.dumps(event["items"])},
+                                     "createdAt": {"S": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}})
+                  log.info({"event": "shipment-created", "orderId": order_id})
+              except ClientError as e:
+                  if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                      raise
+                  log.info({"event": "shipment-exists", "orderId": order_id})   # retry of a completed attempt
+              return {"shipmentId": order_id, "carrier": "ACME"}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # The orchestrator role: invoke the five functions, write the Orders table, park approval tokens,
+  # publish domain events and alerts. Nothing else.
+  # ---------------------------------------------------------------------------
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-order-saga'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:*' }
+      Policies:
+        - PolicyName: order-saga
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeSteps
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt ReserveInventoryFunction.Arn
+                  - !GetAtt ReleaseInventoryFunction.Arn
+                  - !GetAtt ChargePaymentFunction.Arn
+                  - !GetAtt RefundPaymentFunction.Arn
+                  - !GetAtt CreateShipmentFunction.Arn
+              - Sid: WriteOrders
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+              - Sid: ParkApprovalTokens
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt ApprovalQueue.Arn
+              - Sid: PublishDomainEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusArn'
+              - Sid: AlertOperators
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+              - Sid: UseKeyViaServices
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService':
+                      - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+                      - !Sub 'sns.${AWS::Region}.amazonaws.com'
+              - Sid: ExecutionLogging
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'   # log deliveries have no resource-level permissions
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The saga. Standard workflow: exactly-once execution names (orderId), up to a year, full history.
+  #
+  #   Normalise -> Validate -> RecordOrderPending -> ReserveInventory -> UpdateOrderReserved
+  #     -> NeedsApproval? -> WaitForApproval (task token) -> ChargePayment -> UpdateOrderPaid
+  #     -> CreateShipment -> MarkOrderCompleted -> PublishOrderCompleted -> OrderCompleted
+  #
+  #   Any failure after a step with side effects enters the compensation chain at the right point:
+  #     RefundPayment -> ReleaseInventory -> MarkOrderFailed -> PublishOrderFailed -> SagaCompensated
+  #   A compensation that itself fails after retries alerts operators and ends in SagaFailed.
+  # ---------------------------------------------------------------------------
+  StateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-${Environment}-order-saga'
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateMachineRole.Arn
+      TracingConfiguration:
+        Enabled: true
+      LoggingConfiguration:
+        Level: !If [IsProd, ERROR, ALL]
+        IncludeExecutionData: !If [IsProd, false, true]   # order payloads contain customer data
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      DefinitionString: !Sub
+        - |
+          {
+            "Comment": "Order saga: reserve inventory, (approve), charge payment, create shipment; compensate on failure; publish OrderCompleted/OrderFailed.",
+            "StartAt": "Normalise",
+            "TimeoutSeconds": ${SagaTimeoutSeconds},
+            "States": {
+              "Normalise": {
+                "Type": "Pass",
+                "Comment": "Defaults for optional fields so later states can reference them without a runtime error.",
+                "Parameters": { "defaults": { "simulate": "none" }, "input.$": "$" },
+                "Next": "MergeInput"
+              },
+              "MergeInput": {
+                "Type": "Pass",
+                "Parameters": { "order.$": "States.JsonMerge($.defaults, $.input, false)" },
+                "OutputPath": "$.order",
+                "Next": "ValidateOrder"
+              },
+              "ValidateOrder": {
+                "Type": "Choice",
+                "Comment": "API Gateway already validated the JSON schema; this is defence in depth for callers that start executions directly.",
+                "Choices": [
+                  {
+                    "And": [
+                      { "Variable": "$.orderId", "IsPresent": true },
+                      { "Variable": "$.customerId", "IsPresent": true },
+                      { "Variable": "$.items[0].sku", "IsPresent": true },
+                      { "Variable": "$.total", "IsNumeric": true },
+                      { "Variable": "$.total", "NumericGreaterThan": 0 }
+                    ],
+                    "Next": "RecordOrderPending"
+                  }
+                ],
+                "Default": "InvalidOrder"
+              },
+              "InvalidOrder": {
+                "Type": "Fail",
+                "Error": "InvalidOrder",
+                "Cause": "orderId, customerId, at least one item with a sku, and a positive total are required."
+              },
+              "RecordOrderPending": {
+                "Type": "Task",
+                "Comment": "The write model. attribute_not_exists makes a replayed order a no-op; version starts at 1 and grows with every transition so the projector can order and deduplicate stream records.",
+                "Resource": "arn:${AWS::Partition}:states:::dynamodb:putItem",
+                "Parameters": {
+                  "TableName": "${OrdersTable}",
+                  "Item": {
+                    "orderId": { "S.$": "$.orderId" },
+                    "customerId": { "S.$": "$.customerId" },
+                    "status": { "S": "PENDING" },
+                    "total": { "N.$": "States.Format('{}', $.total)" },
+                    "itemCount": { "N.$": "States.Format('{}', States.ArrayLength($.items))" },
+                    "items": { "S.$": "States.JsonToString($.items)" },
+                    "executionArn": { "S.$": "$$.Execution.Id" },
+                    "createdAt": { "S.$": "$$.Execution.StartTime" },
+                    "updatedAt": { "S.$": "$$.State.EnteredTime" },
+                    "version": { "N": "1" }
+                  },
+                  "ConditionExpression": "attribute_not_exists(orderId)"
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["DynamoDB.ProvisionedThroughputExceededException", "DynamoDB.ThrottlingException", "DynamoDB.InternalServerError", "DynamoDB.ServiceUnavailable"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["DynamoDB.ConditionalCheckFailedException"], "ResultPath": "$.error", "Next": "DuplicateOrder" },
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkOrderFailed" }
+                ],
+                "Next": "ReserveInventory"
+              },
+              "DuplicateOrder": {
+                "Type": "Succeed",
+                "Comment": "This orderId was already processed. StartExecution with name=orderId rejects duplicates for 90 days; the conditional write covers longer gaps and direct callers."
+              },
+              "ReserveInventory": {
+                "Type": "Task",
+                "Comment": "First step with side effects. Any failure (OutOfStock or infrastructure) goes through ReleaseInventory, which is a safe no-op when nothing was reserved.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${ReserveInventoryFunction}",
+                  "Payload": { "orderId.$": "$.orderId", "items.$": "$.items" }
+                },
+                "ResultSelector": { "reservationIds.$": "$.Payload.reservationIds" },
+                "ResultPath": "$.inventory",
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseInventory" }
+                ],
+                "Next": "UpdateOrderReserved"
+              },
+              "UpdateOrderReserved": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::dynamodb:updateItem",
+                "Parameters": {
+                  "TableName": "${OrdersTable}",
+                  "Key": { "orderId": { "S.$": "$.orderId" } },
+                  "UpdateExpression": "SET #s = :s, updatedAt = :t, version = version + :one",
+                  "ExpressionAttributeNames": { "#s": "status" },
+                  "ExpressionAttributeValues": { ":s": { "S": "RESERVED" }, ":t": { "S.$": "$$.State.EnteredTime" }, ":one": { "N": "1" } }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["DynamoDB.ProvisionedThroughputExceededException", "DynamoDB.ThrottlingException", "DynamoDB.InternalServerError", "DynamoDB.ServiceUnavailable"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseInventory" }
+                ],
+                "Next": "NeedsApproval"
+              },
+              "NeedsApproval": {
+                "Type": "Choice",
+                "Choices": [
+                  { "Variable": "$.total", "NumericGreaterThan": ${ApprovalThreshold}, "Next": "WaitForApproval" }
+                ],
+                "Default": "ChargePayment"
+              },
+              "WaitForApproval": {
+                "Type": "Task",
+                "Comment": "Callback pattern: the token is parked on the approval queue and the execution pauses (free) until SendTaskSuccess (approve), SendTaskFailure with error ApprovalRejected (reject) or the timeout.",
+                "Resource": "arn:${AWS::Partition}:states:::sqs:sendMessage.waitForTaskToken",
+                "Parameters": {
+                  "QueueUrl": "${ApprovalQueueUrl}",
+                  "MessageBody": {
+                    "orderId.$": "$.orderId",
+                    "customerId.$": "$.customerId",
+                    "total.$": "$.total",
+                    "taskToken.$": "$$.Task.Token",
+                    "howTo": "aws stepfunctions send-task-success --task-token <taskToken> --task-output '{\"approvedBy\":\"<you>\"}'  |  aws stepfunctions send-task-failure --task-token <taskToken> --error ApprovalRejected --cause '<reason>'"
+                  }
+                },
+                "ResultPath": "$.approval",
+                "TimeoutSeconds": ${ApprovalTimeoutSeconds},
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseInventory" }
+                ],
+                "Next": "ChargePayment"
+              },
+              "ChargePayment": {
+                "Type": "Task",
+                "Comment": "Any failure goes through RefundPayment first: if the charge succeeded but the response was lost, the refund undoes it; if it never happened, the refund is a no-op.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${ChargePaymentFunction}",
+                  "Payload": { "orderId.$": "$.orderId", "customerId.$": "$.customerId", "amount.$": "$.total", "simulate.$": "$.simulate" }
+                },
+                "ResultSelector": { "paymentId.$": "$.Payload.paymentId", "status.$": "$.Payload.status" },
+                "ResultPath": "$.payment",
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RefundPayment" }
+                ],
+                "Next": "UpdateOrderPaid"
+              },
+              "UpdateOrderPaid": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::dynamodb:updateItem",
+                "Parameters": {
+                  "TableName": "${OrdersTable}",
+                  "Key": { "orderId": { "S.$": "$.orderId" } },
+                  "UpdateExpression": "SET #s = :s, paymentId = :p, updatedAt = :t, version = version + :one",
+                  "ExpressionAttributeNames": { "#s": "status" },
+                  "ExpressionAttributeValues": { ":s": { "S": "PAID" }, ":p": { "S.$": "$.payment.paymentId" }, ":t": { "S.$": "$$.State.EnteredTime" }, ":one": { "N": "1" } }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["DynamoDB.ProvisionedThroughputExceededException", "DynamoDB.ThrottlingException", "DynamoDB.InternalServerError", "DynamoDB.ServiceUnavailable"], "IntervalSeconds": 1, "MaxAttempts": 5, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RefundPayment" }
+                ],
+                "Next": "CreateShipment"
+              },
+              "CreateShipment": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${CreateShipmentFunction}",
+                  "Payload": { "orderId.$": "$.orderId", "customerId.$": "$.customerId", "items.$": "$.items", "simulate.$": "$.simulate" }
+                },
+                "ResultSelector": { "shipmentId.$": "$.Payload.shipmentId", "carrier.$": "$.Payload.carrier" },
+                "ResultPath": "$.shipment",
+                "Retry": [
+                  { "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" },
+                  { "ErrorEquals": ["CarrierUnavailable"], "IntervalSeconds": 5, "MaxAttempts": 2, "BackoffRate": 2.0 }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "RefundPayment" }
+                ],
+                "Next": "MarkOrderCompleted"
+              },
+              "MarkOrderCompleted": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::dynamodb:updateItem",
+                "Parameters": {
+                  "TableName": "${OrdersTable}",
+                  "Key": { "orderId": { "S.$": "$.orderId" } },
+                  "UpdateExpression": "SET #s = :s, shipmentId = :sh, updatedAt = :t, version = version + :one",
+                  "ExpressionAttributeNames": { "#s": "status" },
+                  "ExpressionAttributeValues": { ":s": { "S": "COMPLETED" }, ":sh": { "S.$": "$.shipment.shipmentId" }, ":t": { "S.$": "$$.State.EnteredTime" }, ":one": { "N": "1" } }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "AlertOperators" }
+                ],
+                "Next": "PublishOrderCompleted"
+              },
+              "PublishOrderCompleted": {
+                "Type": "Task",
+                "Comment": "Domain event for downstream consumers (pattern 06): notifications, loyalty, analytics.",
+                "Resource": "arn:${AWS::Partition}:states:::events:putEvents",
+                "Parameters": {
+                  "Entries": [
+                    {
+                      "EventBusName": "${EventBusName}",
+                      "Source": "${ProjectName}.orders",
+                      "DetailType": "OrderCompleted",
+                      "Detail": {
+                        "outcome": "COMPLETED",
+                        "orderId.$": "$.orderId",
+                        "customerId.$": "$.customerId",
+                        "total.$": "$.total",
+                        "paymentId.$": "$.payment.paymentId",
+                        "shipmentId.$": "$.shipment.shipmentId",
+                        "executionArn.$": "$$.Execution.Id"
+                      }
+                    }
+                  ]
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "AlertOperators" }
+                ],
+                "Next": "OrderCompleted"
+              },
+              "OrderCompleted": {
+                "Type": "Succeed"
+              },
+              "RefundPayment": {
+                "Type": "Task",
+                "Comment": "Compensation 2. Retried hard: compensations must eventually succeed. Idempotent no-op when nothing was charged.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${RefundPaymentFunction}",
+                  "Payload": { "orderId.$": "$.orderId" }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 3, "MaxAttempts": 8, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "AlertOperators" }
+                ],
+                "Next": "ReleaseInventory"
+              },
+              "ReleaseInventory": {
+                "Type": "Task",
+                "Comment": "Compensation 1 (the reverse of the first side effect, so it runs last). Idempotent no-op when nothing was reserved.",
+                "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                "Parameters": {
+                  "FunctionName": "${ReleaseInventoryFunction}",
+                  "Payload": { "orderId.$": "$.orderId", "items.$": "$.items" }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 3, "MaxAttempts": 8, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "AlertOperators" }
+                ],
+                "Next": "MarkOrderFailed"
+              },
+              "MarkOrderFailed": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::dynamodb:updateItem",
+                "Parameters": {
+                  "TableName": "${OrdersTable}",
+                  "Key": { "orderId": { "S.$": "$.orderId" } },
+                  "UpdateExpression": "SET #s = :s, reason = :r, errorDetail = :d, updatedAt = :t, version = if_not_exists(version, :zero) + :one",
+                  "ExpressionAttributeNames": { "#s": "status" },
+                  "ExpressionAttributeValues": {
+                    ":s": { "S": "FAILED" },
+                    ":r": { "S.$": "$.error.Error" },
+                    ":d": { "S.$": "States.JsonToString($.error)" },
+                    ":t": { "S.$": "$$.State.EnteredTime" },
+                    ":zero": { "N": "0" },
+                    ":one": { "N": "1" }
+                  }
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "AlertOperators" }
+                ],
+                "Next": "PublishOrderFailed"
+              },
+              "PublishOrderFailed": {
+                "Type": "Task",
+                "Resource": "arn:${AWS::Partition}:states:::events:putEvents",
+                "Parameters": {
+                  "Entries": [
+                    {
+                      "EventBusName": "${EventBusName}",
+                      "Source": "${ProjectName}.orders",
+                      "DetailType": "OrderFailed",
+                      "Detail": {
+                        "outcome": "FAILED",
+                        "orderId.$": "$.orderId",
+                        "customerId.$": "$.customerId",
+                        "total.$": "$.total",
+                        "reason.$": "$.error.Error",
+                        "executionArn.$": "$$.Execution.Id"
+                      }
+                    }
+                  ]
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 6, "BackoffRate": 2.0, "JitterStrategy": "FULL" }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": "$.compensationError", "Next": "AlertOperators" }
+                ],
+                "Next": "SagaCompensated"
+              },
+              "SagaCompensated": {
+                "Type": "Succeed",
+                "Comment": "A business rejection (out of stock, declined card, approval refused, carrier down) fully compensated is a SUCCESSFUL saga execution: the system is consistent. ExecutionsFailed is reserved for real problems."
+              },
+              "AlertOperators": {
+                "Type": "Task",
+                "Comment": "A compensation or post-commit step failed after retries. The order may be inconsistent; a human must reconcile using the execution history.",
+                "Resource": "arn:${AWS::Partition}:states:::sns:publish",
+                "Parameters": {
+                  "TopicArn": "${AlarmTopicArn}",
+                  "Subject": "${ProjectName}-${Environment}: order saga needs manual reconciliation",
+                  "Message.$": "States.JsonToString($)"
+                },
+                "ResultPath": null,
+                "Retry": [
+                  { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2.0 }
+                ],
+                "Catch": [
+                  { "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "SagaFailed" }
+                ],
+                "Next": "SagaFailed"
+              },
+              "SagaFailed": {
+                "Type": "Fail",
+                "Error": "SagaInconsistent",
+                "Cause": "A compensation or post-commit step failed after retries. See the execution history and the alert message; reconcile the order manually."
+              }
+            }
+          }
+        - OrdersTable:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+          EventBusName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-EventBusName'
+          AlarmTopicArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          ApprovalQueueUrl: !Ref ApprovalQueue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # REST API. No Lambda in the request path: POST /orders calls StartExecution directly (VTL
+  # mapping), GET /orders/{id} reads the read model with a DynamoDB GetItem, GET
+  # /orders/{id}/execution calls DescribeExecution. Request validation rejects bad bodies at the edge.
+  # ---------------------------------------------------------------------------
+  ApiIntegrationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-orders-api'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: orders-api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: StartSaga
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref StateMachine
+              - Sid: ReadExecutionStatus
+                Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${StateMachine.Name}:*'
+              - Sid: ReadReadModel
+                Effect: Allow
+                Action: dynamodb:GetItem
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderSummaryTableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-orders-api'
+      Description: Order saga API (app-patterns-on-aws 11)
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      MinimumCompressionSize: 1024
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  RequestValidator:
+    Type: AWS::ApiGateway::RequestValidator
+    Properties:
+      Name: validate-body-and-parameters
+      RestApiId: !Ref RestApi
+      ValidateRequestBody: true
+      ValidateRequestParameters: true
+
+  # The order contract. orderId doubles as the execution name, hence the restricted character set.
+  OrderModel:
+    Type: AWS::ApiGateway::Model
+    Properties:
+      RestApiId: !Ref RestApi
+      Name: Order
+      ContentType: application/json
+      Schema:
+        $schema: 'http://json-schema.org/draft-04/schema#'
+        title: Order
+        type: object
+        required: [orderId, customerId, items, total]
+        additionalProperties: false
+        properties:
+          orderId: { type: string, pattern: '^[A-Za-z0-9_-]{1,80}$' }
+          customerId: { type: string, minLength: 1, maxLength: 64 }
+          total: { type: number, minimum: 0.01 }
+          simulate: { type: string, enum: [none, payment-failure, shipment-failure] }
+          items:
+            type: array
+            minItems: 1
+            maxItems: 25
+            items:
+              type: object
+              required: [sku, quantity]
+              additionalProperties: false
+              properties:
+                sku: { type: string, minLength: 1, maxLength: 64 }
+                quantity: { type: integer, minimum: 1, maximum: 1000 }
+
+  OrdersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: orders
+  OrderResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref OrdersResource
+      PathPart: '{orderId}'
+  ExecutionResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !Ref OrderResource
+      PathPart: execution
+
+  # POST /orders -> states:StartExecution. 202 Accepted: the saga runs asynchronously; poll GET.
+  OrdersPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref OrdersResource
+      HttpMethod: POST
+      AuthorizationType: !Ref ApiAuthorization
+      RequestValidatorId: !Ref RequestValidator
+      RequestModels:
+        application/json: !Ref OrderModel
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:states:action/StartExecution'
+        Credentials: !GetAtt ApiIntegrationRole.Arn
+        PassthroughBehavior: NEVER
+        RequestTemplates:
+          # escapeJavaScript escapes single quotes as \' which is not valid JSON: undo that.
+          application/json: !Sub |
+            #set($body = $input.json('$'))
+            {
+              "stateMachineArn": "${StateMachine}",
+              "name": "$input.path('$.orderId')",
+              "input": "$util.escapeJavaScript($body).replaceAll("\\'","'")"
+            }
+        IntegrationResponses:
+          - StatusCode: '202'
+            ResponseTemplates:
+              application/json: |
+                #set($arn = $input.path('$.executionArn'))
+                #set($orderId = $arn.substring($arn.lastIndexOf(':') + 1))
+                {"orderId": "$orderId", "status": "ACCEPTED", "executionArn": "$arn", "statusPath": "/orders/$orderId", "executionPath": "/orders/$orderId/execution"}
+          - StatusCode: '400'
+            SelectionPattern: '4\d{2}'
+            ResponseTemplates:
+              # Step Functions answers 400 for every client error; ExecutionAlreadyExists is really a 409.
+              application/json: |
+                #set($type = $input.path('$.__type'))
+                #if($type.toString().contains("ExecutionAlreadyExists"))
+                #set($context.responseOverride.status = 409)
+                {"message": "an order with this orderId was already submitted (executions are deduplicated for 90 days)"}
+                #else
+                {"message": "$util.escapeJavaScript($input.path('$.message'))"}
+                #end
+          - StatusCode: '502'
+            SelectionPattern: '5\d{2}'
+            ResponseTemplates:
+              application/json: '{"message": "order service unavailable, retry with the same orderId"}'
+      MethodResponses:
+        - { StatusCode: '202', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '400', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '409', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '502', ResponseModels: { application/json: Empty } }
+
+  # GET /orders/{orderId} -> dynamodb:GetItem on the read model (the Q side of CQRS).
+  OrderGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref OrderResource
+      HttpMethod: GET
+      AuthorizationType: !Ref ApiAuthorization
+      RequestValidatorId: !Ref RequestValidator
+      RequestParameters:
+        method.request.path.orderId: true
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:dynamodb:action/GetItem'
+        Credentials: !GetAtt ApiIntegrationRole.Arn
+        PassthroughBehavior: NEVER
+        RequestTemplates:
+          application/json: !Sub
+            - '{"TableName": "${Table}", "Key": {"orderId": {"S": "$util.escapeJavaScript($input.params(''orderId''))"}}}'
+            - Table:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderSummaryTableName'
+        IntegrationResponses:
+          - StatusCode: '200'
+            ResponseTemplates:
+              # Flatten the DynamoDB JSON. A missing item is a 404 with a hint about eventual consistency.
+              application/json: |
+                #if(!$input.json('$').contains('"Item"'))
+                #set($context.responseOverride.status = 404)
+                {"message": "order not found (the read model is updated within seconds of the saga starting; retry, or check /execution)"}
+                #else
+                #set($i = $input.path('$.Item'))
+                {
+                  "orderId": "$i.orderId.S",
+                  "customerId": "$i.customerId.S",
+                  "status": "$i.status.S",
+                  "total": $i.total.N,
+                  "itemCount": $i.itemCount.N,
+                  "version": $i.version.N,
+                  "createdAt": "$i.createdAt.S",
+                  "updatedAt": "$i.updatedAt.S",
+                  #if($i.paymentId)"paymentId": "$i.paymentId.S",#end
+                  #if($i.shipmentId)"shipmentId": "$i.shipmentId.S",#end
+                  #if($i.reason)"reason": "$i.reason.S",#end
+                  "timeline": [#foreach($t in $i.timeline.L){"status": "$t.M.status.S", "at": "$t.M.at.S"}#if($foreach.hasNext),#end#end]
+                }
+                #end
+          - StatusCode: '500'
+            SelectionPattern: '[45]\d{2}'
+            ResponseTemplates:
+              application/json: '{"message": "read model unavailable"}'
+      MethodResponses:
+        - { StatusCode: '200', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '404', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '500', ResponseModels: { application/json: Empty } }
+
+  # GET /orders/{orderId}/execution -> states:DescribeExecution (the orchestrator's view).
+  ExecutionGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ExecutionResource
+      HttpMethod: GET
+      AuthorizationType: !Ref ApiAuthorization
+      RequestValidatorId: !Ref RequestValidator
+      RequestParameters:
+        method.request.path.orderId: true
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:states:action/DescribeExecution'
+        Credentials: !GetAtt ApiIntegrationRole.Arn
+        PassthroughBehavior: NEVER
+        RequestTemplates:
+          application/json: !Sub '{"executionArn": "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${StateMachine.Name}:$util.escapeJavaScript($input.params(''orderId''))"}'
+        IntegrationResponses:
+          - StatusCode: '200'
+            ResponseTemplates:
+              # Only status and timestamps: the execution output may contain customer data.
+              application/json: |
+                {"orderId": "$input.params('orderId')", "executionStatus": "$input.path('$.status')", "startDate": $input.path('$.startDate')#if($input.path('$.stopDate') != ""), "stopDate": $input.path('$.stopDate')#end}
+          - StatusCode: '404'
+            SelectionPattern: '4\d{2}'
+            ResponseTemplates:
+              application/json: '{"message": "no execution for this orderId"}'
+          - StatusCode: '502'
+            SelectionPattern: '5\d{2}'
+            ResponseTemplates:
+              application/json: '{"message": "workflow service unavailable"}'
+      MethodResponses:
+        - { StatusCode: '200', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '404', ResponseModels: { application/json: Empty } }
+        - { StatusCode: '502', ResponseModels: { application/json: Empty } }
+
+  # A Deployment is a snapshot of the API: rename this resource (ApiDeployment2, ...) after changing methods.
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [OrdersPost, OrderGet, ExecutionGet]
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: order saga API
+
+  # Account-level CloudWatch role for API Gateway logs (singleton per account/Region: remove this
+  # resource and the DependsOn below if another stack already manages it).
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      Description: !Sub '${Environment} stage'
+      TracingEnabled: true   # API Gateway segment is the root of the trace; the saga continues it
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","caller":"$context.identity.caller",
+          "requestTime":"$context.requestTime","method":"$context.httpMethod","path":"$context.path",
+          "status":"$context.status","latency":"$context.responseLatency","integrationStatus":"$context.integrationStatus",
+          "error":"$context.error.message","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true
+          LoggingLevel: !If [IsProd, ERROR, INFO]
+          DataTraceEnabled: false   # never log request/response bodies (customer data)
+          ThrottlingRateLimit: !Ref ThrottleRateLimit
+          ThrottlingBurstLimit: !Ref ThrottleBurstLimit
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  StateMachineArn:
+    Value: !Ref StateMachine
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachineArn'
+  StateMachineName:
+    Value: !GetAtt StateMachine.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachineName'
+  StateMachineLogGroupName:
+    Value: !Ref StateMachineLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachineLogGroupName'
+  ApprovalQueueUrl:
+    Description: Where task tokens of orders awaiting approval are parked
+    Value: !Ref ApprovalQueue
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApprovalQueueUrl'
+  ApprovalQueueName:
+    Value: !GetAtt ApprovalQueue.QueueName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApprovalQueueName'
+  ApiId:
+    Value: !Ref RestApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiId'
+  ApiStageName:
+    Value: !Ref StageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiStageName'
+  ApiUrl:
+    Description: Invoke URL of the stage
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ApiUrl'
+  ReserveInventoryFunctionName:
+    Value: !Ref ReserveInventoryFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReserveInventoryFunctionName'
+  ReleaseInventoryFunctionName:
+    Value: !Ref ReleaseInventoryFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ReleaseInventoryFunctionName'
+  ChargePaymentFunctionName:
+    Value: !Ref ChargePaymentFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ChargePaymentFunctionName'
+  RefundPaymentFunctionName:
+    Value: !Ref RefundPaymentFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RefundPaymentFunctionName'
+  CreateShipmentFunctionName:
+    Value: !Ref CreateShipmentFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CreateShipmentFunctionName'

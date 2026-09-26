@@ -1,0 +1,436 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 22 Cost optimization | Layer 30 - observability.
+  Hourly inventory function that publishes waste metrics (Spot vs on-demand instances, stopped
+  instances, unattached volumes, idle Elastic IPs, gp2 volumes, estimated monthly waste), alarms on
+  waste and on idle or expensive resources (unattached volumes, idle database, NAT data processing),
+  EventBridge forwarding of AWS Config non-compliance to the FinOps topic, and a cost dashboard
+  (billing metrics from us-east-1, Spot share, schedules in action, S3 by storage class, DynamoDB
+  consumed vs provisioned, waste counters).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [NatGbPerDayThreshold, MonthlyWasteUsdThreshold, IdleDatabaseDays]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  NatGbPerDayThreshold:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: >-
+      GB processed per day by the NAT gateway above which a ticket is opened (50 GB/day is about
+      USD 68/month of data processing; an interface endpoint costs about USD 7.30/month + 0.01/GB).
+  MonthlyWasteUsdThreshold:
+    Type: Number
+    Default: 20
+    MinValue: 0
+    Description: Estimated monthly cost of unattached volumes and idle Elastic IPs above which a ticket is opened.
+  IdleDatabaseDays:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 14
+    Description: Consecutive days without a single database connection before the idle-database ticket.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Inventory function. Cost Explorer tells you what you paid yesterday; this tells you what you
+  # are wasting right now. It runs hourly, calls a handful of EC2 Describe APIs (free) and publishes
+  # eight metrics. No agent, no third-party tool, USD 0.02/month of Lambda.
+  # ---------------------------------------------------------------------------
+  InventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cost-optimization/inventory'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  InventoryFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-cost-inventory'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: inventory
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt InventoryLogGroup.Arn
+              - Sid: DescribeResources
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeAddresses
+                Resource: '*'   # EC2 Describe* APIs have no resource-level permissions
+              - Sid: PublishMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': !Sub '${ProjectName}/${Environment}/cost' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InventoryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-cost-inventory'
+      Description: Publishes waste and Spot-share metrics from EC2 inventory - app-patterns-on-aws 22
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60
+      Role: !GetAtt InventoryFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        LogGroup: !Ref InventoryLogGroup
+      Environment:
+        Variables:
+          METRIC_NAMESPACE: !Sub '${ProjectName}/${Environment}/cost'
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+
+          import boto3
+
+          ec2 = boto3.client("ec2")
+          cw = boto3.client("cloudwatch")
+          NS = os.environ["METRIC_NAMESPACE"]
+          log = logging.getLogger()
+          # Indicative us-east-1 list prices used for the waste estimate (USD per month).
+          GP3_GB_MONTH = 0.08
+          PUBLIC_IPV4_MONTH = 3.65   # every public IPv4 address is billed, attached or not
+
+
+          def paginate(method, key, **kwargs):
+              for page in ec2.get_paginator(method).paginate(**kwargs):
+                  yield from page[key]
+
+
+          def handler(event, context):
+              spot = on_demand = stopped = 0
+              for reservation in paginate("describe_instances", "Reservations",
+                                          Filters=[{"Name": "instance-state-name", "Values": ["running", "stopped"]}]):
+                  for i in reservation["Instances"]:
+                      if i["State"]["Name"] == "stopped":
+                          stopped += 1          # stopped instances still pay for EBS and public IPv4
+                      elif i.get("InstanceLifecycle") == "spot":
+                          spot += 1
+                      else:
+                          on_demand += 1
+              unattached = list(paginate("describe_volumes", "Volumes",
+                                         Filters=[{"Name": "status", "Values": ["available"]}]))
+              unattached_gb = sum(v["Size"] for v in unattached)
+              gp2 = sum(1 for _ in paginate("describe_volumes", "Volumes",
+                                            Filters=[{"Name": "volume-type", "Values": ["gp2"]}]))
+              idle_ips = [a for a in ec2.describe_addresses()["Addresses"] if "AssociationId" not in a]
+              waste = round(unattached_gb * GP3_GB_MONTH + len(idle_ips) * PUBLIC_IPV4_MONTH, 2)
+              metrics = {
+                  "SpotInstances": (spot, "Count"),
+                  "OnDemandInstances": (on_demand, "Count"),
+                  "StoppedInstances": (stopped, "Count"),
+                  "UnattachedVolumes": (len(unattached), "Count"),
+                  "UnattachedVolumeGb": (unattached_gb, "Gigabytes"),
+                  "UnassociatedElasticIps": (len(idle_ips), "Count"),
+                  "Gp2Volumes": (gp2, "Count"),
+                  "EstimatedMonthlyWasteUsd": (waste, "None"),
+              }
+              cw.put_metric_data(Namespace=NS, MetricData=[
+                  {"MetricName": name, "Value": value, "Unit": unit} for name, (value, unit) in metrics.items()])
+              summary = {name: value for name, (value, unit) in metrics.items()}
+              log.info(json.dumps({"event": "inventory", **summary}))
+              return summary
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+        - { Key: ManagedBy, Value: cloudformation }
+  InventorySchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-cost-inventory'
+      Description: Run the cost inventory function every hour
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Id: inventory-function
+          Arn: !GetAtt InventoryFunction.Arn
+  InventoryInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref InventoryFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt InventorySchedule.Arn
+
+  # ---------------------------------------------------------------------------
+  # Waste alarms. None of these page anyone: they open tickets for the weekly FinOps review.
+  # ---------------------------------------------------------------------------
+  UnattachedVolumesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-unattached-volumes'
+      AlarmDescription: At least one EBS volume has been unattached for 24 hours. Snapshot it if the data matters, then delete it.
+      Namespace: !Sub '${ProjectName}/${Environment}/cost'
+      MetricName: UnattachedVolumes
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 24
+      DatapointsToAlarm: 24
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  MonthlyWasteAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-monthly-waste'
+      AlarmDescription: Estimated monthly cost of unattached volumes and idle public IPv4 addresses is above the threshold
+      Namespace: !Sub '${ProjectName}/${Environment}/cost'
+      MetricName: EstimatedMonthlyWasteUsd
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 6
+      DatapointsToAlarm: 6
+      Threshold: !Ref MonthlyWasteUsdThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  IdleDatabaseAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-idle-database'
+      AlarmDescription: >-
+        The database has had zero connections for several days. Stop it (non-prod already stops at
+        night), snapshot and delete it, or move to Aurora Serverless v2 which scales to a fraction of
+        an instance.
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+      Statistic: Maximum
+      Period: 86400
+      EvaluationPeriods: !Ref IdleDatabaseDays
+      Threshold: 0
+      ComparisonOperator: LessThanOrEqualToThreshold
+      TreatMissingData: notBreaching   # a stopped instance publishes nothing, and that is fine
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  NatDataProcessingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-nat-data-processing'
+      AlarmDescription: >-
+        The NAT gateway processed more data in a day than the threshold. Find the destination with
+        VPC flow logs; if it is an AWS service, add a gateway endpoint (S3, DynamoDB: free) or an
+        interface endpoint (USD 7.30/month + 0.01/GB vs 0.045/GB through NAT).
+      Metrics:
+        - Id: inbytes
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/NATGateway
+              MetricName: BytesInFromSource
+              Dimensions:
+                - Name: NatGatewayId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayId'
+            Period: 86400
+            Stat: Sum
+        - Id: outbytes
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/NATGateway
+              MetricName: BytesOutToDestination
+              Dimensions:
+                - Name: NatGatewayId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayId'
+            Period: 86400
+            Stat: Sum
+        - Id: gb
+          Label: GB processed per day
+          ReturnData: true
+          Expression: (FILL(inbytes, 0) + FILL(outbytes, 0)) / 1073741824
+      EvaluationPeriods: 1
+      Threshold: !Ref NatGbPerDayThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # AWS Config compliance changes for this pattern's rules (required tags, unattached volumes,
+  # stopped instances, missing lifecycle) become FinOps notifications.
+  # ---------------------------------------------------------------------------
+  ConfigNonCompliantRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-config-noncompliant'
+      Description: A resource became NON_COMPLIANT with one of the cost governance Config rules
+      State: ENABLED
+      EventPattern:
+        source: [aws.config]
+        detail-type: [Config Rules Compliance Change]
+        detail:
+          configRuleName:
+            - prefix: !Sub '${ProjectName}-${Environment}-'
+          newEvaluationResult:
+            complianceType: [NON_COMPLIANT]
+      Targets:
+        - Id: finops-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              rule: $.detail.configRuleName
+              resourceType: $.detail.resourceType
+              resourceId: $.detail.resourceId
+            InputTemplate: '"Config rule <rule>: <resourceType> <resourceId> is NON_COMPLIANT"'
+
+  # ---------------------------------------------------------------------------
+  # Cost dashboard. Billing metrics live in us-east-1 whatever the Region of the stack; a
+  # dashboard widget can point at another Region, an alarm cannot (hence the billing alarm in
+  # layer 00 is us-east-1 only).
+  # ---------------------------------------------------------------------------
+  CostDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-cost'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - cost. Row 1: the bill. Row 2: compute levers (Spot share, schedules, right-sizing). Row 3: data transfer and storage tiers. Row 4: waste counters and tickets." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 6, "height": 6,
+                "properties": { "title": "Month-to-date estimated charges (USD)", "region": "us-east-1", "view": "singleValue", "stat": "Maximum", "period": 21600,
+                  "metrics": [ [ "AWS/Billing", "EstimatedCharges", "Currency", "USD", { "label": "account total" } ] ] } },
+              { "type": "metric", "x": 6, "y": 1, "width": 9, "height": 6,
+                "properties": { "title": "Estimated charges, account total (USD, resets monthly)", "region": "us-east-1", "view": "timeSeries", "stat": "Maximum", "period": 21600,
+                  "metrics": [ [ "AWS/Billing", "EstimatedCharges", "Currency", "USD" ] ] } },
+              { "type": "metric", "x": 15, "y": 1, "width": 9, "height": 6,
+                "properties": { "title": "Estimated charges by service (USD)", "region": "us-east-1", "view": "timeSeries", "stat": "Maximum", "period": 21600,
+                  "metrics": [ [ "AWS/Billing", "EstimatedCharges", "ServiceName", "AmazonEC2", "Currency", "USD" ],
+                               [ "...", "AmazonRDS", ".", "." ],
+                               [ "...", "AmazonS3", ".", "." ],
+                               [ "...", "AWSDataTransfer", ".", "." ],
+                               [ "...", "AmazonCloudWatch", ".", "." ],
+                               [ "...", "AmazonDynamoDB", ".", "." ],
+                               [ "...", "AWSConfig", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Spot vs on-demand instances (account)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "stat": "Maximum", "period": 3600,
+                  "metrics": [ [ "${Namespace}", "SpotInstances" ],
+                               [ ".", "OnDemandInstances" ],
+                               [ ".", "StoppedInstances" ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Fleet capacity: desired vs in service (office-hours schedule visible in non-prod)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "AWS/AutoScaling", "GroupDesiredCapacity", "AutoScalingGroupName", "${AsgName}" ],
+                               [ ".", "GroupInServiceInstances", ".", "." ],
+                               [ ".", "GroupMaxSize", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Right-sizing: fleet CPU % and database CPU % / connections", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}", { "stat": "Average", "label": "fleet CPU %" } ],
+                               [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbId}", { "stat": "Average", "label": "db CPU %" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum", "yAxis": "right", "label": "db connections" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 100 } } } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "NAT gateway data processed (GB / day, USD 0.045 each)", "region": "${AWS::Region}", "view": "timeSeries", "period": 86400,
+                  "metrics": [ [ "AWS/NATGateway", "BytesInFromSource", "NatGatewayId", "${NatId}", { "stat": "Sum", "id": "i", "visible": false } ],
+                               [ ".", "BytesOutToDestination", ".", ".", { "stat": "Sum", "id": "o", "visible": false } ],
+                               [ { "expression": "(FILL(i, 0) + FILL(o, 0)) / 1073741824", "label": "GB processed", "id": "gb" } ] ],
+                  "annotations": { "horizontal": [ { "value": ${NatGbPerDayThreshold}, "label": "ticket" } ] } } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "S3 data bucket by storage class (bytes, daily)", "region": "${AWS::Region}", "view": "timeSeries", "stacked": true, "stat": "Average", "period": 86400,
+                  "metrics": [ [ "AWS/S3", "BucketSizeBytes", "BucketName", "${DataBucket}", "StorageType", "StandardStorage" ],
+                               [ "...", "IntelligentTieringFAStorage" ],
+                               [ "...", "IntelligentTieringIAStorage" ],
+                               [ "...", "IntelligentTieringAIAStorage" ],
+                               [ "...", "IntelligentTieringAAStorage" ],
+                               [ "...", "IntelligentTieringDAAStorage" ],
+                               [ "...", "StandardIAStorage" ],
+                               [ "...", "GlacierStorage" ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "DynamoDB: consumed vs provisioned read capacity (units/s)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${TableName}", { "stat": "Sum", "id": "c", "visible": false } ],
+                               [ { "expression": "c / PERIOD(c)", "label": "consumed RCU/s", "id": "crs" } ],
+                               [ "AWS/DynamoDB", "ProvisionedReadCapacityUnits", "TableName", "${TableName}", { "stat": "Average", "label": "provisioned RCU (prod only)" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 12, "height": 5,
+                "properties": { "title": "Waste right now", "region": "${AWS::Region}", "view": "singleValue", "stat": "Maximum", "period": 3600,
+                  "metrics": [ [ "${Namespace}", "UnattachedVolumes", { "label": "unattached volumes" } ],
+                               [ ".", "UnattachedVolumeGb", { "label": "unattached GB" } ],
+                               [ ".", "UnassociatedElasticIps", { "label": "idle public IPv4" } ],
+                               [ ".", "StoppedInstances", { "label": "stopped instances" } ],
+                               [ ".", "Gp2Volumes", { "label": "gp2 volumes (move to gp3)" } ],
+                               [ ".", "EstimatedMonthlyWasteUsd", { "label": "est. waste USD/month" } ] ] } },
+              { "type": "alarm", "x": 12, "y": 19, "width": 6, "height": 5,
+                "properties": { "title": "FinOps tickets", "alarms": [
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${UnattachedVolumesAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${MonthlyWasteAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${IdleDatabaseAlarm}",
+                  "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${NatDataProcessingAlarm}" ] } },
+              { "type": "text", "x": 18, "y": 19, "width": 6, "height": 5,
+                "properties": { "markdown": "### Weekly FinOps review\n1. Cost Explorer: group by Cost Category `${ProjectName}-${Environment}-team`, filter untagged\n2. Compute Optimizer: EC2, EBS, Lambda, RDS findings\n3. Trusted Advisor: cost optimization checks\n4. Savings Plans: coverage and utilization reports\n5. Close the tickets on this dashboard" } }
+            ]
+          }
+        - Namespace: !Sub '${ProjectName}/${Environment}/cost'
+          AsgName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          DbId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+          NatId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-NatGatewayId'
+          DataBucket:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataBucketName'
+          TableName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-TableName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${CostDashboard}'
+  InventoryFunctionName:
+    Value: !Ref InventoryFunction
+  CostMetricNamespace:
+    Value: !Sub '${ProjectName}/${Environment}/cost'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CostMetricNamespace'

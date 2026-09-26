@@ -1,0 +1,199 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 15 Multi-Region active-active | Layer 00 - global table.
+  Amazon DynamoDB global table with one replica per Region (primary + secondary), on-demand
+  capacity, point-in-time recovery and deletion protection per replica, streams (required for
+  replication), TTL and optional multi-Region strong consistency (MRSC) with a witness Region.
+  Deploy this template ONCE, in the primary Region; both regional stacks (layer 10) reference the
+  table by name.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Regions }
+        Parameters: [SecondaryRegion, ConsistencyMode, WitnessRegion]
+      - Label: { default: Encryption (optional customer-managed keys) }
+        Parameters: [PrimaryRegionKmsKeyArn, SecondaryRegionKmsKeyArn]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  SecondaryRegion:
+    Type: String
+    Default: us-west-2
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    Description: >-
+      Second Region that hosts a full replica of the table and a full copy of the application.
+      Must differ from the Region this stack is deployed in (the primary Region).
+  ConsistencyMode:
+    Type: String
+    Default: EVENTUAL
+    AllowedValues: [EVENTUAL, STRONG]
+    Description: >-
+      EVENTUAL (default): replicas converge within about a second, conflicts resolve last-writer-wins,
+      writes are local and fast. STRONG (multi-Region strong consistency, MRSC): every write is
+      acknowledged by a quorum across Regions before it returns (higher write latency, no stale reads
+      with ConsistentRead=true). STRONG requires three Regions: the two replicas plus a witness.
+  WitnessRegion:
+    Type: String
+    Default: us-east-2
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    Description: >-
+      Only used when ConsistencyMode is STRONG. A witness stores the replication log (not the data)
+      and provides the third vote of the quorum without the cost of a full replica.
+  PrimaryRegionKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. ARN of a customer-managed KMS key in the primary Region for the primary replica.
+      Leave empty (with SecondaryRegionKmsKeyArn also empty) to use the AWS managed key aws/dynamodb.
+  SecondaryRegionKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. ARN of a customer-managed KMS key in the secondary Region for the secondary replica.
+      A KMS multi-Region key pair (primary key + replica key) is the usual choice, because the same
+      key material then decrypts exports and backups in either Region.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  UseStrongConsistency: !Equals [!Ref ConsistencyMode, STRONG]
+  # Customer-managed keys are all-or-nothing: every replica of a CMK-encrypted table needs a key in
+  # its own Region (KMS keys never leave their Region).
+  UseCustomerManagedKeys: !And
+    - !Not [!Equals [!Ref PrimaryRegionKmsKeyArn, '']]
+    - !Not [!Equals [!Ref SecondaryRegionKmsKeyArn, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # The global table. One AWS::DynamoDB::GlobalTable resource describes every replica; DynamoDB
+  # creates the replica tables in the other Regions and wires the replication for us.
+  #
+  # Why global tables and not "a table per Region plus our own sync": replication is managed,
+  # ordered per item, encrypted in transit, and every replica accepts writes, so each Region's
+  # application talks only to its local replica (single-digit millisecond reads and writes).
+  #
+  # Design notes reflected below:
+  #   * BillingMode PAY_PER_REQUEST: capacity follows traffic in each Region independently and
+  #     there is no auto scaling to keep in lockstep between replicas.
+  #   * Streams NEW_AND_OLD_IMAGES: mandatory for replication, and also what a change-data-capture
+  #     consumer (search index, audit trail) would read.
+  #   * PITR per replica: continuous backups protect against logical corruption, which replication
+  #     happily copies to every Region within a second.
+  #   * DeletionProtectionEnabled in prod: a stack deletion or a wrong CLI call cannot drop the table.
+  # ---------------------------------------------------------------------------
+  GlobalTable:
+    Type: AWS::DynamoDB::GlobalTable
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      # Deterministic name: the regional stacks (deployed in Regions where this stack's exports
+      # do not exist) build the table ARN from ProjectName/Environment and AWS::Region.
+      TableName: !Sub '${ProjectName}-${Environment}-items'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      # Single-table design: pk groups every item of one entity (a tenant, a customer, an order)
+      # into one partition, sk sorts inside it. Keeping an entity's items together is what lets
+      # the application give each entity a "home Region" for writes and avoid cross-Region conflicts.
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      # TTL: expired items are deleted in every replica (the delete replicates like any write).
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      # SSEEnabled true with SSEType KMS means: AWS managed key (aws/dynamodb) unless a replica
+      # specifies its own customer-managed key below. Either way the data is encrypted at rest;
+      # a customer-managed key adds key policies, rotation control and a per-key CloudTrail trail.
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+      # EVENTUAL: last-writer-wins on the item's update timestamp. STRONG (MRSC): quorum writes.
+      MultiRegionConsistency: !Ref ConsistencyMode
+      # MRSC needs three votes. The witness holds only the replication log, so it costs a fraction
+      # of a replica and cannot serve reads or writes.
+      GlobalTableWitnesses: !If
+        - UseStrongConsistency
+        - [{ Region: !Ref WitnessRegion }]
+        - !Ref AWS::NoValue
+      Replicas:
+        # --- primary Region: the Region this stack is deployed in ----------------------------
+        - Region: !Ref AWS::Region
+          PointInTimeRecoverySpecification:
+            PointInTimeRecoveryEnabled: true
+          DeletionProtectionEnabled: !If [IsProd, true, false]
+          ContributorInsightsSpecification:
+            Enabled: !If [IsProd, true, false]   # hot-key analysis; billed per rule, so prod only
+          TableClass: STANDARD
+          SSESpecification: !If
+            - UseCustomerManagedKeys
+            - KMSMasterKeyId: !Ref PrimaryRegionKmsKeyArn
+            - !Ref AWS::NoValue
+          Tags:
+            - { Key: Project, Value: !Ref ProjectName }
+            - { Key: Environment, Value: !Ref Environment }
+            - { Key: Pattern, Value: 15-multi-region-active-active }
+            - { Key: ManagedBy, Value: cloudformation }
+            - { Key: RegionRole, Value: primary }
+        # --- secondary Region: identical settings, its own key ------------------------------
+        - Region: !Ref SecondaryRegion
+          PointInTimeRecoverySpecification:
+            PointInTimeRecoveryEnabled: true
+          DeletionProtectionEnabled: !If [IsProd, true, false]
+          ContributorInsightsSpecification:
+            Enabled: !If [IsProd, true, false]
+          TableClass: STANDARD
+          SSESpecification: !If
+            - UseCustomerManagedKeys
+            - KMSMasterKeyId: !Ref SecondaryRegionKmsKeyArn
+            - !Ref AWS::NoValue
+          Tags:
+            - { Key: Project, Value: !Ref ProjectName }
+            - { Key: Environment, Value: !Ref Environment }
+            - { Key: Pattern, Value: 15-multi-region-active-active }
+            - { Key: ManagedBy, Value: cloudformation }
+            - { Key: RegionRole, Value: secondary }
+
+Outputs:
+  TableName:
+    Description: Name of the global table (identical in every Region)
+    Value: !Ref GlobalTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableName'
+  TableArnPrimary:
+    Description: ARN of the replica in the primary Region
+    Value: !GetAtt GlobalTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableArn'
+  TableStreamArnPrimary:
+    Description: Stream ARN of the replica in the primary Region (change data capture consumers attach here)
+    Value: !GetAtt GlobalTable.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableStreamArn'
+  TableArnSecondary:
+    Description: ARN of the replica in the secondary Region (built by convention, exports do not cross Regions)
+    Value: !Sub 'arn:${AWS::Partition}:dynamodb:${SecondaryRegion}:${AWS::AccountId}:table/${GlobalTable}'
+  ConsistencyMode:
+    Value: !Ref ConsistencyMode
+  Replicas:
+    Value: !If
+      - UseStrongConsistency
+      - !Sub '${AWS::Region}, ${SecondaryRegion} (witness: ${WitnessRegion})'
+      - !Sub '${AWS::Region}, ${SecondaryRegion}'

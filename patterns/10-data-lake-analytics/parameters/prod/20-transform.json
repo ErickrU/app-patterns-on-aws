@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "WorkerType", "ParameterValue": "G.1X" },
+  { "ParameterKey": "MaxWorkersProd", "ParameterValue": "10" },
+  { "ParameterKey": "JobTimeoutMinutes", "ParameterValue": "120" },
+  { "ParameterKey": "ScheduleExpression", "ParameterValue": "cron(30 3 * * ? *)" },
+  { "ParameterKey": "ScheduleTimezone", "ParameterValue": "UTC" },
+  { "ParameterKey": "ScheduleState", "ParameterValue": "ENABLED" },
+  { "ParameterKey": "WorkflowTimeoutSeconds", "ParameterValue": "14400" }
+]

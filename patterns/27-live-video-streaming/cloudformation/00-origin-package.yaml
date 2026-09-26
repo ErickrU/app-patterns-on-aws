@@ -1,0 +1,358 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 27 Live video streaming | Layer 00 - origin (package).
+  AWS Elemental MediaPackage v2 channel group, CMAF-ingest channel and two origin endpoints
+  (standard HLS + DASH with start-over and a time-delayed manifest, and low-latency HLS), plus the
+  pattern's customer-managed KMS key and SNS alarm topic. Deployed first because the encoder
+  (layer 10) must be pointed at an existing origin, exactly like CloudFront needs its origin.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Packaging }
+        Parameters: [SegmentDurationSeconds, ManifestWindowSeconds, TimeDelaySeconds]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  SegmentDurationSeconds:
+    Type: Number
+    Default: 4
+    AllowedValues: [2, 4, 6]
+    Description: >-
+      Segment duration of the standard (HLS + DASH) endpoint. Must be a multiple of the 2-second
+      segments the encoder produces (layer 10). Longer segments = fewer requests and better cache
+      efficiency, but higher latency (players buffer ~3 segments).
+  ManifestWindowSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 30
+    MaxValue: 3600
+    Description: How much of the recent past the live manifests list (the seekable DVR window in the player).
+  TimeDelaySeconds:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 3600
+    Description: >-
+      Delay applied to the "delayed" HLS manifest (a compliance/broadcast-delay feed). Must be
+      smaller than the start-over window (1 h in dev, 4 h in prod).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the pattern (SNS alarm topic, media/archive bucket, log
+  # groups, scheduler dead-letter queue). Live video itself is not encrypted with this key:
+  # segments are public-by-design content protected by the CDN (and DRM when needed).
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} live streaming pattern key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # CloudWatch Logs encrypts the pattern's log groups (CloudFront access logs in layer 20).
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # CloudWatch Alarms and EventBridge (channel state / alert rules in layer 30) publish
+          # encrypted messages to the alarm topic; SNS needs the key to deliver them.
+          - Sid: AllowSnsCloudWatchAndEventBridge
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). Every alarm and every MediaLive state/alert event publishes here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          # EventBridge rules (layer 30) forward MediaLive channel state changes and alerts.
+          - Sid: AllowEventBridgeRules
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # MediaPackage v2. A channel group is the unit of egress (one hostname, the *origin* the CDN
+  # talks to); a channel receives the encoder's CMAF segments on two ingest endpoints (one per
+  # MediaLive pipeline); origin endpoints re-package the same content into the formats players
+  # ask for. MediaPackage is a just-in-time packager: it stores a rolling window of segments and
+  # answers manifest/segment requests, it never sees the viewer count because CloudFront does.
+  # ---------------------------------------------------------------------------
+  ChannelGroup:
+    Type: AWS::MediaPackageV2::ChannelGroup
+    Properties:
+      ChannelGroupName: !Sub '${ProjectName}-${Environment}'
+      Description: !Sub '${ProjectName} ${Environment} live event origin (app-patterns-on-aws 27)'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Ref on MediaPackage v2 resources returns the ARN, so names are spelled out and ordering is made
+  # explicit with DependsOn (group -> channel -> endpoints).
+  Channel:
+    Type: AWS::MediaPackageV2::Channel
+    DependsOn: ChannelGroup
+    Properties:
+      ChannelGroupName: !Sub '${ProjectName}-${Environment}'
+      ChannelName: live
+      Description: CMAF ingest from the MediaLive channel (layer 10)
+      # CMAF ingest is what MediaLive's "MediaPackage v2" output group sends. It carries per-segment
+      # quality scores (MQCS) that let MediaPackage pick the healthier of the two pipelines.
+      InputType: CMAF
+      InputSwitchConfiguration:
+        # prod: two pipelines feed two ingest endpoints; switch to the better one automatically.
+        # dev: a single pipeline, nothing to switch to.
+        MQCSInputSwitching: !If [IsProd, true, false]
+      OutputHeaderConfiguration:
+        PublishMQCS: true   # exposes the quality score to the CDN/players as a response header
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Standard-latency endpoint: HLS and DASH from one set of CMAF segments (no duplication of
+  # storage or ingest). ~20-30 s glass-to-glass with 4 s segments and default player buffers.
+  StandardEndpoint:
+    Type: AWS::MediaPackageV2::OriginEndpoint
+    DependsOn: Channel
+    Properties:
+      ChannelGroupName: !Sub '${ProjectName}-${Environment}'
+      ChannelName: live
+      OriginEndpointName: standard
+      Description: HLS + DASH, standard latency, start-over window
+      ContainerType: CMAF
+      Segment:
+        SegmentName: segment
+        SegmentDurationSeconds: !Ref SegmentDurationSeconds
+        IncludeIframeOnlyStreams: true   # trick-play thumbnails/scrubbing in players that support it
+        Scte:
+          ScteFilter: [SPLICE_INSERT, PROGRAM, BREAK]   # pass SCTE-35 ad/program markers through
+      # Start-over: keep this many seconds of segments so players can rewind to the beginning of
+      # the event (?start=... query) and so the delayed manifest below has content to delay.
+      StartoverWindowSeconds: !If [IsProd, 14400, 3600]
+      HlsManifests:
+        - ManifestName: index
+          ChildManifestName: index_rendition
+          ManifestWindowSeconds: !Ref ManifestWindowSeconds
+          ProgramDateTimeIntervalSeconds: 6   # EXT-X-PROGRAM-DATE-TIME lets players sync to wall clock
+          ScteHls:
+            AdMarkerHls: DATERANGE
+        # Broadcast-delay feed (e.g. a compliance buffer). Same segments, manifest lags by N seconds.
+        - ManifestName: delayed
+          ChildManifestName: delayed_rendition
+          ManifestWindowSeconds: !Ref ManifestWindowSeconds
+          FilterConfiguration:
+            TimeDelaySeconds: !Ref TimeDelaySeconds
+      DashManifests:
+        - ManifestName: index
+          ManifestWindowSeconds: !Ref ManifestWindowSeconds
+          MinUpdatePeriodSeconds: !Ref SegmentDurationSeconds
+          MinBufferTimeSeconds: 10
+          SuggestedPresentationDelaySeconds: 12     # 3 x 4 s segments behind the live edge
+          SegmentTemplateFormat: NUMBER_WITH_TIMELINE
+          PeriodTriggers: [NONE]
+          UtcTiming:
+            TimingMode: UTC_DIRECT      # wall-clock signalled in the MPD itself, no external time server
+          ScteDash:
+            AdMarkerDash: XML
+      # If the source is lost, serve 4xx quickly instead of a stale manifest so players fall back
+      # to their own slate rather than looping the last segments.
+      ForceEndpointErrorConfiguration:
+        EndpointErrorConditions: [STALE_MANIFEST, INCOMPLETE_MANIFEST]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Low-latency HLS endpoint (~3-6 s glass-to-glass). Shorter segments, partial segments and
+  # blocking playlist reloads (RFC 8216bis). Separate endpoint because segment duration is an
+  # endpoint-level setting and the two feeds have different cache/latency trade-offs.
+  LowLatencyEndpoint:
+    Type: AWS::MediaPackageV2::OriginEndpoint
+    DependsOn: Channel
+    Properties:
+      ChannelGroupName: !Sub '${ProjectName}-${Environment}'
+      ChannelName: live
+      OriginEndpointName: low-latency
+      Description: Low-latency HLS (partial segments, blocking reloads)
+      ContainerType: CMAF
+      Segment:
+        SegmentName: segment
+        SegmentDurationSeconds: 2      # matches the encoder's segment length exactly
+        IncludeIframeOnlyStreams: false
+      StartoverWindowSeconds: 300      # short: LL-HLS viewers watch the live edge, not the archive
+      LowLatencyHlsManifests:
+        - ManifestName: index
+          ChildManifestName: index_rendition
+          ManifestWindowSeconds: 30
+          ProgramDateTimeIntervalSeconds: 2
+      ForceEndpointErrorConfiguration:
+        EndpointErrorConditions: [STALE_MANIFEST, INCOMPLETE_MANIFEST]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # No origin endpoint policy here: the policies that restrict the endpoints to the CloudFront
+  # distribution (Origin Access Control) live in layer 20, because they must reference the
+  # distribution ARN. Until layer 20 is deployed the endpoints are reachable only with SigV4
+  # credentials that hold mediapackagev2:GetObject (there is no anonymous access by default).
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  ChannelGroupName:
+    Value: !Sub '${ProjectName}-${Environment}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+  ChannelGroupArn:
+    Value: !GetAtt ChannelGroup.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpChannelGroupArn'
+  ChannelGroupEgressDomain:
+    Description: Hostname CloudFront uses as origin (layer 20). Never hand this to viewers.
+    Value: !GetAtt ChannelGroup.EgressDomain
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpEgressDomain'
+  ChannelName:
+    Value: live
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpChannelName'
+  ChannelArn:
+    Description: MediaLive's role gets mediapackagev2:PutObject on this ARN (layer 10)
+    Value: !GetAtt Channel.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpChannelArn'
+  IngestEndpointUrls:
+    Description: CMAF ingest URLs (MediaLive resolves them itself from the channel group/name)
+    Value: !Join [', ', !GetAtt Channel.IngestEndpointUrls]
+  StandardEndpointName:
+    Value: standard
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+  StandardEndpointArn:
+    Value: !GetAtt StandardEndpoint.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpStandardEndpointArn'
+  LowLatencyEndpointName:
+    Value: low-latency
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointName'
+  LowLatencyEndpointArn:
+    Value: !GetAtt LowLatencyEndpoint.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointArn'
+  OriginHlsManifestUrl:
+    Description: HLS manifest on the origin (for debugging with SigV4 only; viewers use CloudFront)
+    Value: !Select [0, !GetAtt StandardEndpoint.HlsManifestUrls]
+  OriginDashManifestUrl:
+    Value: !Select [0, !GetAtt StandardEndpoint.DashManifestUrls]
+  OriginLowLatencyHlsManifestUrl:
+    Value: !Select [0, !GetAtt LowLatencyEndpoint.LowLatencyHlsManifestUrls]

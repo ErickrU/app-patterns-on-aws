@@ -1,0 +1,3 @@
+[
+  { "ParameterKey": "NoncurrentVersionRetentionDays", "ParameterValue": "90" }
+]

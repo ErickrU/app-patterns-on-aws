@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "InstanceTypeProd", "ParameterValue": "m7g.large" },
+  { "ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:us-east-1:123456789012:certificate/REPLACE-WITH-REGIONAL-CERT" },
+  { "ParameterKey": "RestrictToCloudFront", "ParameterValue": "true" }
+]

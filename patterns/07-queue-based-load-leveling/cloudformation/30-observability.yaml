@@ -1,0 +1,643 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 07 Queue-based load leveling | Layer 30 - observability.
+  CloudWatch alarms for the ingest API (5xx, 4xx spike, p99 latency), the work queue (age of the
+  oldest message as the SLA signal, sustained depth as the capacity signal), the dead-letter queue
+  (anything parked), the Lambda consumer (errors, throttles, near-timeout), the Fargate fleet
+  (desired vs running gap, CPU, fleet at its scaling ceiling) and the optional FIFO pair; a
+  composite "queue pipeline unhealthy" alarm to page on; and a dashboard that follows a job from
+  the API through the queue to the consumers.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Queue thresholds }
+        Parameters: [BacklogAgeThresholdSeconds, QueueDepthThreshold, EnableFifoVariant]
+      - Label: { default: Consumer thresholds }
+        Parameters: [ConsumerErrorThreshold]
+      - Label: { default: API thresholds }
+        Parameters: [Api5xxThreshold, Api4xxSpikeThreshold, ApiLatencyP99ThresholdMs]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  BacklogAgeThresholdSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    Description: >-
+      Age of the oldest message in the work queue (seconds) above which the SLA alarm fires. This is
+      the promise "an accepted job starts within N seconds". A value below the queue's visibility
+      timeout (360 s in layer 10) means a poison message being retried can trip it; a value above it
+      means a single retry never pages anyone. Depth is not the SLA signal, age is.
+  QueueDepthThreshold:
+    Type: Number
+    Default: 1000
+    MinValue: 1
+    Description: >-
+      Visible messages that must be exceeded for 10 consecutive minutes before the depth alarm fires.
+      A deep queue during a burst is the pattern working; a deep queue that does not shrink means the
+      drain rate is below the arrival rate (raise the consumer ceilings or throttle producers harder).
+  EnableFifoVariant:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Must match layer 10. Adds age and dead-letter alarms plus dashboard widgets for the FIFO queue pair.
+  ConsumerErrorThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: >-
+      Lambda consumer invocation errors per 5 minutes that trigger the error alarm. Records reported
+      through ReportBatchItemFailures are not invocation errors; they surface as JobsFailed (EMF) and,
+      after MaxReceiveCount receives, as dead-letter queue depth.
+  Api5xxThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: 5xx responses from the ingest API per 5 minutes (SQS or KMS unavailable, integration role broken) that trigger the alarm.
+  Api4xxSpikeThreshold:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: >-
+      4xx responses per 5 minutes that trigger the spike alarm. 429 means the throttle is pushing back
+      on producers (back-pressure working, but producers that do not retry are losing jobs), 400 means
+      invalid bodies, 403 a missing or wrong API key.
+  ApiLatencyP99ThresholdMs:
+    Type: Number
+    Default: 1000
+    MinValue: 100
+    Description: >-
+      p99 latency (milliseconds) of the synchronous ingest path above which the latency alarm fires.
+      API Gateway to SQS normally completes in well under 100 ms; sustained p99 above one second means
+      SQS or KMS is slow (IntegrationLatency on the dashboard tells which side).
+
+Conditions:
+  Fifo: !Equals [!Ref EnableFifoVariant, 'true']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Ingest API: the only synchronous hop, so it is the producers' whole experience of the system.
+  # 5xx means jobs were refused (the client got 503 + Retry-After); 4xx is either back-pressure
+  # (429) or producer bugs (400/403); latency is SQS/KMS health as seen from the edge.
+  # ---------------------------------------------------------------------------
+  ApiIngest5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-5xx'
+      AlarmDescription: The ingest API cannot enqueue jobs (SQS or KMS unavailable, integration role or key policy broken) - producers receive 503 + Retry-After; check integrationStatus in the access log group
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiStageName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref Api5xxThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiIngest4xxSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-4xx-spike'
+      AlarmDescription: 4xx spike on the ingest API - 429 means producers are being throttled (raise ApiThrottleRateLimit only if the consumers can take more), 400 means invalid bodies, 403 a bad API key; the access log has the breakdown
+      Namespace: AWS/ApiGateway
+      MetricName: 4XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiStageName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref Api4xxSpikeThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiIngestLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-latency-p99'
+      AlarmDescription: p99 latency of POST /jobs is above target - compare Latency with IntegrationLatency on the dashboard; a gap means API Gateway, no gap means SQS/KMS
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiStageName'
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref ApiLatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Work queue. Two very different alarms:
+  #  * Age of the oldest message is the SLA: "customers are waiting". It fires whether the cause
+  #    is a slow consumer, a throttled consumer, a failing consumer or a burst bigger than the
+  #    drain rate. 3 of 5 minutes so one slow batch does not page.
+  #  * Depth is capacity planning: a burst is *supposed* to make the queue deep for a while, so the
+  #    alarm needs 10 consecutive minutes above the threshold before it says "you are not keeping
+  #    up". It is a warning, not a page (not in the composite alarm).
+  # ---------------------------------------------------------------------------
+  JobsBacklogAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-jobs-backlog-age'
+      AlarmDescription: The oldest job has waited longer than the SLA - consumers are slow, throttled or failing, or the burst exceeds the drain rate; check consumer errors first, then LambdaMaxConcurrency / FargateMaxTasks
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref BacklogAgeThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  JobsQueueDepthHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-jobs-queue-depth-high'
+      AlarmDescription: More than the threshold of jobs have been waiting for 10 minutes straight - arrival rate exceeds drain rate; raise LambdaMaxConcurrency / FargateMaxTasks if the downstream can take it, otherwise lower ApiThrottleRateLimit so producers back off
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueName'
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 10
+      DatapointsToAlarm: 10
+      Threshold: !Ref QueueDepthThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # A message in the DLQ is a job that failed MaxReceiveCount times: a poison payload or a
+  # downstream outage that outlasted the retries. Zero is the only healthy value.
+  JobsDlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-jobs-dlq-not-empty'
+      AlarmDescription: Jobs failed MaxReceiveCount times and were parked - inspect with aws sqs receive-message on the DLQ, fix the consumer or drop the poison message, then redrive with aws sqs start-message-move-task
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # FIFO variant (optional): same two signals on the ordered queue. Note that on a FIFO queue one
+  # failing message blocks its whole message group, so the age alarm fires sooner and matters more.
+  # ---------------------------------------------------------------------------
+  OrderedJobsBacklogAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Fifo
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ordered-jobs-backlog-age'
+      AlarmDescription: The oldest ordered job has waited longer than the SLA - on FIFO a failing message blocks every later message of its group, so look for a poison message first
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderedJobsQueueName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: !Ref BacklogAgeThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  OrderedJobsDlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Fifo
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ordered-jobs-dlq-not-empty'
+      AlarmDescription: Ordered jobs were parked in the FIFO dead-letter queue - redrive preserves order within a group only if you redrive before new messages for that group arrive
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderedJobsDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Lambda consumer. Errors = invocations that raised or timed out (a batch where every record
+  # failed, or a crash). Throttles = Lambda refused to start an invocation because account or
+  # reserved concurrency ran out; MaximumConcurrency on the event source never throttles, it just
+  # stops taking batches, so throttles here always mean a concurrency limit outside this pattern.
+  # ---------------------------------------------------------------------------
+  LambdaConsumerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-consumer-errors'
+      AlarmDescription: Lambda consumer invocations are failing (crash, timeout, results table or KMS access) - read the stack trace in the consumer log group; partial batch failures are not counted here
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LambdaConsumerFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref ConsumerErrorThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  LambdaConsumerThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-consumer-throttles'
+      AlarmDescription: Lambda is throttling the consumer - account concurrency exhausted or reserved concurrency too low; messages are safe in the queue but ageing
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LambdaConsumerFunctionName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # The visibility timeout math (6x the function timeout) assumes invocations finish well inside
+  # the 60 s timeout. p99 above 48 s (80%) means batches are too long for the jobs: the function
+  # starts handing records back unprocessed, which is wasted work and extra receives.
+  LambdaConsumerNearTimeoutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-lambda-consumer-near-timeout'
+      AlarmDescription: Consumer p99 duration is above 80% of the 60 s timeout - jobs are longer than the batch allows; lower BatchSize, or raise Timeout and the queue visibility timeout (6x) together
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LambdaConsumerFunctionName'
+      ExtendedStatistic: p99
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 48000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Fargate fleet. Container Insights (enabled on the cluster in layer 20) publishes desired,
+  # running and pending task counts per service; AWS/ECS publishes CPU and memory.
+  #  * Desired minus running > 0 for 10 straight minutes: tasks cannot start (image pull through the
+  #    NAT gateway failing, pip install failing, task crashing at boot, Fargate quota). Scale-out
+  #    normally closes the gap in 1-2 minutes, hence the long window.
+  #  * CPU > 85%: the poller is compute-bound, so each task drains slower than BacklogPerTaskTarget
+  #    assumes; give tasks more CPU or lower the target.
+  #  * Running >= FargateMaxTasks for 15 minutes: the fleet is pinned at its ceiling. If the backlog
+  #    age alarm is also firing, raise FargateMaxTasks (check the Fargate vCPU quota, REL 1).
+  # ---------------------------------------------------------------------------
+  FargateTaskGapAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fargate-tasks-not-running'
+      AlarmDescription: Fargate consumer tasks are not reaching RUNNING for 10 minutes - check stopped-task reasons (image pull through NAT, pip install, boot crash, Fargate quota) with aws ecs describe-tasks
+      Metrics:
+        - Id: desired
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: DesiredTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerClusterName'
+                - Name: ServiceName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerServiceName'
+            Period: 60
+            Stat: Average
+        - Id: running
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: ECS/ContainerInsights
+              MetricName: RunningTaskCount
+              Dimensions:
+                - Name: ClusterName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerClusterName'
+                - Name: ServiceName
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerServiceName'
+            Period: 60
+            Stat: Average
+        - Id: gap
+          Label: Desired minus running tasks
+          ReturnData: true
+          Expression: 'desired - running'
+      EvaluationPeriods: 10
+      DatapointsToAlarm: 10
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FargateCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fargate-cpu-high'
+      AlarmDescription: Fargate consumer CPU above 85% for 10 minutes - jobs are compute-bound; raise task CPU in the task definition or lower BacklogPerTaskTarget so the fleet scales out earlier
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerClusterName'
+        - Name: ServiceName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerServiceName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  FargateAtMaxCapacityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-fargate-at-max-capacity'
+      AlarmDescription: The Fargate fleet has been pinned at FargateMaxTasks for 15 minutes - if jobs-backlog-age is also in ALARM raise the ceiling (and the Fargate vCPU quota); if not, BacklogPerTaskTarget is too aggressive
+      Namespace: ECS/ContainerInsights
+      MetricName: RunningTaskCount
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerClusterName'
+        - Name: ServiceName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerServiceName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FargateMaxTasks'
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: a job was refused at the door, parked in a DLQ, is waiting longer than
+  # the SLA, or the consumers are visibly broken. Capacity warnings (queue depth, CPU, fleet at its
+  # ceiling, 4xx spike, near-timeout) stay out on purpose: they explain, they do not page.
+  # ---------------------------------------------------------------------------
+  QueuePipelineUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-QUEUE-PIPELINE-UNHEALTHY'
+      AlarmDescription: Jobs are being refused at the API, parked in a dead-letter queue, waiting longer than the SLA, or the consumers are failing / throttled / not starting
+      AlarmRule: !If
+        - Fifo
+        - !Sub >-
+            ALARM("${ApiIngest5xxAlarm}") OR ALARM("${JobsBacklogAgeAlarm}") OR
+            ALARM("${JobsDlqNotEmptyAlarm}") OR ALARM("${LambdaConsumerErrorsAlarm}") OR
+            ALARM("${LambdaConsumerThrottlesAlarm}") OR ALARM("${FargateTaskGapAlarm}") OR
+            ALARM("${OrderedJobsBacklogAgeAlarm}") OR ALARM("${OrderedJobsDlqNotEmptyAlarm}")
+        - !Sub >-
+            ALARM("${ApiIngest5xxAlarm}") OR ALARM("${JobsBacklogAgeAlarm}") OR
+            ALARM("${JobsDlqNotEmptyAlarm}") OR ALARM("${LambdaConsumerErrorsAlarm}") OR
+            ALARM("${LambdaConsumerThrottlesAlarm}") OR ALARM("${FargateTaskGapAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: read it left to right like a job - ingest API, queue, consumers. The first row
+  # shows the whole idea of the pattern in one glance: a spiky "sent" line next to a flat
+  # "received/deleted" line, with the difference sitting in the depth widget below.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-queue-load-leveling'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - queue-based load leveling. Left to right: ingest API, work queue (the buffer), consumers (Lambda and Fargate), dead-letter queue." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Ingest API: requests, 4xx, 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${ApiStage}" ],
+                               [ ".", "4XXError", ".", ".", ".", ".", { "color": "#ff7f0e" } ],
+                               [ ".", "5XXError", ".", ".", ".", ".", { "color": "#d62728" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Ingest API: latency p50 / p99 vs integration (SQS) latency p99, ms", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/ApiGateway", "Latency", "ApiName", "${ApiName}", "Stage", "${ApiStage}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "IntegrationLatency", ".", ".", ".", ".", { "stat": "p99", "label": "IntegrationLatency p99" } ] ],
+                  "annotations": { "horizontal": [ { "label": "p99 target", "value": ${ApiLatencyP99ThresholdMs} } ] } } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Work queue: sent (arrivals) vs received / deleted (drain) per minute", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "NumberOfMessagesSent", "QueueName", "${JobsQueue}" ],
+                               [ ".", "NumberOfMessagesReceived", ".", "." ],
+                               [ ".", "NumberOfMessagesDeleted", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Work queue: visible (waiting), not visible (in flight), delayed", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${JobsQueue}" ],
+                               [ ".", "ApproximateNumberOfMessagesNotVisible", ".", "." ],
+                               [ ".", "ApproximateNumberOfMessagesDelayed", ".", "." ] ],
+                  "annotations": { "horizontal": [ { "label": "depth alarm (10 min sustained)", "value": ${QueueDepthThreshold} } ] } } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Work queue: age of oldest message (s) - the SLA signal", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${JobsQueue}" ] ],
+                  "annotations": { "horizontal": [ { "label": "SLA", "value": ${BacklogAgeThresholdSeconds} } ] } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Dead-letter queue: parked jobs (only 0 is healthy)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${JobsDlq}", { "color": "#d62728" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Lambda consumer: concurrent executions (capped by MaximumConcurrency) and invocations", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${LambdaFunction}", { "stat": "Maximum" } ],
+                               [ ".", "Invocations", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Fargate fleet: desired / running / pending tasks", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "ECS/ContainerInsights", "DesiredTaskCount", "ClusterName", "${Cluster}", "ServiceName", "${Service}" ],
+                               [ ".", "RunningTaskCount", ".", ".", ".", "." ],
+                               [ ".", "PendingTaskCount", ".", ".", ".", ".", { "color": "#ff7f0e" } ] ],
+                  "annotations": { "horizontal": [ { "label": "FargateMaxTasks", "value": ${FargateMaxTasks} } ] } } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Fargate fleet: backlog per task (the scaling metric) vs target", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ { "expression": "IF(tasks > 0, visible / tasks, visible)", "label": "backlog per task", "id": "backlog" } ],
+                               [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${JobsQueue}", { "id": "visible", "visible": false, "stat": "Sum" } ],
+                               [ "ECS/ContainerInsights", "RunningTaskCount", "ClusterName", "${Cluster}", "ServiceName", "${Service}", { "id": "tasks", "visible": false, "stat": "Average" } ] ],
+                  "annotations": { "horizontal": [ { "label": "BacklogPerTaskTarget", "value": ${BacklogTarget} } ] } } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Consumers: jobs processed / duplicates skipped / failed (EMF, by consumer)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "JobsProcessed", "Consumer", "lambda" ],
+                               [ "...", "fargate" ],
+                               [ ".", "DuplicatesSkipped", ".", "lambda" ],
+                               [ "...", "fargate" ],
+                               [ ".", "JobsFailed", ".", "lambda", { "color": "#d62728" } ],
+                               [ "...", "fargate", { "color": "#ff7f0e" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Lambda consumer: errors, throttles, duration p99 (ms, right axis)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/Lambda", "Errors", "FunctionName", "${LambdaFunction}", { "stat": "Sum", "color": "#d62728" } ],
+                               [ ".", "Throttles", ".", ".", { "stat": "Sum", "color": "#ff7f0e" } ],
+                               [ ".", "Duration", ".", ".", { "stat": "p99", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Fargate fleet: CPU and memory %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "AWS/ECS", "CPUUtilization", "ClusterName", "${Cluster}", "ServiceName", "${Service}" ],
+                               [ ".", "MemoryUtilization", ".", ".", ".", "." ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+
+              { "type": "log", "x": 0, "y": 25, "width": 24, "height": 6,
+                "properties": { "title": "Ingest API: latest rejected requests (4xx / 5xx) from the access log", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${ApiAccessLogGroup}' | fields @timestamp, status, integrationStatus, method, path, ip, apiKeyId, latency, error | filter status like /^[45]/ | sort @timestamp desc | limit 20" } }${FifoWidgets}
+            ]
+          }
+        - ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiName'
+          ApiStage:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiStageName'
+          ApiAccessLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsApiAccessLogGroupName'
+          JobsQueue:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsQueueName'
+          JobsDlq:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-JobsDlqName'
+          LambdaFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-LambdaConsumerFunctionName'
+          Cluster:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerClusterName'
+          Service:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ConsumerServiceName'
+          FargateMaxTasks:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-FargateMaxTasks'
+          BacklogTarget:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BacklogPerTaskTarget'
+          # One extra row for the FIFO pair, or nothing. The leading comma keeps the JSON array valid.
+          FifoWidgets: !If
+            - Fifo
+            - !Sub
+              - |-
+                ,
+                              { "type": "metric", "x": 0, "y": 31, "width": 12, "height": 6,
+                                "properties": { "title": "FIFO queue: visible / in flight, age of oldest message (s, right axis)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${OrderedQueue}" ],
+                                               [ ".", "ApproximateNumberOfMessagesNotVisible", ".", "." ],
+                                               [ ".", "ApproximateAgeOfOldestMessage", ".", ".", { "yAxis": "right" } ] ] } },
+                              { "type": "metric", "x": 12, "y": 31, "width": 12, "height": 6,
+                                "properties": { "title": "FIFO dead-letter queue: parked ordered jobs", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                                  "metrics": [ [ "AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${OrderedDlq}", { "color": "#d62728" } ] ] } }
+              - OrderedQueue:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderedJobsQueueName'
+                OrderedDlq:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OrderedJobsDlqName'
+            - ''
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref QueuePipelineUnhealthyAlarm
+  AlarmCount:
+    Description: Number of individual alarms created by this layer (excluding the composite)
+    Value: !If [Fifo, '14', '12']

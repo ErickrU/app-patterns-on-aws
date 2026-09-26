@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "ExternalDnsHostedZoneId", "ParameterValue": "Z0123456789ABCDEFGHIJ" },
+  { "ParameterKey": "EnableKarpenterPrerequisites", "ParameterValue": "true" }
+]

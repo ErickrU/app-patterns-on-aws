@@ -1,0 +1,382 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 11 Saga orchestration and CQRS | Layer 00 - data.
+  Customer-managed KMS key, SNS alarm topic, a custom EventBridge event bus (with archive) for the
+  OrderCompleted/OrderFailed domain events, one DynamoDB table per service (Orders with a stream,
+  Inventory, Payments, Shipments) and the OrderSummary read-model table with query indexes. Every
+  table is on-demand, encrypted with the key, point-in-time recoverable and deletion-protected in prod.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: one customer-managed key for the tables, the approval and dead-letter queues, the alarm
+  # topic and the log groups. Rotation, an audit trail in CloudTrail and revocation are why it is
+  # not an AWS-managed key.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} saga and read-model encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # SNS/CloudWatch publish alarms; EventBridge writes to the encrypted archive and DLQs.
+          - Sid: AllowAwsServicesPublishing
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic (encrypted). CloudWatch alarms and the saga itself (compensation failures that
+  # need a human) publish here.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Domain event bus. The saga publishes OrderCompleted / OrderFailed here when it ends; downstream
+  # consumers (notifications, analytics, loyalty - see pattern 06) subscribe with rules. The archive
+  # keeps every event so a new consumer can replay history.
+  # ---------------------------------------------------------------------------
+  OrdersEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-orders'
+      Description: Order domain events emitted by the saga (OrderCompleted, OrderFailed)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+  OrdersEventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      ArchiveName: !Sub '${ProjectName}-${Environment}-orders'
+      Description: Replayable history of order domain events
+      SourceArn: !GetAtt OrdersEventBus.Arn
+      RetentionDays: !If [IsProd, 365, 30]
+      EventPattern:
+        source:
+          - !Sub '${ProjectName}.orders'
+
+  # ---------------------------------------------------------------------------
+  # One table per service: nobody reaches into another service's data. This is what makes the saga
+  # necessary (no cross-table transaction) and what keeps the services independently deployable.
+  # On-demand capacity: order flow is bursty and the tables start empty.
+  # ---------------------------------------------------------------------------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-orders'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: orderId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: orderId, KeyType: HASH }
+      # The write model's change log: every status transition (PENDING -> RESERVED -> PAID ->
+      # COMPLETED | FAILED) becomes a stream record that the projector turns into the read model.
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: Service, Value: orders }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Inventory: SKU#<sku> items hold the available count; RES#<orderId>#<sku> items are reservations.
+  # A reservation row per order is what makes reserve/release idempotent.
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-inventory'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: Service, Value: inventory }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Payments: paymentId = orderId, so "charge this order" can only ever produce one payment row.
+  PaymentsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-payments'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: paymentId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: paymentId, KeyType: HASH }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: Service, Value: payments }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ShipmentsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-shipments'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: shipmentId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: shipmentId, KeyType: HASH }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: Service, Value: shipping }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Read model (the Q in CQRS): one denormalised row per order with everything the UI needs
+  # (status, totals, payment and shipment ids, failure reason, the full status timeline), plus the
+  # indexes the write model does not have: "orders of customer X, newest first" and "all FAILED
+  # orders today". Written only by the projector (layer 20), read by the API (layer 10).
+  # ---------------------------------------------------------------------------
+  OrderSummaryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete   # derived data: it can always be rebuilt from the Orders stream/table
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-order-summary'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: orderId, AttributeType: S }
+        - { AttributeName: customerId, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: updatedAt, AttributeType: S }
+      KeySchema:
+        - { AttributeName: orderId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: byCustomer
+          KeySchema:
+            - { AttributeName: customerId, KeyType: HASH }
+            - { AttributeName: updatedAt, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: byStatus
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: updatedAt, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref KmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 11-saga-orchestration-cqrs }
+        - { Key: Service, Value: order-query }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  AlarmTopicArn:
+    Description: SNS topic that receives every alarm of the pattern
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  EventBusName:
+    Value: !Ref OrdersEventBus
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventBusName'
+  EventBusArn:
+    Value: !GetAtt OrdersEventBus.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EventBusArn'
+  OrdersTableName:
+    Value: !Ref OrdersTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableName'
+  OrdersTableArn:
+    Value: !GetAtt OrdersTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableArn'
+  OrdersTableStreamArn:
+    Value: !GetAtt OrdersTable.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrdersTableStreamArn'
+  InventoryTableName:
+    Value: !Ref InventoryTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InventoryTableName'
+  InventoryTableArn:
+    Value: !GetAtt InventoryTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InventoryTableArn'
+  PaymentsTableName:
+    Value: !Ref PaymentsTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PaymentsTableName'
+  PaymentsTableArn:
+    Value: !GetAtt PaymentsTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PaymentsTableArn'
+  ShipmentsTableName:
+    Value: !Ref ShipmentsTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ShipmentsTableName'
+  ShipmentsTableArn:
+    Value: !GetAtt ShipmentsTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ShipmentsTableArn'
+  OrderSummaryTableName:
+    Value: !Ref OrderSummaryTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrderSummaryTableName'
+  OrderSummaryTableArn:
+    Value: !GetAtt OrderSummaryTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OrderSummaryTableArn'

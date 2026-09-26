@@ -1,0 +1,552 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 20 Security baseline | Layer 20 - guardrails (preventive controls).
+  Data KMS key with a strict key policy (separated administration and use, deletion protected),
+  a permissions boundary for developer roles (region restriction, no privilege escalation, no
+  tampering with logging), a developer role that shows the boundary in use, a break-glass
+  administrator role that requires recent MFA and raises an alarm when assumed, a read-only auditor
+  role, a security-team role, and account-level block of public EBS snapshot sharing. Account
+  settings that CloudFormation cannot express (password policy, S3 account Block Public Access, EBS
+  default encryption) are in scripts/account-hardening.sh; SCPs are in policies/.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Identity }
+        Parameters: [TrustedPrincipalArn, AllowedRegions, BreakGlassMaxSessionSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  TrustedPrincipalArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Principal allowed to assume the human roles (developer, auditor, security, break-glass):
+      typically the identity account root (arn:aws:iam::123456789012:root) or an IAM Identity
+      Center permission-set role ARN. Empty = this account's root (any IAM principal of this account
+      whose own policy allows sts:AssumeRole).
+  AllowedRegions:
+    Type: CommaDelimitedList
+    Default: 'us-east-1,us-west-2,eu-west-1'
+    Description: Regions developers may create resources in (permissions boundary). Global services are always allowed.
+  BreakGlassMaxSessionSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 900
+    MaxValue: 14400
+    Description: Maximum break-glass session length (1 hour by default; nobody should hold admin longer).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  UseAccountRoot: !Equals [!Ref TrustedPrincipalArn, '']
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Data KMS key with a strict policy. Three ideas:
+  #   1. Administration and use are separate: the security role manages the key but cannot
+  #      decrypt data with it; workloads use it (through AWS services) but cannot change it.
+  #   2. Use is only allowed through AWS services in this Region (kms:ViaService), so a leaked
+  #      credential cannot call kms:Decrypt directly from a laptop.
+  #   3. Nobody except break-glass (and root) can schedule deletion. The account root statement
+  #      stays: without it a key can become unmanageable if every other principal is deleted.
+  # ---------------------------------------------------------------------------
+  DataKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} data key (strict policy)'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]   # the longest window in prod: a scheduled deletion can be cancelled for a month
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountRoot
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowKeyAdministration
+            Effect: Allow
+            Principal: { AWS: !GetAtt SecurityTeamRole.Arn }
+            Action:
+              - kms:Create*
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:CancelKeyDeletion
+            Resource: '*'
+          - Sid: AllowUseThroughServicesInThisRegion
+            Effect: Allow
+            Principal: { AWS: '*' }
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'kms:CallerAccount': !Ref AWS::AccountId
+                'kms:ViaService':
+                  - !Sub 's3.${AWS::Region}.amazonaws.com'
+                  - !Sub 'ec2.${AWS::Region}.amazonaws.com'
+                  - !Sub 'rds.${AWS::Region}.amazonaws.com'
+                  - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+                  - !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+                  - !Sub 'sqs.${AWS::Region}.amazonaws.com'
+                  - !Sub 'sns.${AWS::Region}.amazonaws.com'
+                  - !Sub 'lambda.${AWS::Region}.amazonaws.com'
+                  - !Sub 'logs.${AWS::Region}.amazonaws.com'
+          # Services need to create grants on behalf of principals (for example EBS encryption).
+          - Sid: AllowGrantsForAwsResources
+            Effect: Allow
+            Principal: { AWS: '*' }
+            Action: [kms:CreateGrant, kms:ListGrants, kms:RevokeGrant]
+            Resource: '*'
+            Condition:
+              StringEquals: { 'kms:CallerAccount': !Ref AWS::AccountId }
+              Bool: { 'kms:GrantIsForAWSResource': 'true' }
+          - Sid: DenyDeletionExceptBreakGlass
+            Effect: Deny
+            Principal: { AWS: '*' }
+            Action: [kms:ScheduleKeyDeletion, kms:DisableKey]
+            Resource: '*'
+            Condition:
+              ArnNotEquals:
+                'aws:PrincipalArn':
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-${Environment}-break-glass'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+        - { Key: ManagedBy, Value: cloudformation }
+  DataKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-data'
+      TargetKeyId: !Ref DataKey
+
+  # ---------------------------------------------------------------------------
+  # Permissions boundary for developers. A boundary is the MAXIMUM a principal can do; its own
+  # policies still have to grant the actions. Effective permissions = boundary AND identity
+  # policy. Used on the developer role below and required on every role developers create, so
+  # they cannot create a role more powerful than themselves (privilege escalation).
+  # ---------------------------------------------------------------------------
+  DeveloperBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-developer-boundary'
+      Description: Maximum permissions for developer principals and for roles they create
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # 1. Build things, but only in the allowed Regions.
+          - Sid: AllowServicesInAllowedRegions
+            Effect: Allow
+            Action:
+              - ec2:*
+              - s3:*
+              - lambda:*
+              - dynamodb:*
+              - rds:*
+              - elasticache:*
+              - elasticloadbalancing:*
+              - autoscaling:*
+              - ecs:*
+              - ecr:*
+              - eks:*
+              - sqs:*
+              - sns:*
+              - events:*
+              - states:*
+              - apigateway:*
+              - cloudformation:*
+              - cloudwatch:*
+              - logs:*
+              - xray:*
+              - ssm:*
+              - secretsmanager:*
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+              - kms:CreateGrant
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'aws:RequestedRegion': !Ref AllowedRegions
+          # 2. Global services have no Region.
+          - Sid: AllowGlobalServices
+            Effect: Allow
+            Action:
+              - iam:Get*
+              - iam:List*
+              - iam:PassRole
+              - iam:CreateServiceLinkedRole
+              - sts:AssumeRole
+              - sts:GetCallerIdentity
+              - cloudfront:*
+              - route53:*
+              - waf:*
+              - wafv2:*
+              - support:*
+              - pricing:*
+              - ce:Get*
+              - health:Describe*
+              - tag:*
+              - access-analyzer:ValidatePolicy
+            Resource: '*'
+          # 3. IAM writes are allowed only when the new/changed role carries THIS boundary.
+          - Sid: AllowIamWithBoundary
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:PutRolePermissionsBoundary
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+            Condition:
+              StringEquals:
+                'iam:PermissionsBoundary': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-${Environment}-developer-boundary'
+          - Sid: AllowIamRoleLifecycle
+            Effect: Allow
+            Action:
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:UpdateAssumeRolePolicy
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:CreatePolicy
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicy
+              - iam:DeletePolicyVersion
+              - iam:CreateInstanceProfile
+              - iam:DeleteInstanceProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+            Resource: '*'
+          # 4. Never: remove a boundary, alter the boundary policy, touch the security tooling.
+          - Sid: DenyBoundaryTampering
+            Effect: Deny
+            Action:
+              - iam:DeleteRolePermissionsBoundary
+              - iam:DeleteUserPermissionsBoundary
+            Resource: '*'
+          - Sid: DenyEditingTheBoundaryPolicy
+            Effect: Deny
+            Action:
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicy
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-${Environment}-developer-boundary'
+          - Sid: DenySecurityToolingChanges
+            Effect: Deny
+            Action:
+              - cloudtrail:DeleteTrail
+              - cloudtrail:StopLogging
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+              - config:DeleteConfigurationRecorder
+              - config:DeleteDeliveryChannel
+              - config:StopConfigurationRecorder
+              - config:DeleteConfigRule
+              - guardduty:DeleteDetector
+              - guardduty:UpdateDetector
+              - guardduty:DisassociateFromAdministratorAccount
+              - securityhub:DisableSecurityHub
+              - securityhub:BatchDisableStandards
+              - access-analyzer:DeleteAnalyzer
+              - kms:ScheduleKeyDeletion
+              - kms:DisableKey
+              - ec2:DisableEbsEncryptionByDefault
+              - s3:PutAccountPublicAccessBlock
+              - organizations:LeaveOrganization
+              - account:*
+            Resource: '*'
+          # 5. Humans use IAM Identity Center; nobody creates long-lived IAM users or keys.
+          - Sid: DenyIamUsersAndKeys
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+            Resource: '*'
+
+  # Example developer role: PowerUserAccess narrowed by the boundary (so no IAM outside the
+  # boundary rules, no disabling of security tooling, only the allowed Regions).
+  DeveloperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-developer'
+      Description: Developer access bounded by the developer permissions boundary
+      MaxSessionDuration: 28800
+      PermissionsBoundary: !Ref DeveloperBoundary
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [UseAccountRoot, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root', !Ref TrustedPrincipalArn]
+            Action: sts:AssumeRole
+            Condition:
+              Bool: { 'aws:MultiFactorAuthPresent': 'true' }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess'
+      Policies:
+        - PolicyName: iam-within-boundary
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:PutRolePermissionsBoundary
+                  - iam:TagRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+              - Effect: Allow
+                Action: [iam:CreateInstanceProfile, iam:DeleteInstanceProfile, iam:AddRoleToInstanceProfile, iam:RemoveRoleFromInstanceProfile]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+
+  # ---------------------------------------------------------------------------
+  # Break-glass: full administrator, MFA authenticated within the last hour, sessions capped,
+  # every assumption raises an alarm (metric filter on the CloudTrail log group from layer 00).
+  # The role name is fixed because the KMS key policy and the alarm filter reference it.
+  # ---------------------------------------------------------------------------
+  BreakGlassRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-break-glass'
+      Description: Emergency administrator. Assumption is alarmed; use only during a declared incident.
+      MaxSessionDuration: !Ref BreakGlassMaxSessionSeconds
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [UseAccountRoot, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root', !Ref TrustedPrincipalArn]
+            Action: sts:AssumeRole
+            Condition:
+              Bool: { 'aws:MultiFactorAuthPresent': 'true' }
+              NumericLessThan: { 'aws:MultiFactorAuthAge': '3600' }   # MFA within the last hour
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+  BreakGlassAssumedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CloudTrailLogGroupName'
+      FilterPattern: !Sub '{ ($.eventName = "AssumeRole") && ($.requestParameters.roleArn = "*${ProjectName}-${Environment}-break-glass*") }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: BreakGlassAssumed, MetricValue: '1', DefaultValue: 0 }
+  BreakGlassAssumedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-break-glass-assumed'
+      AlarmDescription: The break-glass administrator role was assumed. Expected only during a declared incident; verify with the on-call security engineer.
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: BreakGlassAssumed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Auditor: sees configuration, never data. ViewOnlyAccess lists and describes without reading
+  # object contents or secrets; SecurityAudit adds the read calls auditors need (policies,
+  # trails, configs). ReadOnlyAccess is deliberately NOT used: it can read S3 objects.
+  # ---------------------------------------------------------------------------
+  AuditorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-auditor'
+      Description: Read-only view of configuration for internal and external auditors (no data access)
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [UseAccountRoot, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root', !Ref TrustedPrincipalArn]
+            Action: sts:AssumeRole
+            Condition:
+              Bool: { 'aws:MultiFactorAuthPresent': 'true' }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SecurityAudit'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+
+  # ---------------------------------------------------------------------------
+  # Security team: SecurityAudit plus operating the detection services (triage findings, tune
+  # rules, run remediations, query logs) and first-response containment on EC2. No data-plane
+  # access to application data; that needs break-glass and a ticket.
+  # ---------------------------------------------------------------------------
+  SecurityTeamRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-security-team'
+      Description: Security operations - manage detection services, triage findings, contain EC2 instances
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [UseAccountRoot, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root', !Ref TrustedPrincipalArn]
+            Action: sts:AssumeRole
+            Condition:
+              Bool: { 'aws:MultiFactorAuthPresent': 'true' }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SecurityAudit'
+      Policies:
+        - PolicyName: security-operations
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: OperateDetectionServices
+                Effect: Allow
+                Action:
+                  - guardduty:*
+                  - securityhub:*
+                  - access-analyzer:*
+                  - inspector2:*
+                  - macie2:*
+                  - detective:*
+                Resource: '*'
+              - Sid: OperateConfigAndTrail
+                Effect: Allow
+                Action:
+                  - config:Describe*
+                  - config:Get*
+                  - config:List*
+                  - config:Select*
+                  - config:StartConfigRulesEvaluation
+                  - config:StartRemediationExecution
+                  - config:PutEvaluations
+                  - cloudtrail:LookupEvents
+                  - cloudtrail:Describe*
+                  - cloudtrail:Get*
+                  - cloudtrail:List*
+                Resource: '*'
+              - Sid: InvestigateLogs
+                Effect: Allow
+                Action:
+                  - logs:StartQuery
+                  - logs:StopQuery
+                  - logs:GetQueryResults
+                  - logs:FilterLogEvents
+                  - logs:GetLogEvents
+                  - logs:Describe*
+                Resource: !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+              - Sid: ContainEc2
+                Effect: Allow
+                Action:
+                  - ec2:CreateSecurityGroup
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:ModifyNetworkInterfaceAttribute
+                  - ec2:ModifyInstanceAttribute
+                  - ec2:CreateSnapshot
+                  - ec2:CreateTags
+                  - ec2:StopInstances
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:network-interface/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:security-group/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:volume/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:vpc/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:*::snapshot/*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+
+  # ---------------------------------------------------------------------------
+  # Account-level preventive control that IS in CloudFormation: nobody can share EBS snapshots
+  # publicly (a classic data leak). block-all-sharing also un-shares existing public snapshots.
+  # ---------------------------------------------------------------------------
+  SnapshotBlockPublicAccess:
+    Type: AWS::EC2::SnapshotBlockPublicAccess
+    Properties:
+      State: block-all-sharing
+
+Outputs:
+  DataKeyArn:
+    Description: Strictly governed data key for workloads (use via S3, EBS, RDS, Secrets Manager, ...)
+    Value: !GetAtt DataKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataKeyArn'
+  DeveloperBoundaryArn:
+    Description: Attach as PermissionsBoundary to every developer-created role
+    Value: !Ref DeveloperBoundary
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DeveloperBoundaryArn'
+  DeveloperRoleArn:
+    Value: !GetAtt DeveloperRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DeveloperRoleArn'
+  BreakGlassRoleArn:
+    Value: !GetAtt BreakGlassRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BreakGlassRoleArn'
+  AuditorRoleArn:
+    Value: !GetAtt AuditorRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AuditorRoleArn'
+  SecurityTeamRoleArn:
+    Value: !GetAtt SecurityTeamRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SecurityTeamRoleArn'
+  BreakGlassAssumeCommand:
+    Description: How to assume break-glass (MFA within the last hour is mandatory)
+    Value: !Sub 'aws sts assume-role --role-arn ${BreakGlassRole.Arn} --role-session-name incident-$(date +%Y%m%d%H%M) --serial-number <mfa-device-arn> --token-code <code> --duration-seconds ${BreakGlassMaxSessionSeconds}'
+  AccountSettingsNotInCloudFormation:
+    Description: Apply with scripts/account-hardening.sh (no CloudFormation resource type exists for these)
+    Value: 'IAM password policy, S3 account-level Block Public Access, EBS encryption by default, EC2 serial console, Amazon Inspector'

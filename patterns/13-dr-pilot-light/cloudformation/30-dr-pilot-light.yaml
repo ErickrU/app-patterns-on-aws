@@ -1,0 +1,754 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (snapshot in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 13 DR pilot light | Layer 30 - DR Region pilot light.
+  Deployed in the DR REGION. The "pilot light": data is live, compute is off. KMS key, alarm
+  topic, security groups, Aurora secondary cluster joined to the global database (continuous
+  storage-level replication, one reader instance ready to be promoted), internet-facing ALB and
+  target group already created, launch template and Auto Scaling group at DesiredCapacity 0.
+  Failover (layer 40) promotes the cluster and sets the desired capacity.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Primary Region (outputs of layer 10) }
+        Parameters: [PrimaryRegion, GlobalClusterIdentifier, DbSecretName, DbEngineVersion]
+      - Label: { default: Database }
+        Parameters: [DbInstanceClassProd, ServerlessMinCapacity, ServerlessMaxCapacity]
+      - Label: { default: Compute }
+        Parameters: [AmiId, InstanceTypeDev, InstanceTypeProd, AppPort, CertificateArn]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+    Description: Region running the primary application (layers 00 and 10).
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    ConstraintDescription: an AWS Region code such as us-east-1
+  GlobalClusterIdentifier:
+    Type: String
+    Default: ''
+    Description: >-
+      Identifier of the Aurora global database created by layer 10 (output GlobalClusterIdentifier;
+      deploy.sh passes it). The secondary cluster joins it. Leave empty to deploy the compute-only
+      pilot light without a database (lab use).
+  DbSecretName:
+    Type: String
+    Default: ''
+    Description: >-
+      Name of the replicated database secret (output DbSecretName of layer 10). Defaults to
+      <ProjectName>/<Environment>/aurora-admin, the name layer 10 uses.
+  DbEngineVersion:
+    Type: String
+    Default: 8.0.mysql_aurora.3.08.2
+    Description: Must equal the primary cluster's version (output DbEngineVersion of layer 10).
+  DbInstanceClassProd:
+    Type: String
+    Default: db.r7g.large
+    Description: Reader instance class in prod (memory optimised; required for global databases). dev uses db.serverless.
+  ServerlessMinCapacity:
+    Type: Number
+    Default: 0.5
+    Description: dev/staging only - Aurora Serverless v2 minimum ACUs for the DR cluster.
+  ServerlessMaxCapacity:
+    Type: Number
+    Default: 8
+    Description: dev/staging only - Aurora Serverless v2 maximum ACUs (it must carry production load after promotion).
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: SSM parameter path of the AMI, resolved in the DR Region at deploy time.
+  InstanceTypeDev:
+    Type: String
+    Default: t4g.small
+  InstanceTypeProd:
+    Type: String
+    Default: m7g.large
+  AppPort:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 65535
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN in the DR Region (HTTPS listener + redirect).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the DR alarm topic.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsNotProd: !Not [!Equals [!Ref Environment, prod]]
+  HasGlobalCluster: !Not [!Equals [!Ref GlobalClusterIdentifier, '']]
+  HasSecretName: !Not [!Equals [!Ref DbSecretName, '']]
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS key of the DR Region. Aurora re-encrypts the replicated storage volume with it; EBS,
+  # SNS and logs in this Region use it too. Independent of the primary Region's key on purpose.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} DR Region data encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          - Sid: AllowSnsCloudWatchAndRdsEvents
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.rds.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 13-dr-pilot-light }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: dr-region }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # DR alarm topic. Everything about DR readiness and the failover automation reports here, so
+  # it keeps working when the primary Region (and its topic) is unavailable.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} DR Region alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAwsServices
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.rds.amazonaws.com
+                - events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Security groups: identical shape to the primary Region.
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-alb-sg'
+      GroupDescription: Internet-facing ALB - HTTP/HTTPS from anywhere
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS from the internet }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP from the internet }
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-alb-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlbToAppEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: !Ref AppPort
+      ToPort: !Ref AppPort
+      DestinationSecurityGroupId: !Ref AppSecurityGroup
+      Description: ALB to application instances only
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-app-sg'
+      GroupDescription: Application tier - accepts traffic only from the ALB
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref AppPort
+          ToPort: !Ref AppPort
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Application port from the ALB
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS to AWS APIs and repositories }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP to package repositories }
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AppToDataEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref DataSecurityGroup
+      Description: MySQL to Aurora
+  DataSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-data-sg'
+      GroupDescription: Data tier - MySQL only from the application tier
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: MySQL from application instances
+      SecurityGroupEgress:
+        - { IpProtocol: '-1', CidrIp: 127.0.0.1/32, Description: No outbound traffic }
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-data-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Aurora secondary cluster: the pilot light's flame. It receives every write from the primary
+  # through storage-level replication (typically < 1 s lag) and serves reads locally. No
+  # credentials or database name here: a secondary inherits them from the global database.
+  # One reader instance keeps the cluster promotable in about a minute; without any instance
+  # ("headless" secondary, cheaper) a promotion first has to create one (~10 min).
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-db-subnets'
+      DBSubnetGroupDescription: Isolated data subnets for the Aurora secondary cluster
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DbClusterParameterGroup:
+    Type: AWS::RDS::DBClusterParameterGroup
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} Aurora MySQL 8 cluster parameters (DR)'
+      Family: aurora-mysql8.0
+      Parameters:
+        require_secure_transport: 'ON'
+        slow_query_log: '1'
+        long_query_time: '1'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DbMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: monitoring.rds.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole'
+
+  DrCluster:
+    Type: AWS::RDS::DBCluster
+    Condition: HasGlobalCluster
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBClusterIdentifier: !Sub '${ProjectName}-${Environment}-aurora-dr'
+      GlobalClusterIdentifier: !Ref GlobalClusterIdentifier
+      Engine: aurora-mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VpcSecurityGroupIds: [!Ref DataSecurityGroup]
+      DBClusterParameterGroupName: !Ref DbClusterParameterGroup
+      # A cross-Region member of an encrypted global database must name a key of its own Region.
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt KmsKey.Arn
+      BackupRetentionPeriod: !If [IsProd, 35, 7]
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:30-sun:05:30
+      CopyTagsToSnapshot: true
+      DeletionProtection: !If [IsProd, true, false]
+      EnableCloudwatchLogsExports: [error, slowquery]
+      ServerlessV2ScalingConfiguration: !If
+        - IsNotProd
+        - MinCapacity: !Ref ServerlessMinCapacity
+          MaxCapacity: !Ref ServerlessMaxCapacity
+        - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 13-dr-pilot-light }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: dr-region }
+
+  DrReaderInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: HasGlobalCluster
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-aurora-dr-1'
+      DBClusterIdentifier: !Ref DrCluster
+      Engine: aurora-mysql
+      DBInstanceClass: !If [IsProd, !Ref DbInstanceClassProd, db.serverless]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      PubliclyAccessible: false
+      PromotionTier: 0                  # becomes the writer when the cluster is promoted
+      AutoMinorVersionUpgrade: false    # keep both Regions on the same minor version
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: !If [IsProd, true, false]
+      PerformanceInsightsKMSKeyId: !If [IsProd, !GetAtt KmsKey.Arn, !Ref AWS::NoValue]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 13-dr-pilot-light }
+
+  DbEventSubscription:
+    Type: AWS::RDS::EventSubscription
+    Condition: HasGlobalCluster
+    Properties:
+      SnsTopicArn: !Ref AlarmTopic
+      SourceType: db-cluster
+      SourceIds: [!Ref DrCluster]
+      EventCategories: [failover, failure, global-failover, maintenance, notification]
+      Enabled: true
+
+  # ---------------------------------------------------------------------------
+  # Application tier, switched off. Same launch template shape as the primary: the only
+  # differences are the Region, the role label and the local database endpoint.
+  # ---------------------------------------------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/pilot-light/app'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # IAM is global: the Region suffix keeps this name distinct from the primary Region's role.
+      RoleName: !Sub '${ProjectName}-${Environment}-app-instance-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+      Policies:
+        - PolicyName: app-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # The replica secret has the primary's name and random suffix, in this Region.
+              - Sid: ReadReplicatedDatabaseSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretName}-*'
+                  - SecretName: !If [HasSecretName, !Ref DbSecretName, !Sub '${ProjectName}/${Environment}/aurora-admin']
+              - Sid: DescribeGlobalCluster
+                Effect: Allow
+                Action: rds:DescribeGlobalClusters
+                Resource: !Sub 'arn:${AWS::Partition}:rds::${AWS::AccountId}:global-cluster:*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-app'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !If [IsProd, !Ref InstanceTypeProd, !Ref InstanceTypeDev]
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        Monitoring:
+          Enabled: !If [IsProd, true, false]
+        EbsOptimized: true
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              KmsKeyId: !GetAtt KmsKey.Arn
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Pattern, Value: 13-dr-pilot-light }
+              - { Key: DrRole, Value: dr-region }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -uxo pipefail
+              exec > >(tee /var/log/user-data.log | logger -t user-data) 2>&1
+              dnf install -y nginx amazon-cloudwatch-agent aws-cfn-bootstrap mariadb105 jq
+
+              TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+              INSTANCE_ID=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+              AZ=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+
+              # --- database endpoint -----------------------------------------------------
+              # After a managed switchover/failover the global writer endpoint points at this
+              # Region's cluster. After a detach-and-promote the cluster has left the global
+              # database, so the local cluster endpoint is used.
+              GLOBAL_WRITER=""
+              if [ -n "${GlobalClusterId}" ]; then
+                GLOBAL_WRITER=$(aws rds describe-global-clusters --region ${AWS::Region} --global-cluster-identifier ${GlobalClusterId} --query 'GlobalClusters[0].Endpoint' --output text 2>/dev/null || true)
+              fi
+              if [ -z "$GLOBAL_WRITER" ] || [ "$GLOBAL_WRITER" = "None" ]; then GLOBAL_WRITER="${DbEndpoint}"; fi
+              cat > /etc/app.env <<ENV
+              APP_REGION=${AWS::Region}
+              DR_ROLE=dr
+              DB_HOST=$GLOBAL_WRITER
+              DB_LOCAL_CLUSTER_HOST=${DbEndpoint}
+              DB_PORT=3306
+              DB_SECRET_NAME=${DbSecretName}
+              ENV
+              chmod 640 /etc/app.env
+
+              sed -E -i "s/listen\s+80;/listen ${AppPort};/; s/listen\s+\[::\]:80;/listen [::]:${AppPort};/" /etc/nginx/nginx.conf
+              cat > /etc/nginx/default.d/app.conf <<'NGINX'
+              location /health { access_log off; default_type text/plain; return 200 "ok\n"; }
+              location /whoami { default_type application/json; alias /usr/share/nginx/html/whoami.json; }
+              NGINX
+              cat > /usr/share/nginx/html/whoami.json <<JSON
+              {"region": "${AWS::Region}", "role": "dr", "instance": "$INSTANCE_ID", "az": "$AZ", "db_host": "$GLOBAL_WRITER"}
+              JSON
+              cat > /usr/share/nginx/html/index.html <<HTML
+              <!doctype html><html lang="en"><head><meta charset="utf-8"><title>${ProjectName} ${Environment} - DR</title>
+              <style>body{font-family:system-ui,sans-serif;margin:3rem;color:#232f3e}code{background:#eee;padding:.1rem .3rem}</style></head>
+              <body><h1>app-patterns-on-aws / 13 DR pilot light - DR Region ${AWS::Region}</h1>
+              <p>Served by <code>$INSTANCE_ID</code> in <code>$AZ</code>. Database writer: <code>$GLOBAL_WRITER</code>.</p>
+              </body></html>
+              HTML
+
+              # The replica secret is read from THIS Region: it works while the primary Region is down.
+              SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DbSecretName} --query SecretString --output text 2>/dev/null || echo '{}')
+              DB_USER=$(echo "$SECRET" | jq -r .username)
+              DB_PASS=$(echo "$SECRET" | jq -r .password)
+              if mysql --ssl -h "$GLOBAL_WRITER" -P 3306 -u "$DB_USER" -p"$DB_PASS" -e 'SELECT 1' >/dev/null 2>&1; then
+                echo "db: ok via $GLOBAL_WRITER ($(date -u +%FT%TZ))" > /usr/share/nginx/html/db-check.txt
+              else
+                echo "db: unreachable via $GLOBAL_WRITER ($(date -u +%FT%TZ))" > /usr/share/nginx/html/db-check.txt
+              fi
+              unset DB_PASS SECRET
+              systemctl enable --now nginx
+
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWA
+              {
+                "agent": { "metrics_collection_interval": 60 },
+                "metrics": {
+                  "namespace": "${ProjectName}/${Environment}",
+                  "append_dimensions": { "AutoScalingGroupName": "\${!aws:AutoScalingGroupName}" },
+                  "aggregation_dimensions": [["AutoScalingGroupName"]],
+                  "metrics_collected": { "mem": { "measurement": ["mem_used_percent"] } }
+                },
+                "logs": { "logs_collected": { "files": { "collect_list": [
+                  { "file_path": "/var/log/nginx/access.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-access", "timezone": "UTC" },
+                  { "file_path": "/var/log/nginx/error.log",  "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-error",  "timezone": "UTC" },
+                  { "file_path": "/var/log/user-data.log",    "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/user-data",    "timezone": "UTC" }
+                ] } } }
+              }
+              CWA
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+              # No CreationPolicy on the DR group (it starts at 0 instances); the signal is a harmless no-op
+              # kept so the two Regions run the same script.
+              curl -sf http://localhost:${AppPort}/health
+              /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AutoScalingGroup --region ${AWS::Region} || true
+            - DbEndpoint: !If [HasGlobalCluster, !GetAtt DrCluster.Endpoint.Address, none]
+              DbSecretName: !If [HasSecretName, !Ref DbSecretName, !Sub '${ProjectName}/${Environment}/aurora-admin']
+              GlobalClusterId: !Ref GlobalClusterIdentifier
+
+  # ---------------------------------------------------------------------------
+  # ALB and target group exist permanently (a few dollars a month) so the SECONDARY DNS record
+  # has a target and failover does not wait for a load balancer to be provisioned (~5 min).
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-alb'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnetIds'
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: deletion_protection.enabled, Value: !If [IsProd, 'true', 'false'] }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 13-dr-pilot-light }
+        - { Key: DrRole, Value: dr-region }
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-app-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      TargetType: instance
+      Protocol: HTTP
+      Port: !Ref AppPort
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: !If
+        - HasCertificate
+        - - Type: redirect
+            RedirectConfig: { Protocol: HTTPS, Port: '443', StatusCode: HTTP_301 }
+        - - Type: forward
+            TargetGroupArn: !Ref TargetGroup
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------------------
+  # The switched-off fleet: MinSize 0, DesiredCapacity 0, MaxSize sized for production. The
+  # failover automation (layer 40) raises MinSize/DesiredCapacity; target tracking then scales
+  # within the same limits as the primary. No CreationPolicy: there is nobody to signal.
+  # ---------------------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 0
+        MaxBatchSize: 1
+        PauseTime: PT5M
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-${Environment}-app-asg'
+      VPCZoneIdentifier:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: '0'
+      MaxSize: !If [IsProd, '12', '4']
+      DesiredCapacity: '0'
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      TerminationPolicies: [OldestLaunchTemplate, OldestInstance]
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app', PropagateAtLaunch: true }
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: true }
+        - { Key: Environment, Value: !Ref Environment, PropagateAtLaunch: true }
+        - { Key: Pattern, Value: 13-dr-pilot-light, PropagateAtLaunch: true }
+
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60
+
+Outputs:
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Description: DR Region alarm topic (independent of the primary Region)
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbSecurityGroupId'
+  AppSecurityGroupId:
+    Value: !Ref AppSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+  DataSecurityGroupId:
+    Value: !Ref DataSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+  DrClusterIdentifier:
+    Description: Secondary cluster identifier (promotion target)
+    Value: !If [HasGlobalCluster, !Ref DrCluster, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+  DrClusterArn:
+    Description: Secondary cluster ARN (TargetDbClusterIdentifier for switchover / failover)
+    Value: !If [HasGlobalCluster, !GetAtt DrCluster.DBClusterArn, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+  DrDbEndpoint:
+    Description: Cluster endpoint in the DR Region (read-only until promoted)
+    Value: !If [HasGlobalCluster, !GetAtt DrCluster.Endpoint.Address, none]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  AlbDnsName:
+    Description: SECONDARY failover record target (layer 40)
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbArn:
+    Value: !Ref LoadBalancer
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbArn'
+  AlbFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  AlbCanonicalHostedZoneId:
+    Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbHostedZoneId'
+  TargetGroupArn:
+    Value: !Ref TargetGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbTargetGroupArn'
+  TargetGroupFullName:
+    Value: !GetAtt TargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+  AutoScalingGroupName:
+    Description: The group the failover automation scales from 0
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppAsgName'
+  FailoverDesiredCapacity:
+    Description: Capacity the automation sets at failover (matches the primary fleet)
+    Value: !If [IsProd, '3', '2']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-FailoverDesiredCapacity'
+  ApplicationUrl:
+    Description: Returns 503 while the pilot light is off (no targets)
+    Value: !If
+      - HasCertificate
+      - !Sub 'https://${LoadBalancer.DNSName}/'
+      - !Sub 'http://${LoadBalancer.DNSName}/'

@@ -1,0 +1,788 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (snapshot in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 17 Resilience testing | Layer 00 - target application.
+  A compact, self-contained copy of the three-tier web app to run experiments against: VPC with
+  public, private-app and isolated-data subnets in two AZs, internet-facing ALB with a /health
+  target group, Auto Scaling group of Graviton EC2 instances (nginx, SSM agent, IMDSv2), RDS for
+  MySQL (Multi-AZ in prod), KMS key and SNS topic. Every resource an experiment may touch is tagged
+  ChaosReady=true; the FIS role in layer 20 can only act on that tag.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Network and compute }
+        Parameters: [VpcCidr, AmiId, InstanceTypeDev, InstanceTypeProd]
+      - Label: { default: Database }
+        Parameters: [DbEngineVersion, DbInstanceClassDev, DbInstanceClassProd]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  VpcCidr:
+    Type: String
+    Default: 10.17.0.0/16
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/(1[6-9]|20)$'
+    ConstraintDescription: must be a valid IPv4 CIDR between /16 and /20
+    Description: CIDR block for the VPC (six /24 subnets are carved from it).
+  AmiId:
+    # Resolved at deploy time from the public SSM parameter: latest Amazon Linux 2023 for arm64.
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: SSM parameter path of the AMI (arm64 Amazon Linux 2023, SSM agent preinstalled).
+  InstanceTypeDev:
+    Type: String
+    Default: t4g.small
+    Description: Instance type for dev/staging.
+  InstanceTypeProd:
+    Type: String
+    Default: m7g.large
+    Description: Instance type for prod.
+  DbEngineVersion:
+    Type: String
+    Default: '8.0'
+    Description: MySQL major version. RDS picks the latest minor version and auto-upgrades minors.
+  DbInstanceClassDev:
+    Type: String
+    Default: db.t4g.micro
+    Description: RDS instance class for dev/staging (single-AZ).
+  DbInstanceClassProd:
+    Type: String
+    Default: db.r7g.large
+    Description: RDS instance class for prod (Multi-AZ, so the failover experiment has a standby to fail over to).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm and experiment-event topic.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Network: two AZs, three tiers. Kept to two AZs on purpose: the AZ experiments in layer 20 take
+  # out AZ "a" and the point is to see the application survive on AZ "b" alone.
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-vpc' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 17-resilience-testing }
+        - { Key: ManagedBy, Value: cloudformation }
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-igw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # Subnets carry ChaosReady=true: the AZ power-interruption experiment targets subnets by ARN, and
+  # the FIS role additionally requires the tag on anything it re-associates.
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 6, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-public-a' }
+        - { Key: Tier, Value: public }
+        - { Key: ChaosReady, Value: 'true' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 6, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-public-b' }
+        - { Key: Tier, Value: public }
+        - { Key: ChaosReady, Value: 'true' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateAppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 6, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app-a' }
+        - { Key: Tier, Value: app }
+        - { Key: ChaosReady, Value: 'true' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateAppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 6, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app-b' }
+        - { Key: Tier, Value: app }
+        - { Key: ChaosReady, Value: 'true' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateDataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [4, !Cidr [!Ref VpcCidr, 6, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-data-a' }
+        - { Key: Tier, Value: data }
+        - { Key: ChaosReady, Value: 'true' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateDataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [5, !Cidr [!Ref VpcCidr, 6, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-data-b' }
+        - { Key: Tier, Value: data }
+        - { Key: ChaosReady, Value: 'true' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # NAT: one per AZ in prod (an AZ experiment must not take egress away from the surviving AZ),
+  # a single one in dev, which the AZ experiment will expose as a dependency, on purpose.
+  NatEipA:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-nat-a' }
+  NatEipB:
+    Type: AWS::EC2::EIP
+    Condition: IsProd
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    Condition: IsProd
+    Properties:
+      AllocationId: !GetAtt NatEipB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-nat-b' }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-public-rt' }
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+  PrivateAppRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app-rt-a' }
+  PrivateAppDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateAppRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+  PrivateAppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnetA
+      RouteTableId: !Ref PrivateAppRouteTableA
+  PrivateAppRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app-rt-b' }
+  PrivateAppDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateAppRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !If [IsProd, !Ref NatGatewayB, !Ref NatGatewayA]
+  PrivateAppSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnetB
+      RouteTableId: !Ref PrivateAppRouteTableB
+  # Isolated data subnets: no internet route at all.
+  PrivateDataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-data-rt' }
+  PrivateDataSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDataSubnetA
+      RouteTableId: !Ref PrivateDataRouteTable
+  PrivateDataSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDataSubnetB
+      RouteTableId: !Ref PrivateDataRouteTable
+
+  # SSM Session Manager and the FIS SSM actions (CPU stress, network latency) talk to the SSM
+  # endpoints through the NAT gateway. Interface endpoints would keep that traffic inside the VPC
+  # (and survive a NAT loss); they are left out to keep the target small.
+
+  # ---------------------------------------------------------------------------
+  # KMS key and alarm topic. The topic also receives the experiment state changes published by the
+  # EventBridge rule in layer 30, hence the events.amazonaws.com principals.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} resilience-testing key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          - Sid: AllowSnsCloudWatchAndEventBridge
+            Effect: Allow
+            Principal:
+              Service: [sns.amazonaws.com, cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 17-resilience-testing }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-chaos'
+      TargetKeyId: !Ref KmsKey
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms and experiments'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsAndEventBridge
+            Effect: Allow
+            Principal:
+              Service: [cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Security groups: ALB -> app -> data, no SSH anywhere (SSM Session Manager instead).
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-chaos-alb-sg'
+      GroupDescription: Internet-facing ALB - HTTP from anywhere (lab target; add a certificate for HTTPS)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from the internet (canary and game-day operators)
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-alb-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlbToAppEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      DestinationSecurityGroupId: !Ref AppSecurityGroup
+      Description: ALB to application instances only
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-chaos-app-sg'
+      GroupDescription: Application tier - accepts traffic only from the ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Application port from the ALB
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS APIs (SSM, CloudWatch) and package repositories
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP to package repositories
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AppToDataEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref DataSecurityGroup
+      Description: MySQL to the data tier
+  DataSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-chaos-data-sg'
+      GroupDescription: Data tier - MySQL only from the application tier
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: MySQL from application instances
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: No outbound traffic
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-data-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Database: RDS for MySQL. Multi-AZ in prod so the "reboot with failover" experiment has a
+  # standby to promote; single-AZ in dev, where the same experiment is a plain reboot (and shows
+  # you what an unprotected database outage looks like).
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-chaos-db-subnets'
+      DBSubnetGroupDescription: Isolated data subnets for RDS
+      SubnetIds: [!Ref PrivateDataSubnetA, !Ref PrivateDataSubnetB]
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-chaos-mysql'
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !If [IsProd, !Ref DbInstanceClassProd, !Ref DbInstanceClassDev]
+      DBName: appdb
+      MasterUsername: dbadmin
+      ManageMasterUserPassword: true          # password generated and rotated by Secrets Manager
+      MasterUserSecret:
+        KmsKeyId: !GetAtt KmsKey.Arn
+      StorageType: gp3
+      AllocatedStorage: 20
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt KmsKey.Arn
+      MultiAZ: !If [IsProd, true, false]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DataSecurityGroup]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !If [IsProd, 7, 1]
+      DeletionProtection: !If [IsProd, true, false]
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      EnableCloudwatchLogsExports: [error]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 17-resilience-testing }
+        - { Key: ChaosReady, Value: 'true' }      # the FIS role may only reboot instances with this tag
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Compute: ALB + Auto Scaling group. Instances need the SSM agent (preinstalled on AL2023) and the
+  # AmazonSSMManagedInstanceCore policy: that is how the FIS SSM actions (CPU stress, network
+  # latency) run their documents on the instances, and how you get a shell without SSH.
+  # ---------------------------------------------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/resilience-testing/app'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-chaos-instance'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-chaos-app'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !If [IsProd, !Ref InstanceTypeProd, !Ref InstanceTypeDev]
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        MetadataOptions:
+          HttpTokens: required            # IMDSv2 only
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        Monitoring:
+          Enabled: true                   # 1-minute metrics: experiments are short, 5-minute metrics hide them
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              KmsKeyId: !GetAtt KmsKey.Arn
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Pattern, Value: 17-resilience-testing }
+              - { Key: ChaosReady, Value: 'true' }   # experiments select instances by this tag
+              - { Key: ManagedBy, Value: cloudformation }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -uxo pipefail
+            exec > >(tee /var/log/user-data.log | logger -t user-data) 2>&1
+            dnf install -y nginx amazon-cloudwatch-agent aws-cfn-bootstrap
+            # SSM agent is preinstalled on AL2023; make sure it runs (FIS SSM actions depend on it).
+            systemctl enable --now amazon-ssm-agent
+            TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCE_ID=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            # /health is what the ALB, the canary and Route 53 would look at. It is deliberately a
+            # local check: an instance under CPU stress or network latency stays "healthy" but slow,
+            # which is exactly the kind of grey failure the experiments are there to surface.
+            cat > /etc/nginx/default.d/app.conf <<'NGINX'
+            location /health { access_log off; default_type text/plain; return 200 "ok\n"; }
+            NGINX
+            cat > /usr/share/nginx/html/index.html <<HTML
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><title>${ProjectName} ${Environment} chaos target</title></head>
+            <body><h1>app-patterns-on-aws / 17 resilience testing</h1>
+            <p>Served by <code>$INSTANCE_ID</code> in <code>$AZ</code>. Database: <code>${Database.Endpoint.Address}</code></p></body></html>
+            HTML
+            systemctl enable --now nginx
+            cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWA
+            { "agent": { "metrics_collection_interval": 60 },
+              "metrics": { "namespace": "${ProjectName}/${Environment}",
+                "append_dimensions": { "AutoScalingGroupName": "\${!aws:AutoScalingGroupName}" },
+                "aggregation_dimensions": [["AutoScalingGroupName"]],
+                "metrics_collected": { "mem": { "measurement": ["mem_used_percent"] } } },
+              "logs": { "logs_collected": { "files": { "collect_list": [
+                { "file_path": "/var/log/nginx/access.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-access" },
+                { "file_path": "/var/log/user-data.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/user-data" } ] } } } }
+            CWA
+            /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+            curl -sf http://localhost/health
+            /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AutoScalingGroup --region ${AWS::Region}
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-chaos-alb'   # <= 32 chars with the default prefix
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: deletion_protection.enabled, Value: !If [IsProd, 'true', 'false'] }
+        # Cross-zone off: each AZ's ALB node only sends to targets in its own AZ, so an AZ
+        # experiment produces a clean per-AZ picture (and zonal shift has a zone to shift away from).
+        - { Key: load_balancing.cross_zone.enabled, Value: 'false' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 17-resilience-testing }
+        - { Key: ManagedBy, Value: cloudformation }
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-chaos-tg'
+      VpcId: !Ref Vpc
+      TargetType: instance
+      Protocol: HTTP
+      Port: 80
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10      # fast checks: a stopped instance leaves rotation in ~30 s
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    CreationPolicy:
+      ResourceSignal:
+        Count: !If [IsProd, 4, 2]
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: !If [IsProd, 3, 1]
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: true
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-${Environment}-chaos-asg'
+      VPCZoneIdentifier: [!Ref PrivateAppSubnetA, !Ref PrivateAppSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      # Even numbers so both AZs hold the same capacity: losing AZ "a" costs exactly half.
+      MinSize: !If [IsProd, '4', '2']
+      MaxSize: !If [IsProd, '8', '4']
+      DesiredCapacity: !If [IsProd, '4', '2']
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      TerminationPolicies: [OldestLaunchTemplate, OldestInstance]
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-chaos-app', PropagateAtLaunch: true }
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: true }
+        - { Key: Environment, Value: !Ref Environment, PropagateAtLaunch: true }
+        - { Key: Pattern, Value: 17-resilience-testing, PropagateAtLaunch: true }
+        - { Key: ChaosReady, Value: 'true', PropagateAtLaunch: true }
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60          # the CPU-stress experiment should make this policy scale out
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcId'
+  PublicSubnetIds:
+    Value: !Join [',', [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PublicSubnetIds'
+  PrivateAppSubnetIds:
+    Value: !Join [',', [!Ref PrivateAppSubnetA, !Ref PrivateAppSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+  PrivateDataSubnetIds:
+    Value: !Join [',', [!Ref PrivateDataSubnetA, !Ref PrivateDataSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+  AvailabilityZoneA:
+    Description: The AZ that the experiments take down
+    Value: !Select [0, !GetAZs '']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AzA'
+  AvailabilityZoneB:
+    Description: The AZ that must carry the load on its own
+    Value: !Select [1, !GetAZs '']
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AzB'
+  AzASubnetIds:
+    Description: Every subnet in AZ "a" (targets of the AZ power-interruption experiment)
+    Value: !Join [',', [!Ref PublicSubnetA, !Ref PrivateAppSubnetA, !Ref PrivateDataSubnetA]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AzASubnetIds'
+  # Individual ids too: layer 20 builds one subnet ARN per target and CloudFormation cannot map
+  # over a comma-separated list without loops.
+  AzAPublicSubnetId:
+    Value: !Ref PublicSubnetA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AzAPublicSubnetId'
+  AzAAppSubnetId:
+    Value: !Ref PrivateAppSubnetA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AzAAppSubnetId'
+  AzADataSubnetId:
+    Value: !Ref PrivateDataSubnetA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AzADataSubnetId'
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  AlbDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbArn:
+    Value: !Ref LoadBalancer
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbArn'
+  AlbFullName:
+    Description: Dimension value for AWS/ApplicationELB metrics
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  TargetGroupArn:
+    Value: !Ref TargetGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbTargetGroupArn'
+  TargetGroupFullName:
+    Value: !GetAtt TargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppAsgName'
+  DbInstanceIdentifier:
+    Value: !Ref Database
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  DbSecretArn:
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+  ApplicationUrl:
+    Value: !Sub 'http://${LoadBalancer.DNSName}/'

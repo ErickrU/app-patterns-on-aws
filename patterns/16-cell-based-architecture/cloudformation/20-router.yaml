@@ -1,0 +1,470 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 16 Cell-based architecture | Layer 20 - cell router.
+  The thin routing layer in front of the cells: a regional API Gateway REST API (WAF, throttling,
+  access logs) and a Python 3.12 / arm64 Lambda that resolves the tenant (X-Tenant-Id) to a cell
+  through the control-plane mapping table (cached), falls back to a consistent hash for unknown
+  tenants, skips cells that are not healthy (mapping status or its own circuit breaker), and proxies
+  the request to the cell's API over HTTPS adding X-Cell-Id. Provisioned concurrency in prod.
+  Deploy once, after the control plane and at least one cell.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Router behaviour }
+        Parameters: [MappingCacheSeconds, BreakerFailures, BreakerOpenSeconds]
+      - Label: { default: Lambda and API }
+        Parameters: [CodeRevision, StageName, ProvisionedConcurrency, RouterRateLimit, RouterBurstLimit, WafRateLimitPer5Minutes]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  MappingCacheSeconds:
+    Type: Number
+    Default: 60
+    MinValue: 5
+    MaxValue: 3600
+    Description: >-
+      How long the router caches the cell list and tenant assignments in memory. Longer = fewer
+      DynamoDB reads and the router keeps working through a mapping-table outage; shorter = a
+      migration or a status change takes effect sooner.
+  BreakerFailures:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    Description: Consecutive 5xx/timeouts from a cell (per execution environment) before the router stops sending to it.
+  BreakerOpenSeconds:
+    Type: Number
+    Default: 30
+    MinValue: 5
+    Description: How long the router fails fast (503 + Retry-After) for a cell whose breaker is open before trying again.
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: Bump to publish a new function version and move the alias.
+  StageName:
+    Type: String
+    Default: v1
+    AllowedPattern: '^[a-zA-Z0-9_-]{1,64}$'
+    Description: Router API stage name (first path segment of the public URL).
+  ProvisionedConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Warm execution environments in prod. The router is on every request path; cold starts here hurt every tenant.
+  RouterRateLimit:
+    Type: Number
+    Default: 2000
+    Description: Stage-level steady-state requests per second for the whole fleet.
+  RouterBurstLimit:
+    Type: Number
+    Default: 4000
+    Description: Stage-level burst for the whole fleet.
+  WafRateLimitPer5Minutes:
+    Type: Number
+    Default: 2000
+    MinValue: 100
+    Description: Requests per 5 minutes from a single IP before AWS WAF starts blocking it.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Logs (control-plane key: the router is part of the shared layer, not of any cell)
+  # ---------------------------------------------------------------------------
+  RouterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cells/router/function'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  RouterAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cells/router/api-access'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # IAM: read-only on the mapping table. The router never writes: assignments are the control
+  # plane's decision, and a read-only router keeps working from cache when the table is down.
+  # ---------------------------------------------------------------------------
+  RouterFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-router'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: cell-router
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt RouterLogGroup.Arn
+              - Sid: XRay
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: '*'   # X-Ray has no resource-level permissions
+              - Sid: ReadMapping
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CellMapTableArn'
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The router. Deliberately dumb: resolve tenant -> cell, check health, forward, count. No
+  # business logic, no writes, no dependency other than the mapping table (cached). Everything it
+  # needs to keep routing during an incident is already in memory (static stability).
+  #   * unknown tenant  -> consistent hash over healthy cells (same rule as the onboarding function)
+  #   * cell status != healthy in the mapping table, or breaker open -> 503 + Retry-After, fast
+  #   * 5xx/timeout from a cell -> counted; BreakerFailures in a row opens the breaker for
+  #     BreakerOpenSeconds (per execution environment, so it degrades gracefully, not globally)
+  #   * every request emits an EMF line: RoutedRequests / RouterErrors / CellUnavailable by CellId
+  # ---------------------------------------------------------------------------
+  RouterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-router'
+      Description: Thin tenant-to-cell router - app-patterns-on-aws 16
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 8                    # 5 s cell timeout + margin; well below the 29 s API Gateway limit
+      Role: !GetAtt RouterFunctionRole.Arn
+      TracingConfig: { Mode: Active }
+      LoggingConfig:
+        LogFormat: Text             # EMF lines must reach the log group unwrapped
+        LogGroup: !Ref RouterLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CellMapTableName'
+          METRIC_NAMESPACE:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MetricNamespace'
+          CACHE_SECONDS: !Ref MappingCacheSeconds
+          BREAKER_FAILURES: !Ref BreakerFailures
+          BREAKER_OPEN_SECONDS: !Ref BreakerOpenSeconds
+      Code:
+        ZipFile: |
+          import hashlib, json, os, time, urllib.error, urllib.request
+          import boto3
+          from boto3.dynamodb.conditions import Key
+
+          TABLE = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          NS = os.environ["METRIC_NAMESPACE"]
+          TTL = int(os.environ.get("CACHE_SECONDS", "60"))
+          MAXFAIL, OPEN = int(os.environ.get("BREAKER_FAILURES", "3")), int(os.environ.get("BREAKER_OPEN_SECONDS", "30"))
+          CELLS = {"t": 0.0, "v": {}}   # cell id -> cell item, refreshed every TTL s
+          TENANTS = {}                  # tenant id -> (cell id, expiry)
+          BREAKER = {}                  # cell id -> [failures, open until]
+
+
+          def cells():
+              if time.time() - CELLS["t"] > TTL or not CELLS["v"]:
+                  CELLS["v"] = {c["sk"]: c for c in TABLE.query(KeyConditionExpression=Key("pk").eq("CELL"))["Items"]}
+                  CELLS["t"] = time.time()
+              return CELLS["v"]
+
+
+          def cell_for(tenant):
+              hit = TENANTS.get(tenant)
+              if hit and hit[1] > time.time():
+                  return hit[0]
+              item = TABLE.get_item(Key={"pk": f"TENANT#{tenant}", "sk": "ASSIGNMENT"}).get("Item")
+              if item:
+                  cid = item["cellId"]
+              else:  # unknown tenant: consistent hash over healthy cells (same rule as onboarding)
+                  ok = sorted(c for c, v in cells().items() if v["status"] == "healthy")
+                  cid = ok[int(hashlib.sha256(tenant.encode()).hexdigest(), 16) % len(ok)] if ok else None
+              TENANTS[tenant] = (cid, time.time() + TTL)
+              return cid
+
+
+          def emf(cid, status, unavailable):
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{"Namespace": NS,
+                                "Dimensions": [["Service"], ["Service", "CellId"]],
+                                "Metrics": [{"Name": "RoutedRequests", "Unit": "Count"}, {"Name": "RouterErrors", "Unit": "Count"}, {"Name": "CellUnavailable", "Unit": "Count"}]}]},
+                                "Service": "router", "CellId": cid or "-", "RoutedRequests": 1, "RouterErrors": 1 if status >= 500 else 0, "CellUnavailable": unavailable, "status": status}))
+
+
+          def out(status, body, cid=None, extra=None):
+              h = {"Content-Type": "application/json", "X-Cell-Id": cid or "-", **(extra or {})}
+              return {"statusCode": status, "headers": h, "body": body if isinstance(body, str) else json.dumps(body)}
+
+
+          def handler(event, context):
+              hdr = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+              path = event.get("path", "/")
+              if path == "/health":
+                  n = len(cells())
+                  emf(None, 200 if n else 503, 0)
+                  return out(200 if n else 503, {"router": "ok" if n else "no cells", "cells": n})
+              tenant = hdr.get("x-tenant-id")
+              if not tenant:
+                  return out(400, {"message": "X-Tenant-Id header required"})
+              cid = cell_for(tenant)
+              cell = cells().get(cid) if cid else None
+              b = BREAKER.setdefault(cid, [0, 0.0])
+              if not cell or cell["status"] != "healthy" or b[1] > time.time():  # circuit open or cell not healthy: fail fast
+                  emf(cid, 503, 1)
+                  return out(503, {"message": "cell unavailable, retry later", "cellId": cid}, cid, {"Retry-After": str(OPEN)})
+              qs = event.get("queryStringParameters") or {}
+              url = cell["endpoint"] + path + ("?" + "&".join(f"{k}={v}" for k, v in qs.items()) if qs else "")
+              fwd = {k: v for k, v in hdr.items() if k in ("content-type", "accept", "idempotency-key", "authorization")}
+              fwd.update({"X-Tenant-Id": tenant, "X-Cell-Id": cid})
+              body = event["body"].encode() if event.get("body") else None
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, data=body, method=event["httpMethod"], headers=fwd), timeout=5) as resp:
+                      status, text = resp.status, resp.read().decode()
+              except urllib.error.HTTPError as e:
+                  status, text = e.code, e.read().decode()
+              except Exception as e:  # timeout / connection error = cell failure
+                  status, text = 504, json.dumps({"message": f"cell timeout: {e}", "cellId": cid})
+              if status >= 500:
+                  b[0] += 1
+                  if b[0] >= MAXFAIL:
+                      b[1] = time.time() + OPEN
+              else:
+                  b[0] = 0
+              emf(cid, status, 0)
+              return out(status, text, cid)
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+  RouterFunctionVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref RouterFunction
+      Description: !Sub 'revision ${CodeRevision}'
+  RouterFunctionAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref RouterFunction
+      FunctionVersion: !GetAtt RouterFunctionVersion.Version
+      Name: live
+      ProvisionedConcurrencyConfig: !If
+        - IsProd
+        - ProvisionedConcurrentExecutions: !Ref ProvisionedConcurrency
+        - !Ref AWS::NoValue
+  RouterInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RouterFunctionAlias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RouterApi}/*/*/*'
+
+  # ---------------------------------------------------------------------------
+  # Public API: one greedy proxy resource. The router does not know or care which routes the cells
+  # implement; adding a route to the cells needs no router deployment.
+  # ---------------------------------------------------------------------------
+  RouterApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-router'
+      Description: Cell router (public entry point) - app-patterns-on-aws 16
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      MinimumCompressionSize: 1024
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RouterApi
+      ParentId: !GetAtt RouterApi.RootResourceId
+      PathPart: '{proxy+}'
+  ProxyAny:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RouterApi
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.proxy: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RouterFunctionAlias}/invocations'
+        TimeoutInMillis: 9000
+  RootAny:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RouterApi
+      ResourceId: !GetAtt RouterApi.RootResourceId
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RouterFunctionAlias}/invocations'
+        TimeoutInMillis: 9000
+  RouterDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [ProxyAny, RootAny]
+    Properties:
+      RestApiId: !Ref RouterApi
+      Description: !Sub 'revision ${CodeRevision}'
+  RouterStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref RouterApi
+      DeploymentId: !Ref RouterDeployment
+      StageName: !Ref StageName
+      Description: !Sub 'router ${Environment} stage'
+      TracingEnabled: true
+      AccessLogSetting:
+        DestinationArn: !GetAtt RouterAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime",
+          "method":"$context.httpMethod","path":"$context.path","status":"$context.status",
+          "latency":"$context.responseLatency","integrationLatency":"$context.integrationLatency",
+          "wafStatus":"$context.wafResponseCode","xrayTraceId":"$context.xrayTraceId"}
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true
+          LoggingLevel: !If [IsProd, ERROR, INFO]
+          DataTraceEnabled: false
+          # Fleet-wide ceiling. Per-tenant fairness is enforced one level down by the cell quotas.
+          ThrottlingRateLimit: !Ref RouterRateLimit
+          ThrottlingBurstLimit: !Ref RouterBurstLimit
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 16-cell-based-architecture }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # AWS WAF on the router only: the cells are behind it. Count mode in dev, block mode in prod.
+  # ---------------------------------------------------------------------------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-router-acl'
+      Description: Rate limiting and IP reputation for the cell router
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-router-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimitPer5Minutes
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction: !If [IsProd, { None: {} }, { Count: {} }]
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSet
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/${RouterApi}/stages/${RouterStage}'
+      WebACLArn: !GetAtt WebAcl.Arn
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub 'aws-waf-logs-${ProjectName}-${Environment}-router'   # must start with aws-waf-logs-
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  WafLoggingConfiguration:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs:
+        - !GetAtt WafLogGroup.Arn
+      RedactedFields:
+        - SingleHeader: { Name: authorization }
+
+Outputs:
+  RouterUrl:
+    Description: Public entry point. Send X-Tenant-Id on every request.
+    Value: !Sub 'https://${RouterApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${StageName}'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RouterUrl'
+  RouterApiId:
+    Value: !Ref RouterApi
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RouterApiId'
+  RouterApiName:
+    Value: !Sub '${ProjectName}-${Environment}-router'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RouterApiName'
+  RouterStageName:
+    Value: !Ref StageName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RouterStageName'
+  RouterFunctionName:
+    Value: !Ref RouterFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RouterFunctionName'

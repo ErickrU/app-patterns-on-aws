@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "EmbeddingDimensions", "ParameterValue": "1024" },
+  { "ParameterKey": "DistanceMetric", "ParameterValue": "cosine" }
+]

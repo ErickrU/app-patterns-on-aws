@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "InstanceTypeProd", "ParameterValue": "m7g.large" },
+  { "ParameterKey": "NodeVolumeSizeGb", "ParameterValue": "100" },
+  { "ParameterKey": "EnableSpotNodeGroup", "ParameterValue": "true" },
+  { "ParameterKey": "EnableFargateProfile", "ParameterValue": "false" }
+]

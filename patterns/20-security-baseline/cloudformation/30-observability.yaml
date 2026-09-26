@@ -1,0 +1,340 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 20 Security baseline | Layer 30 - observability.
+  A scheduled Lambda that publishes AWS Config compliance counts (per rule and in total) and
+  Security Hub active CRITICAL/HIGH finding counts as CloudWatch metrics (neither service exposes
+  them natively), alarms on GuardDuty high-severity findings, non-compliant Config rules, active
+  CRITICAL findings and stalled CloudTrail delivery, one composite "security attention" alarm over
+  every CIS alarm, and the security dashboard (findings by severity, compliance, CIS alarm status,
+  recent root and console events).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [NonCompliantRulesThreshold, MetricsScheduleExpression]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  NonCompliantRulesThreshold:
+    Type: Number
+    Default: 3
+    MinValue: 0
+    Description: Number of NON_COMPLIANT Config rules above which the compliance alarm fires (0 in prod, a few in dev while you clean up).
+  MetricsScheduleExpression:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often compliance and finding counts are published as metrics.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Compliance metrics function. AWS Config has no CloudWatch metrics for rule compliance and
+  # Security Hub has none for its findings, so a 30-line function polls both hourly and writes:
+  #   Config{Compliant,NonCompliant,InsufficientData,NotApplicable}Rules   (totals)
+  #   ConfigRuleNonCompliant{RuleName}                                        (0/1 per rule of this pattern)
+  #   SecurityHubActive{Critical,High}Findings                              (active, unresolved)
+  # ---------------------------------------------------------------------------
+  MetricsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/security/metrics'
+      RetentionInDays: !If [IsProd, 90, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  MetricsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-compliance-publish-metrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [config:DescribeComplianceByConfigRule, securityhub:GetFindings]
+                Resource: '*'   # neither API supports resource-level permissions
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': !Sub '${ProjectName}/${Environment}/Security' }
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt MetricsLogGroup.Arn
+  MetricsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-security-metrics'
+      Description: Publishes AWS Config compliance and Security Hub finding counts as CloudWatch metrics
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt MetricsRole.Arn
+      Timeout: 120
+      MemorySize: 128
+      LoggingConfig:
+        LogGroup: !Ref MetricsLogGroup   # pattern-named, KMS-encrypted group instead of /aws/lambda/<name>
+      Environment:
+        Variables:
+          NAMESPACE: !Sub '${ProjectName}/${Environment}/Security'
+          RULE_PREFIX: !Sub '${ProjectName}-${Environment}-'
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+
+          cfg = boto3.client("config")
+          hub = boto3.client("securityhub")
+          cw = boto3.client("cloudwatch")
+          NS, PREFIX = os.environ["NAMESPACE"], os.environ["RULE_PREFIX"]
+
+          def handler(event, context):
+              counts = {"COMPLIANT": 0, "NON_COMPLIANT": 0, "INSUFFICIENT_DATA": 0, "NOT_APPLICABLE": 0}
+              data = []
+              for page in cfg.get_paginator("describe_compliance_by_config_rule").paginate():
+                  for rule in page["ComplianceByConfigRules"]:
+                      state = rule["Compliance"]["ComplianceType"]
+                      counts[state] = counts.get(state, 0) + 1
+                      if rule["ConfigRuleName"].startswith(PREFIX):   # per-rule 0/1 for this pattern's rules
+                          data.append({"MetricName": "ConfigRuleNonCompliant", "Unit": "Count",
+                                       "Dimensions": [{"Name": "RuleName", "Value": rule["ConfigRuleName"]}],
+                                       "Value": 1.0 if state == "NON_COMPLIANT" else 0.0})
+              for state, n in counts.items():
+                  data.append({"MetricName": "Config" + state.title().replace("_", "") + "Rules", "Value": float(n), "Unit": "Count"})
+              try:   # Security Hub may be disabled or delegated elsewhere
+                  for label in ("CRITICAL", "HIGH"):
+                      filters = {"SeverityLabel": [{"Value": label, "Comparison": "EQUALS"}],
+                                 "RecordState": [{"Value": "ACTIVE", "Comparison": "EQUALS"}],
+                                 "WorkflowStatus": [{"Value": "NEW", "Comparison": "EQUALS"}, {"Value": "NOTIFIED", "Comparison": "EQUALS"}]}
+                      n = sum(len(p["Findings"]) for p in hub.get_paginator("get_findings").paginate(
+                          Filters=filters, PaginationConfig={"MaxItems": 2000}))
+                      data.append({"MetricName": f"SecurityHubActive{label.title()}Findings", "Value": float(n), "Unit": "Count"})
+              except Exception as exc:  # noqa: BLE001 - report and keep the Config metrics
+                  print(f"security hub skipped: {exc}")
+              for i in range(0, len(data), 20):
+                  cw.put_metric_data(Namespace=NS, MetricData=data[i:i + 20])
+              print({"config": counts, "datapoints": len(data)})
+              return counts
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  MetricsSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-security-metrics-schedule'
+      Description: Publish compliance and finding counts as metrics
+      ScheduleExpression: !Ref MetricsScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: metrics-function
+          Arn: !GetAtt MetricsFunction.Arn
+  MetricsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MetricsFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt MetricsSchedule.Arn
+
+  # ---------------------------------------------------------------------------
+  # Alarms
+  # ---------------------------------------------------------------------------
+  GuardDutyHighSeverityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-guardduty-high-severity-findings'
+      AlarmDescription: GuardDuty produced a HIGH severity finding (metric from the findings log group). Open the finding in GuardDuty; the findings topic has the details.
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: GuardDutyHighSeverityFindings
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  ConfigNonCompliantAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-config-non-compliant-rules'
+      AlarmDescription: More Config rules are NON_COMPLIANT than allowed. Open AWS Config > Rules, sort by compliance; the per-rule metric shows which one changed.
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: ConfigNonCompliantRules
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref NonCompliantRulesThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  SecurityHubCriticalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-securityhub-active-critical'
+      AlarmDescription: Security Hub has active, unresolved CRITICAL findings. Triage in Security Hub (set Workflow status to RESOLVED or SUPPRESSED with a reason).
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: SecurityHubActiveCriticalFindings
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  # No CloudTrail events for an hour means delivery is broken (role, KMS, bucket) or logging was
+  # stopped: every metric filter alarm is blind. Missing data is treated as breaching on purpose.
+  CloudTrailDeliveryStalledAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cloudtrail-delivery-stalled'
+      AlarmDescription: No CloudTrail events reached CloudWatch Logs in the last hour - logging stopped or delivery broken. Check the trail status and the CloudWatch Logs role.
+      Namespace: AWS/Logs
+      MetricName: IncomingLogEvents
+      Dimensions:
+        - Name: LogGroupName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CloudTrailLogGroupName'
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # One alarm to page the security on-call. Alarm names from layers 00 and 20 are deterministic.
+  SecurityAttentionAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-SECURITY-ATTENTION'
+      AlarmDescription: Any CIS alarm, break-glass use, HIGH GuardDuty finding, active CRITICAL Security Hub finding or stalled CloudTrail delivery
+      AlarmRule: !Sub >-
+        ALARM("${ProjectName}-${Environment}-cis-root-account-usage") OR
+        ALARM("${ProjectName}-${Environment}-cis-console-signin-without-mfa") OR
+        ALARM("${ProjectName}-${Environment}-cis-unauthorized-api-calls") OR
+        ALARM("${ProjectName}-${Environment}-cis-iam-policy-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-cloudtrail-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-console-auth-failures") OR
+        ALARM("${ProjectName}-${Environment}-cis-kms-key-disable-or-delete") OR
+        ALARM("${ProjectName}-${Environment}-cis-s3-bucket-policy-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-config-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-security-group-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-nacl-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-network-gateway-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-route-table-changes") OR
+        ALARM("${ProjectName}-${Environment}-cis-vpc-changes") OR
+        ALARM("${ProjectName}-${Environment}-break-glass-assumed") OR
+        ALARM("${GuardDutyHighSeverityAlarm}") OR
+        ALARM("${SecurityHubCriticalAlarm}") OR
+        ALARM("${CloudTrailDeliveryStalledAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: findings, compliance, CIS alarm status, and the log queries a responder runs first.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-security-baseline'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - security baseline\nSecurity Hub security score and control details: [Security Hub summary](https://${AWS::Region}.console.aws.amazon.com/securityhub/home?region=${AWS::Region}#/summary). Config rule details: [AWS Config rules](https://${AWS::Region}.console.aws.amazon.com/config/home?region=${AWS::Region}#/rules). Metrics below are published hourly by the security-metrics function." } },
+
+              { "type": "alarm", "x": 0, "y": 2, "width": 24, "height": 4,
+                "properties": { "title": "CIS and response alarms", "alarms": [
+                  "${AlarmPrefix}cis-root-account-usage", "${AlarmPrefix}cis-console-signin-without-mfa", "${AlarmPrefix}cis-unauthorized-api-calls",
+                  "${AlarmPrefix}cis-iam-policy-changes", "${AlarmPrefix}cis-cloudtrail-changes", "${AlarmPrefix}cis-console-auth-failures",
+                  "${AlarmPrefix}cis-kms-key-disable-or-delete", "${AlarmPrefix}cis-s3-bucket-policy-changes", "${AlarmPrefix}cis-config-changes",
+                  "${AlarmPrefix}cis-security-group-changes", "${AlarmPrefix}cis-nacl-changes", "${AlarmPrefix}cis-network-gateway-changes",
+                  "${AlarmPrefix}cis-route-table-changes", "${AlarmPrefix}cis-vpc-changes", "${AlarmPrefix}break-glass-assumed",
+                  "${GuardDutyHighSeverityAlarm.Arn}", "${ConfigNonCompliantAlarm.Arn}", "${SecurityHubCriticalAlarm.Arn}", "${CloudTrailDeliveryStalledAlarm.Arn}" ] } },
+
+              { "type": "metric", "x": 0, "y": 6, "width": 8, "height": 6,
+                "properties": { "title": "GuardDuty findings by severity (per hour)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "${Namespace}", "GuardDutyHighSeverityFindings", { "label": "high", "color": "#d62728" } ],
+                               [ ".", "GuardDutyMediumSeverityFindings", { "label": "medium", "color": "#ff7f0e" } ],
+                               [ ".", "GuardDutyLowSeverityFindings", { "label": "low", "color": "#1f77b4" } ] ] } },
+              { "type": "metric", "x": 8, "y": 6, "width": 8, "height": 6,
+                "properties": { "title": "Config rules: compliant vs non-compliant", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 3600,
+                  "metrics": [ [ "${Namespace}", "ConfigCompliantRules", { "label": "compliant", "color": "#2ca02c" } ],
+                               [ ".", "ConfigNonCompliantRules", { "label": "non-compliant", "color": "#d62728" } ],
+                               [ ".", "ConfigInsufficientDataRules", { "label": "insufficient data", "color": "#7f7f7f" } ] ] } },
+              { "type": "metric", "x": 16, "y": 6, "width": 8, "height": 6,
+                "properties": { "title": "Security Hub active findings", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 3600,
+                  "metrics": [ [ "${Namespace}", "SecurityHubActiveCriticalFindings", { "label": "critical", "color": "#d62728" } ],
+                               [ ".", "SecurityHubActiveHighFindings", { "label": "high", "color": "#ff7f0e" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 12, "width": 8, "height": 6,
+                "properties": { "title": "Non-compliant rules of this pattern (1 = non-compliant)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 3600,
+                  "metrics": [ [ { "expression": "SEARCH('{${Namespace},RuleName} MetricName=\"ConfigRuleNonCompliant\"', 'Maximum', 3600)", "id": "rules", "label": "" } ] ],
+                  "yAxis": { "left": { "min": 0, "max": 1 } } } },
+              { "type": "metric", "x": 8, "y": 12, "width": 8, "height": 6,
+                "properties": { "title": "CloudTrail events delivered to CloudWatch Logs", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Logs", "IncomingLogEvents", "LogGroupName", "${TrailLogGroup}" ] ] } },
+              { "type": "metric", "x": 16, "y": 12, "width": 8, "height": 6,
+                "properties": { "title": "CIS signals (per 5 min)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "${Namespace}", "UnauthorizedApiCalls" ], [ ".", "ConsoleAuthFailures" ], [ ".", "RootAccountUsage" ],
+                               [ ".", "IamPolicyChanges" ], [ ".", "SecurityGroupChanges" ] ] } },
+
+              { "type": "log", "x": 0, "y": 18, "width": 12, "height": 6,
+                "properties": { "title": "Latest GuardDuty findings", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${GuardDutyLogGroup}' | fields @timestamp, detail.severity, detail.type, detail.resource.resourceType, detail.resource.instanceDetails.instanceId | sort @timestamp desc | limit 20" } },
+              { "type": "log", "x": 12, "y": 18, "width": 12, "height": 6,
+                "properties": { "title": "Root and no-MFA console activity (last 24h)", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${TrailLogGroup}' | filter userIdentity.type = \"Root\" or (eventName = \"ConsoleLogin\" and additionalEventData.MFAUsed != \"Yes\") | fields @timestamp, userIdentity.type, userIdentity.arn, eventName, sourceIPAddress, awsRegion | sort @timestamp desc | limit 20" } },
+              { "type": "log", "x": 0, "y": 24, "width": 24, "height": 6,
+                "properties": { "title": "Who gets AccessDenied most (last 24h) - permission gaps or probing", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${TrailLogGroup}' | filter errorCode like /AccessDenied|UnauthorizedOperation/ | stats count() as denials by userIdentity.arn, eventSource, eventName | sort denials desc | limit 25" } }
+            ]
+          }
+        - Namespace: !Sub '${ProjectName}/${Environment}/Security'
+          # Built with Join rather than a nested Sub: cfn-lint evaluates nested Subs combinatorially
+          # and takes minutes on this template otherwise.
+          AlarmPrefix: !Join ['', ['arn:', !Ref 'AWS::Partition', ':cloudwatch:', !Ref 'AWS::Region', ':', !Ref 'AWS::AccountId', ':alarm:', !Ref ProjectName, '-', !Ref Environment, '-']]
+          TrailLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CloudTrailLogGroupName'
+          GuardDutyLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GuardDutyFindingsLogGroupName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to the security on-call
+    Value: !Ref SecurityAttentionAlarm
+  MetricsFunctionName:
+    Description: Invoke it once after deployment to populate the compliance metrics without waiting for the schedule
+    Value: !Ref MetricsFunction

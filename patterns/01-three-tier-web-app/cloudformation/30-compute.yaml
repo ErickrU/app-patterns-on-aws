@@ -1,0 +1,536 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 01 Three-tier web app | Layer 30 - compute.
+  Internet-facing Application Load Balancer (TLS, access logs, WAF), Auto Scaling group of
+  Graviton EC2 instances (Amazon Linux 2023, IMDSv2, encrypted EBS, SSM access, CloudWatch agent),
+  target tracking scaling on CPU and requests per target, rolling updates with signals.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Compute }
+        Parameters: [AmiId, InstanceTypeDev, InstanceTypeProd, AppPort]
+      - Label: { default: Edge }
+        Parameters: [CertificateArn, RestrictToCloudFront]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  AmiId:
+    # Resolved at deploy time from the public SSM parameter, so every deployment gets the latest
+    # patched Amazon Linux 2023 image for Graviton (arm64) without editing the template.
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: SSM parameter path of the AMI (arm64 Amazon Linux 2023).
+  InstanceTypeDev:
+    Type: String
+    Default: t4g.small
+    Description: Instance type for dev/staging (burstable Graviton).
+  InstanceTypeProd:
+    Type: String
+    Default: m7g.large
+    Description: Instance type for prod (general purpose Graviton).
+  AppPort:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 65535
+    Description: Port the application listens on. Must match layer 10.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional ACM certificate ARN (same Region as the ALB). When set, the ALB serves HTTPS and
+      redirects HTTP to HTTPS. Leave empty for an HTTP-only lab deployment.
+  RestrictToCloudFront:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      When true the ALB only forwards requests carrying the X-Origin-Verify header that CloudFront
+      (layer 40) adds. Direct requests to the ALB DNS name get a 403.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+  Restrict: !Equals [!Ref RestrictToCloudFront, 'true']
+  RestrictWithCertificate: !And [!Condition Restrict, !Condition HasCertificate]
+  RestrictWithoutCertificate: !And [!Condition Restrict, !Not [!Condition HasCertificate]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Logs
+  # ---------------------------------------------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/three-tier/app'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # IAM for the instances: SSM Session Manager (no SSH), CloudWatch agent, read the DB
+  # secret, read static assets. Nothing else.
+  # ---------------------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-app-instance'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+      Policies:
+        - PolicyName: app-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDatabaseSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+              - Sid: DecryptSecretWithPatternKey
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+              - Sid: ReadStaticAssets
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::${Bucket}'
+                    - Bucket:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::${Bucket}/*'
+                    - Bucket:
+                        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------------------------------------------------------------------------
+  # Launch template: the "golden" definition of an application instance.
+  # ---------------------------------------------------------------------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-app'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !If [IsProd, !Ref InstanceTypeProd, !Ref InstanceTypeDev]
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+        # IMDSv2 only: blocks the SSRF-to-credentials attack path (SEC 6).
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        Monitoring:
+          Enabled: !If [IsProd, true, false]   # 1-minute EC2 metrics in prod
+        EbsOptimized: true
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              KmsKeyId:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Pattern, Value: 01-three-tier-web-app }
+              - { Key: ManagedBy, Value: cloudformation }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -uxo pipefail
+              exec > >(tee /var/log/user-data.log | logger -t user-data) 2>&1
+
+              dnf install -y nginx amazon-cloudwatch-agent aws-cfn-bootstrap mariadb105 jq
+
+              # --- instance identity (IMDSv2) -------------------------------------------
+              TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+              INSTANCE_ID=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+              AZ=$(curl -sH "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+
+              # --- runtime configuration a real application would read ------------------
+              cat > /etc/app.env <<ENV
+              DB_HOST=${DbEndpoint}
+              DB_PORT=${DbPort}
+              DB_NAME=${DbName}
+              DB_SECRET_ARN=${DbSecretArn}
+              CACHE_HOST=${CacheEndpoint}
+              CACHE_PORT=6379
+              ASSETS_BUCKET=${AssetsBucket}
+              ENV
+              chmod 640 /etc/app.env
+
+              # --- sample application: nginx serving an instance page + /health ---------
+              sed -E -i "s/listen\s+80;/listen ${AppPort};/; s/listen\s+\[::\]:80;/listen [::]:${AppPort};/" /etc/nginx/nginx.conf
+              cat > /etc/nginx/default.d/app.conf <<'NGINX'
+              location /health {
+                  access_log off;
+                  default_type text/plain;
+                  return 200 "ok\n";
+              }
+              NGINX
+              cat > /usr/share/nginx/html/index.html <<HTML
+              <!doctype html><html lang="en"><head><meta charset="utf-8"><title>${ProjectName} ${Environment}</title>
+              <style>body{font-family:system-ui,sans-serif;margin:3rem;color:#232f3e}code{background:#eee;padding:.1rem .3rem}</style></head>
+              <body><h1>app-patterns-on-aws / 01 three-tier web app</h1>
+              <p>Served by instance <code>$INSTANCE_ID</code> in <code>$AZ</code>.</p>
+              <p>Database: <code>${DbEndpoint}:${DbPort}/${DbName}</code> - Cache: <code>${CacheEndpoint}</code></p>
+              <p>Reload a few times to see the load balancer rotate between instances and AZs.</p>
+              </body></html>
+              HTML
+
+              # --- database connectivity check (non-fatal, result published at /db-check.txt) ---
+              SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DbSecretArn} --query SecretString --output text 2>/dev/null || echo '{}')
+              DB_USER=$(echo "$SECRET" | jq -r .username)
+              DB_PASS=$(echo "$SECRET" | jq -r .password)
+              if mysql --ssl -h ${DbEndpoint} -P ${DbPort} -u "$DB_USER" -p"$DB_PASS" -e 'SELECT 1' >/dev/null 2>&1; then
+                echo "db: ok ($(date -u +%FT%TZ))" > /usr/share/nginx/html/db-check.txt
+              else
+                echo "db: unreachable ($(date -u +%FT%TZ))" > /usr/share/nginx/html/db-check.txt
+              fi
+              unset DB_PASS SECRET
+
+              systemctl enable --now nginx
+
+              # --- CloudWatch agent: memory/disk metrics + nginx logs -----------------------
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWA
+              {
+                "agent": { "metrics_collection_interval": 60 },
+                "metrics": {
+                  "namespace": "${ProjectName}/${Environment}",
+                  "append_dimensions": { "AutoScalingGroupName": "\${!aws:AutoScalingGroupName}" },
+                  "aggregation_dimensions": [["AutoScalingGroupName"]],
+                  "metrics_collected": {
+                    "mem": { "measurement": ["mem_used_percent"] },
+                    "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+                  }
+                },
+                "logs": {
+                  "logs_collected": { "files": { "collect_list": [
+                    { "file_path": "/var/log/nginx/access.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-access", "timezone": "UTC" },
+                    { "file_path": "/var/log/nginx/error.log",  "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/nginx-error",  "timezone": "UTC" },
+                    { "file_path": "/var/log/user-data.log",    "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/user-data",    "timezone": "UTC" }
+                  ] } }
+                }
+              }
+              CWA
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+              # --- tell CloudFormation this instance is ready (rolling updates wait for it) --
+              curl -sf http://localhost:${AppPort}/health
+              /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AutoScalingGroup --region ${AWS::Region}
+            - DbEndpoint:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+              DbPort:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbPort'
+              DbName:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbName'
+              DbSecretArn:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+              CacheEndpoint:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheEndpoint'
+              AssetsBucket:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+
+  # ---------------------------------------------------------------------------
+  # Application Load Balancer (layer 7): TLS termination, health checks, WAF, access logs.
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-alb'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PublicSubnetIds'
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbSecurityGroupId'
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: routing.http.x_amzn_tls_version_and_cipher_suite.enabled, Value: 'true' }
+        - { Key: deletion_protection.enabled, Value: !If [IsProd, 'true', 'false'] }
+        - { Key: access_logs.s3.enabled, Value: 'true' }
+        - Key: access_logs.s3.bucket
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbLogsBucketName'
+        - { Key: access_logs.s3.prefix, Value: alb }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 01-three-tier-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-app-tg'
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      TargetType: instance
+      Protocol: HTTP
+      Port: !Ref AppPort
+      ProtocolVersion: HTTP1
+      # Health checks: an instance is pulled out after 3 failures (45s) and added back after 2 successes.
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        # Connection draining: in-flight requests get 30s to finish before an instance is removed.
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+        # Sessions live in ElastiCache, so no stickiness is needed and load spreads evenly.
+        - { Key: stickiness.enabled, Value: 'false' }
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # HTTP :80 - redirects to HTTPS when a certificate exists, otherwise serves traffic.
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: !If
+        - HasCertificate
+        - - Type: redirect
+            RedirectConfig: { Protocol: HTTPS, Port: '443', StatusCode: HTTP_301 }
+        - !If
+          - Restrict
+          - - Type: fixed-response
+              FixedResponseConfig: { StatusCode: '403', ContentType: text/plain, MessageBody: 'Forbidden: use the CloudFront distribution' }
+          - - Type: forward
+              TargetGroupArn: !Ref TargetGroup
+
+  # HTTPS :443 - only when a certificate is provided.
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06   # TLS 1.2+ and 1.3, no legacy ciphers
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions: !If
+        - Restrict
+        - - Type: fixed-response
+            FixedResponseConfig: { StatusCode: '403', ContentType: text/plain, MessageBody: 'Forbidden: use the CloudFront distribution' }
+        - - Type: forward
+            TargetGroupArn: !Ref TargetGroup
+
+  # Only requests that carry the shared secret header (added by CloudFront) reach the targets.
+  # The header value is read from Secrets Manager at deploy time through a dynamic reference.
+  OriginVerifyRuleHttps:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: RestrictWithCertificate
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values:
+              - !Sub
+                - '{{resolve:secretsmanager:${SecretArn}:SecretString}}'
+                - SecretArn:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OriginVerifySecretArn'
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+  OriginVerifyRuleHttp:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: RestrictWithoutCertificate
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values:
+              - !Sub
+                - '{{resolve:secretsmanager:${SecretArn}:SecretString}}'
+                - SecretArn:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-OriginVerifySecretArn'
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-WebAclArn'
+
+  # ---------------------------------------------------------------------------
+  # Auto Scaling group: stateless instances spread across AZs, replaced when unhealthy.
+  # ---------------------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # Wait for each instance to run cfn-signal before considering the stack created/updated.
+    CreationPolicy:
+      ResourceSignal:
+        Count: !If [IsProd, 3, 2]
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: !If [IsProd, 3, 1]
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: true
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-${Environment}-app-asg'
+      VPCZoneIdentifier:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !If [IsProd, '3', '2']
+      MaxSize: !If [IsProd, '12', '4']
+      DesiredCapacity: !If [IsProd, '3', '2']
+      TargetGroupARNs: [!Ref TargetGroup]
+      # ELB health checks: an instance that fails /health is terminated and replaced, even if EC2 says it is fine.
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      TerminationPolicies: [OldestLaunchTemplate, OldestInstance]
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app', PropagateAtLaunch: true }
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: true }
+        - { Key: Environment, Value: !Ref Environment, PropagateAtLaunch: true }
+        - { Key: Pattern, Value: 01-three-tier-web-app, PropagateAtLaunch: true }
+
+  # Target tracking keeps average CPU near 60%: headroom for spikes without paying for idle capacity.
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60
+  # Requests per target reacts faster than CPU for I/O-bound web tiers.
+  RequestCountTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Join ['/', [!GetAtt LoadBalancer.LoadBalancerFullName, !GetAtt TargetGroup.TargetGroupFullName]]
+        TargetValue: 1000
+
+Outputs:
+  AlbDnsName:
+    Description: Public DNS name of the load balancer
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbArn:
+    Value: !Ref LoadBalancer
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbArn'
+  AlbFullName:
+    Description: Dimension value for AWS/ApplicationELB metrics
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  AlbCanonicalHostedZoneId:
+    Description: Hosted zone id for Route 53 alias records
+    Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbHostedZoneId'
+  AlbOriginProtocol:
+    Description: Protocol CloudFront should use to reach the ALB
+    Value: !If [HasCertificate, https-only, http-only]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbOriginProtocol'
+  TargetGroupArn:
+    Value: !Ref TargetGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbTargetGroupArn'
+  TargetGroupFullName:
+    Description: Dimension value for AWS/ApplicationELB target group metrics
+    Value: !GetAtt TargetGroup.TargetGroupFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppAsgName'
+  AppLogGroupName:
+    Value: !Ref AppLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppLogGroupName'
+  ApplicationUrl:
+    Description: Direct URL of the load balancer (returns 403 when RestrictToCloudFront=true)
+    Value: !If
+      - HasCertificate
+      - !Sub 'https://${LoadBalancer.DNSName}/'
+      - !Sub 'http://${LoadBalancer.DNSName}/'

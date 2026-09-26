@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "DxGatewayAsn", "ParameterValue": "64513" },
+  { "ParameterKey": "AdvertisedPrefixes", "ParameterValue": "10.20.0.0/16" },
+  { "ParameterKey": "CreateDxConnection", "ParameterValue": "false" },
+  { "ParameterKey": "DxLocation", "ParameterValue": "EqDC2" },
+  { "ParameterKey": "DxBandwidth", "ParameterValue": "10Gbps" },
+  { "ParameterKey": "DxRequestMacSec", "ParameterValue": "true" },
+  { "ParameterKey": "OnPremBgpAsn", "ParameterValue": "65000" },
+  { "ParameterKey": "TransitVifMtu", "ParameterValue": "8500" }
+]

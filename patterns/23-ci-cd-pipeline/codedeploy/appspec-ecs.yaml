@@ -1,0 +1,21 @@
+# AppSpec template for the ECS blue/green deployment (pattern 23, layer 20).
+#
+# The image-build stage renders this file to appspec.yaml: __PLACEHOLDERS__ are replaced with sed
+# from the CodeBuild environment; <TASK_DEFINITION> is left alone because the CodeDeployToECS
+# pipeline action replaces it with the ARN of the task definition it registers from taskdef.json.
+#
+# Lifecycle hooks are Lambda functions CodeDeploy invokes between steps. AfterAllowTestTraffic
+# runs once the green task set receives traffic on the test listener (port 8080) and before any
+# production traffic moves: the last moment a failed check costs nothing.
+version: 0.0
+Resources:
+  - TargetService:
+      Type: AWS::ECS::Service
+      Properties:
+        TaskDefinition: <TASK_DEFINITION>
+        LoadBalancerInfo:
+          ContainerName: app
+          ContainerPort: 8080
+        PlatformVersion: LATEST
+Hooks:
+  - AfterAllowTestTraffic: "__TEST_TRAFFIC_HOOK_FUNCTION__"

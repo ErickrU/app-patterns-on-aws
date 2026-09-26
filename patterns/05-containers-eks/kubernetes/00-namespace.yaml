@@ -1,0 +1,41 @@
+# app-patterns-on-aws | 05 Containers on EKS | namespace for the sample application.
+# Pod Security Admission labels enforce the "restricted" profile: no privileged containers, no host
+# namespaces, non-root users, dropped capabilities, seccomp. Anything that violates it is rejected
+# at admission time rather than discovered in a security review.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app
+  labels:
+    app.kubernetes.io/part-of: app-patterns-05
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# ResourceQuota: a namespace cannot consume the whole cluster by mistake (a runaway HPA, a bad
+# replica count). LimitRange gives every container defaults so "no requests" never happens.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: app-quota
+  namespace: app
+spec:
+  hard:
+    requests.cpu: "20"
+    requests.memory: 40Gi
+    limits.cpu: "40"
+    limits.memory: 80Gi
+    pods: "200"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: app-defaults
+  namespace: app
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 100m, memory: 128Mi }
+      default: { cpu: 500m, memory: 256Mi }
+      max: { cpu: "4", memory: 8Gi }

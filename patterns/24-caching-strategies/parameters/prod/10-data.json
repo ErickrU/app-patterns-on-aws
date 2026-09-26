@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "DaxNodeTypeProd", "ParameterValue": "dax.r5.large" },
+  { "ParameterKey": "DbInstanceClassProd", "ParameterValue": "db.m7g.large" },
+  { "ParameterKey": "DbAllocatedStorageGb", "ParameterValue": "100" },
+  { "ParameterKey": "ProxyIamAuth", "ParameterValue": "REQUIRED" },
+  { "ParameterKey": "ProxyMaxConnectionsPercent", "ParameterValue": "90" },
+  { "ParameterKey": "ProxyMaxIdleConnectionsPercent", "ParameterValue": "50" }
+]

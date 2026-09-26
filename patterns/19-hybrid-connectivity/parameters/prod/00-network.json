@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "netops@example.com" },
+  { "ParameterKey": "VpcCidr", "ParameterValue": "10.20.0.0/16" },
+  { "ParameterKey": "OnPremCidr", "ParameterValue": "10.200.0.0/16" }
+]

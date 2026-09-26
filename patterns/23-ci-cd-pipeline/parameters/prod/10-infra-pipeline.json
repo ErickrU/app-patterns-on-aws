@@ -1,0 +1,8 @@
+[
+  { "ParameterKey": "RepositoryId", "ParameterValue": "REPLACE-WITH-ORG/app-patterns-on-aws" },
+  { "ParameterKey": "BranchName", "ParameterValue": "main" },
+  { "ParameterKey": "TargetPatternPath", "ParameterValue": "patterns/01-three-tier-web-app" },
+  { "ParameterKey": "TargetTemplateFile", "ParameterValue": "cloudformation/00-network.yaml" },
+  { "ParameterKey": "TargetProjectName", "ParameterValue": "pipeline-demo" },
+  { "ParameterKey": "DeployToProdDefault", "ParameterValue": "true" }
+]

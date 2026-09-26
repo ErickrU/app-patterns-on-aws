@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "StorageLensAdvancedMetrics", "ParameterValue": "true" },
+  { "ParameterKey": "SnapshotRetentionDaysProd", "ParameterValue": "30" },
+  { "ParameterKey": "StoppedInstanceAllowedDays", "ParameterValue": "14" },
+  { "ParameterKey": "TableMinReadCapacity", "ParameterValue": "10" },
+  { "ParameterKey": "TableMaxReadCapacity", "ParameterValue": "500" },
+  { "ParameterKey": "TableMinWriteCapacity", "ParameterValue": "10" },
+  { "ParameterKey": "TableMaxWriteCapacity", "ParameterValue": "500" }
+]

@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "DeployDms", "ParameterValue": "false" },
+  { "ParameterKey": "CreateDmsVpcRole", "ParameterValue": "false" },
+  { "ParameterKey": "CreateDmsCloudWatchLogsRole", "ParameterValue": "false" }
+]

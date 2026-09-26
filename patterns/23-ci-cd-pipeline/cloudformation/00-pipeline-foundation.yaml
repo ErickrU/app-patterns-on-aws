@@ -1,0 +1,766 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 23 CI/CD pipeline | Layer 00 - pipeline foundation.
+  KMS key and encrypted artifact bucket, AWS CodeConnections connection to GitHub (created in
+  PENDING state, completed once in the console), ECR repository with scanning and lifecycle,
+  SNS notification topic, and least-privilege IAM roles for CodePipeline, CodeBuild and the
+  CloudFormation deployment role (with a permissions boundary). Optional GitHub Actions OIDC
+  provider and role for teams that run CI outside AWS.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Source provider }
+        Parameters: [SourceProviderType]
+      - Label: { default: Notifications }
+        Parameters: [NotificationEmail]
+      - Label: { default: Deployment role }
+        Parameters: [EnforceBoundaryOnCreatedRoles]
+      - Label: { default: GitHub Actions (optional) }
+        Parameters: [GitHubRepository, GitHubOidcProviderArn]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  SourceProviderType:
+    Type: String
+    Default: GitHub
+    AllowedValues: [GitHub, GitHubEnterpriseServer, GitLab, GitLabSelfManaged, Bitbucket]
+    Description: Git hosting provider for the CodeConnections connection.
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail subscribed to pipeline notifications (state changes, approvals, deployment alarms). Leave empty to skip.
+  EnforceBoundaryOnCreatedRoles:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      When true, the CloudFormation deployment role may only create IAM roles that carry this
+      pattern's permissions boundary (the templates it deploys must set PermissionsBoundary). Off by
+      default so the pipeline can deploy the other patterns of this repository unchanged; turn it on
+      in shared accounts.
+  GitHubRepository:
+    Type: String
+    Default: ''
+    Description: Optional GitHub repository (owner/name) allowed to assume the GitHub Actions deployment role via OIDC. Leave empty to skip.
+  GitHubOidcProviderArn:
+    Type: String
+    Default: ''
+    Description: >-
+      ARN of an existing IAM OIDC provider for token.actions.githubusercontent.com (one per account).
+      Leave empty to create it here.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+  EnforceBoundary: !Equals [!Ref EnforceBoundaryOnCreatedRoles, 'true']
+  GitHubActions: !Not [!Equals [!Ref GitHubRepository, '']]
+  CreateOidcProvider: !And [!Condition GitHubActions, !Equals [!Ref GitHubOidcProviderArn, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: artifacts, container images, logs and notifications are all encrypted with one CMK.
+  # CodePipeline and CodeBuild use it through their IAM roles (account root statement).
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} CI/CD key (artifacts, images, logs, notifications)'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # Services that publish to the encrypted notification topic.
+          - Sid: AllowTopicPublishers
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - codestar-notifications.amazonaws.com
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-cicd'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Artifact bucket: every pipeline stage hands its output to the next one through this bucket.
+  # Artifacts are ephemeral (90-day expiry); the source of truth is git and ECR.
+  # ---------------------------------------------------------------------------
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-artifacts-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 3
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+  ArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ArtifactBucket.Arn, !Sub '${ArtifactBucket.Arn}/*']
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+          # Artifacts must always be written with the CMK, never unencrypted or with SSE-S3.
+          - Sid: DenyUnencryptedArtifacts
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${ArtifactBucket.Arn}/*'
+            Condition:
+              StringNotEquals: { 's3:x-amz-server-side-encryption': 'aws:kms' }
+
+  # ---------------------------------------------------------------------------
+  # CodeConnections: the OAuth handshake with the git provider. CloudFormation creates the
+  # connection in PENDING state; a human completes it once in the console (Developer Tools >
+  # Settings > Connections > Update pending connection). Pipelines fail to start until then.
+  # ---------------------------------------------------------------------------
+  SourceConnection:
+    Type: AWS::CodeStarConnections::Connection
+    Properties:
+      ConnectionName: !Sub '${ProjectName}-${Environment}-source'   # max 32 characters
+      ProviderType: !Ref SourceProviderType
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # ---------------------------------------------------------------------------
+  # ECR repository for application images: immutable tags (a tag can never point at a different
+  # image, so "what is deployed" has one answer), scan on push, KMS encryption, keep the last 20
+  # images and drop untagged layers after a day.
+  # ---------------------------------------------------------------------------
+  ImageRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: !Sub '${ProjectName}-${Environment}/app'
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !GetAtt KmsKey.Arn
+      EmptyOnDelete: !If [IsProd, false, true]
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              { "rulePriority": 1, "description": "Expire untagged images after 1 day",
+                "selection": { "tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1 },
+                "action": { "type": "expire" } },
+              { "rulePriority": 2, "description": "Keep the last 20 tagged images",
+                "selection": { "tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 20 },
+                "action": { "type": "expire" } }
+            ]
+          }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Notifications: pipeline state changes, manual approvals, deployment rollbacks and alarms.
+  # ---------------------------------------------------------------------------
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-cicd'
+      DisplayName: !Sub '${ProjectName} ${Environment} CI/CD'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAwsServicesFromThisAccount
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+                - codestar-notifications.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          # IAM roles of this project publish too: the pipeline role (manual approval requests) and
+          # the CodeDeploy service roles of layers 20/30 (deployment triggers). A custom topic policy
+          # replaces the default one, so they must be allowed explicitly; matching on the role name
+          # prefix avoids a circular dependency with the later layers.
+          - Sid: AllowProjectRoles
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              ArnLike:
+                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-${Environment}-*'
+  NotificationEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---------------------------------------------------------------------------
+  # IAM. Three roles with three different jobs:
+  #   PipelineRole   - orchestrates: reads the source, starts builds, creates change sets, hands
+  #                    the deployment role to CloudFormation, publishes approvals. Scoped to this
+  #                    project's pipelines, projects, stacks and applications by name prefix.
+  #   BuildRole      - runs inside CodeBuild: logs, artifacts, ECR push, test reports, secrets under
+  #                    a fixed prefix. It never deploys.
+  #   DeploymentRole - assumed by CloudFormation to create the target stack's resources. Broad by
+  #                    necessity, capped by a permissions boundary.
+  # ---------------------------------------------------------------------------
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-codepipeline'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codepipeline.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: pipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Artifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning, s3:ListBucket]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub '${ArtifactBucket.Arn}/*']
+              - Sid: ArtifactEncryption
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey*, kms:DescribeKey]
+                Resource: !GetAtt KmsKey.Arn
+              - Sid: Source
+                Effect: Allow
+                Action: codeconnections:UseConnection
+                Resource: !GetAtt SourceConnection.ConnectionArn
+              - Sid: Build
+                Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds, codebuild:StopBuild]
+                Resource: !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${ProjectName}-${Environment}-*'
+              - Sid: DeployWithCloudFormation
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:ContinueUpdateRollback
+                  - cloudformation:RollbackStack
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-*/*'
+              - Sid: ValidateTemplates
+                Effect: Allow
+                Action: cloudformation:ValidateTemplate
+                Resource: '*'   # no resource-level scope for this API
+              - Sid: PassDeploymentRoleToCloudFormation
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt DeploymentRole.Arn
+                Condition:
+                  StringEquals: { 'iam:PassedToService': cloudformation.amazonaws.com }
+              - Sid: DeployWithCodeDeploy
+                Effect: Allow
+                Action:
+                  - codedeploy:CreateDeployment
+                  - codedeploy:GetDeployment
+                  - codedeploy:GetApplication
+                  - codedeploy:GetApplicationRevision
+                  - codedeploy:RegisterApplicationRevision
+                  - codedeploy:GetDeploymentGroup
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:application:${ProjectName}-${Environment}-*'
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${ProjectName}-${Environment}-*/*'
+              - Sid: ReadDeploymentConfigs
+                Effect: Allow
+                Action: codedeploy:GetDeploymentConfig
+                Resource: !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentconfig:*'
+              # The CodeDeployToECS action registers the rendered task definition and passes the
+              # task roles named in it. Task roles of this project all start with the prefix.
+              - Sid: RegisterTaskDefinitions
+                Effect: Allow
+                Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition]
+                Resource: '*'   # no resource-level scope for these APIs
+              - Sid: PassTaskRolesToEcs
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-${Environment}-*'
+                Condition:
+                  StringEquals: { 'iam:PassedToService': ecs-tasks.amazonaws.com }
+              - Sid: Approvals
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${ProjectName}-${Environment}-cicd'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-codebuild'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/ci-cd/*'
+              - Sid: Artifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketLocation, s3:ListBucket]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub '${ArtifactBucket.Arn}/*']
+              - Sid: ArtifactEncryption
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey*, kms:DescribeKey]
+                Resource: !GetAtt KmsKey.Arn
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'   # no resource-level scope for this API
+              - Sid: EcrPushPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:DescribeImages
+                Resource: !GetAtt ImageRepository.Arn
+              - Sid: TestReports
+                Effect: Allow
+                Action:
+                  - codebuild:CreateReportGroup
+                  - codebuild:CreateReport
+                  - codebuild:UpdateReport
+                  - codebuild:BatchPutTestCases
+                  - codebuild:BatchPutCodeCoverages
+                Resource: !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:report-group/${ProjectName}-${Environment}-*'
+              - Sid: ValidateTemplates
+                Effect: Allow
+                Action: cloudformation:ValidateTemplate
+                Resource: '*'
+              - Sid: ReadTargetStacks
+                Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DescribeStackResources]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-*/*'
+              - Sid: SmokeTestReads
+                Effect: Allow
+                Action: [ec2:DescribeVpcs, ec2:DescribeSubnets]
+                Resource: '*'   # EC2 Describe* APIs have no resource-level permissions
+              # Secrets for builds (registry credentials, tokens) live under one prefix. Never in
+              # buildspecs, never in environment variables of type PLAINTEXT.
+              - Sid: BuildSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectName}/${Environment}/ci/*'
+              - Sid: BuildParameters
+                Effect: Allow
+                Action: [ssm:GetParameter, ssm:GetParameters]
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/${Environment}/ci/*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Permissions boundary: the ceiling for the deployment role and (optionally) for every role it
+  # creates. The role itself may hold PowerUserAccess; the boundary is what stops a template from
+  # turning that into account takeover or from disabling the account's security controls.
+  DeploymentPermissionsBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${ProjectName}-${Environment}-deployment-boundary'
+      Description: Ceiling for the CloudFormation deployment role and the roles it creates
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowServices
+            Effect: Allow
+            Action: '*'
+            Resource: '*'
+          - Sid: DenyIdentityAndAccountTakeover
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateLoginProfile
+              - iam:CreateAccessKey
+              - iam:CreateSAMLProvider
+              - iam:CreateOpenIDConnectProvider
+              - iam:UpdateAccountPasswordPolicy
+              - iam:DeleteAccountPasswordPolicy
+              - organizations:*
+              - account:*
+              - sts:AssumeRoot
+            Resource: '*'
+          - Sid: DenyDisablingSecurityControls
+            Effect: Deny
+            Action:
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - config:DeleteConfigurationRecorder
+              - config:StopConfigurationRecorder
+              - config:DeleteDeliveryChannel
+              - guardduty:DeleteDetector
+              - guardduty:DisassociateFromAdministratorAccount
+              - securityhub:DisableSecurityHub
+              - kms:ScheduleKeyDeletion
+              - kms:DisableKey
+              - s3:PutAccountPublicAccessBlock
+              - ec2:DisableEbsEncryptionByDefault
+            Resource: '*'
+          # A created role may only carry this boundary; without this, a template could create a
+          # role with no boundary and assume it.
+          - Sid: DenyBoundaryRemoval
+            Effect: Deny
+            Action: [iam:DeleteRolePermissionsBoundary, iam:DeleteUserPermissionsBoundary]
+            Resource: '*'
+          - Sid: DenyBoundaryEdits
+            Effect: Deny
+            Action: [iam:CreatePolicyVersion, iam:DeletePolicy, iam:DeletePolicyVersion, iam:SetDefaultPolicyVersion]
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-${Environment}-deployment-boundary'
+
+  DeploymentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-cfn-deploy'
+      Description: Assumed by CloudFormation to create and update the target stacks of the pipeline
+      PermissionsBoundary: !Ref DeploymentPermissionsBoundary
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        # Everything except IAM, Organizations and Account management...
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess'
+      Policies:
+        # ...plus the IAM subset a template needs for roles, policies and instance profiles.
+        - PolicyName: iam-for-templates
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ManageRolesWithinBoundary
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:PutRolePermissionsBoundary
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+                Condition: !If
+                  - EnforceBoundary
+                  - StringEquals:
+                      'iam:PermissionsBoundary': !Ref DeploymentPermissionsBoundary
+                  - !Ref AWS::NoValue
+              - Sid: ManageRoles
+                Effect: Allow
+                Action:
+                  - iam:DeleteRole
+                  - iam:DeleteRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListInstanceProfilesForRole
+                  - iam:UpdateRole
+                  - iam:UpdateRoleDescription
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+              - Sid: ManagePoliciesAndProfiles
+                Effect: Allow
+                Action:
+                  - iam:CreatePolicy
+                  - iam:DeletePolicy
+                  - iam:CreatePolicyVersion
+                  - iam:DeletePolicyVersion
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                  - iam:ListPolicyVersions
+                  - iam:TagPolicy
+                  - iam:CreateInstanceProfile
+                  - iam:DeleteInstanceProfile
+                  - iam:GetInstanceProfile
+                  - iam:AddRoleToInstanceProfile
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:TagInstanceProfile
+                  - iam:CreateServiceLinkedRole
+                Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # GitHub Actions via OIDC (optional). No long-lived AWS keys in GitHub secrets: the workflow
+  # requests a short-lived token from GitHub, exchanges it with STS for this role, and the trust
+  # policy pins the repository (and can pin the branch or environment).
+  # ---------------------------------------------------------------------------
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      # IAM now validates GitHub's certificate chain itself; the thumbprints are kept for older
+      # partitions and tooling that still require the field.
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  GitHubActionsRole:
+    Type: AWS::IAM::Role
+    Condition: GitHubActions
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-github-actions'
+      Description: Assumed by GitHub Actions workflows of one repository through OIDC
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOidcProvider
+                - !GetAtt GitHubOidcProvider.Arn
+                - !Ref GitHubOidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                'token.actions.githubusercontent.com:aud': sts.amazonaws.com
+              StringLike:
+                # Tighten to a branch (repo:org/name:ref:refs/heads/main) or a GitHub environment
+                # (repo:org/name:environment:prod) for production roles.
+                'token.actions.githubusercontent.com:sub': !Sub 'repo:${GitHubRepository}:*'
+      Policies:
+        - PolicyName: deploy-from-github
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Artifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub '${ArtifactBucket.Arn}/*']
+              - Sid: ArtifactEncryption
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey*, kms:DescribeKey]
+                Resource: !GetAtt KmsKey.Arn
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: EcrPush
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt ImageRepository.Arn
+              - Sid: DeployWithCloudFormation
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:GetTemplateSummary
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-*/*'
+              - Sid: ValidateTemplates
+                Effect: Allow
+                Action: [cloudformation:ValidateTemplate, cloudformation:ListStacks]
+                Resource: '*'
+              - Sid: PassDeploymentRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt DeploymentRole.Arn
+                Condition:
+                  StringEquals: { 'iam:PassedToService': cloudformation.amazonaws.com }
+              - Sid: DeployWithCodeDeploy
+                Effect: Allow
+                Action: [codedeploy:CreateDeployment, codedeploy:GetDeployment, codedeploy:RegisterApplicationRevision, codedeploy:GetApplicationRevision]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:application:${ProjectName}-${Environment}-*'
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${ProjectName}-${Environment}-*/*'
+              - Sid: ReadDeploymentConfigs
+                Effect: Allow
+                Action: codedeploy:GetDeploymentConfig
+                Resource: !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentconfig:*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  KmsKeyId:
+    Value: !Ref KmsKey
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+  ArtifactBucketName:
+    Value: !Ref ArtifactBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ArtifactBucketName'
+  SourceConnectionArn:
+    Description: Complete the handshake in the console before the first pipeline run
+    Value: !GetAtt SourceConnection.ConnectionArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SourceConnectionArn'
+  SourceConnectionStatus:
+    Description: PENDING until a human authorises the connection with the git provider
+    Value: !GetAtt SourceConnection.ConnectionStatus
+  ImageRepositoryName:
+    Value: !Ref ImageRepository
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ImageRepositoryName'
+  ImageRepositoryUri:
+    Value: !GetAtt ImageRepository.RepositoryUri
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ImageRepositoryUri'
+  ImageRepositoryArn:
+    Value: !GetAtt ImageRepository.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ImageRepositoryArn'
+  AlarmTopicArn:
+    Description: Notification topic (pipeline events, approvals, deployment alarms)
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  PipelineRoleArn:
+    Value: !GetAtt PipelineRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PipelineRoleArn'
+  BuildRoleArn:
+    Value: !GetAtt BuildRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BuildRoleArn'
+  DeploymentRoleArn:
+    Value: !GetAtt DeploymentRole.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CfnDeploymentRoleArn'
+  PermissionsBoundaryArn:
+    Value: !Ref DeploymentPermissionsBoundary
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PermissionsBoundaryArn'
+  GitHubActionsRoleArn:
+    Description: Role for GitHub Actions workflows (only when GitHubRepository is set)
+    Value: !If [GitHubActions, !GetAtt GitHubActionsRole.Arn, 'disabled']

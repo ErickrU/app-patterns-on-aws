@@ -1,0 +1,351 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 05 Containers on EKS | Layer 40 - observability.
+  CloudWatch alarms from Container Insights (node CPU, memory and disk, failed nodes, container
+  restarts) and from the EKS control plane metrics (API server 5xx and latency, pending pods, etcd
+  database size), a composite "cluster unhealthy" alarm and a dashboard that shows the control
+  plane, the nodes and the workloads.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Thresholds }
+        Parameters: [NodeCpuThresholdPercent, NodeMemoryThresholdPercent, ApiLatencyThresholdSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  NodeCpuThresholdPercent:
+    Type: Number
+    Default: 80
+    Description: Cluster-wide average node CPU utilisation (%) above which the alarm fires (15 minutes).
+  NodeMemoryThresholdPercent:
+    Type: Number
+    Default: 80
+    Description: Cluster-wide average node memory utilisation (%) above which the alarm fires (15 minutes).
+  ApiLatencyThresholdSeconds:
+    Type: Number
+    Default: 1
+    Description: Average Kubernetes API request duration (seconds) above which the control plane latency alarm fires.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Node health (Container Insights, namespace ContainerInsights, dimension ClusterName)
+  # ---------------------------------------------------------------------------
+  FailedNodesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-failed-nodes'
+      AlarmDescription: At least one node is NotReady for 5 minutes - kubelet down, network, disk pressure or a bad AMI roll-out. kubectl get nodes; kubectl describe node <name>.
+      Namespace: ContainerInsights
+      MetricName: cluster_failed_node_count
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NodeCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-node-cpu-high'
+      AlarmDescription: Average node CPU is high across the cluster - Karpenter/node group should be adding nodes; check pending pods, quotas and requests vs limits.
+      Namespace: ContainerInsights
+      MetricName: node_cpu_utilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref NodeCpuThresholdPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NodeMemoryHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-node-memory-high'
+      AlarmDescription: Average node memory is high - pods without memory limits, or nodes too small for the requests. OOM kills follow.
+      Namespace: ContainerInsights
+      MetricName: node_memory_utilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref NodeMemoryThresholdPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  NodeDiskHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-node-disk-high'
+      AlarmDescription: Node root filesystem above 80% - image garbage collection cannot keep up or a pod writes to the node disk. DiskPressure evictions are next.
+      Namespace: ContainerInsights
+      MetricName: node_filesystem_utilization
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Workload health
+  # ---------------------------------------------------------------------------
+  ContainerRestartsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-container-restarts'
+      AlarmDescription: Containers are restarting repeatedly (CrashLoopBackOff, OOMKilled, failing liveness probes). kubectl get pods -A --sort-by=.status.containerStatuses[0].restartCount.
+      Namespace: ContainerInsights
+      MetricName: pod_number_of_container_restarts
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !If [IsProd, 5, 20]   # dev clusters restart things on purpose; keep the noise down
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  PodCpuOverLimitAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-pods-cpu-throttled'
+      AlarmDescription: Pods are using more than 90% of their CPU limits on average - they are being throttled. Raise limits or requests, or scale out with the HPA.
+      Namespace: ContainerInsights
+      MetricName: pod_cpu_utilization_over_pod_limit
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Control plane (namespace AWS/EKS, dimension ClusterName). EKS publishes these Kubernetes control
+  # plane metrics at no extra cost for clusters on 1.28 and later.
+  # ---------------------------------------------------------------------------
+  ApiServer5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-apiserver-5xx'
+      AlarmDescription: The Kubernetes API server is returning 5xx - an admission webhook is timing out or etcd is under pressure. Controllers and kubectl will misbehave.
+      Namespace: AWS/EKS
+      MetricName: apiserver_request_total_5XX
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  ApiServerLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-apiserver-latency'
+      AlarmDescription: Kubernetes API requests are slow on average - a controller is listing everything in a loop, a webhook is slow, or etcd is large. Check apiserver_request_total by client in the audit log.
+      Namespace: AWS/EKS
+      MetricName: apiserver_request_duration_seconds
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref ApiLatencyThresholdSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  PendingPodsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-pending-pods'
+      AlarmDescription: Pods have been unschedulable for 15 minutes - no node fits (requests, taints, affinity), Karpenter cannot launch (quota, subnet IPs), or a PVC is stuck. kubectl get pods -A --field-selector status.phase=Pending.
+      Namespace: AWS/EKS
+      MetricName: scheduler_pending_pods
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # etcd has an 8 GiB limit; the cluster becomes read-only when it is reached. Usual causes: too
+  # many objects (Events, completed Jobs, huge ConfigMaps) or a controller creating objects in a loop.
+  EtcdSizeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-eks-etcd-size'
+      AlarmDescription: etcd database above 6 GiB of its 8 GiB limit - find and delete the object flood (kubectl get --raw /metrics | grep apiserver_storage_objects) before the cluster goes read-only.
+      Namespace: AWS/EKS
+      MetricName: apiserver_storage_size_bytes
+      Dimensions:
+        - Name: ClusterName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 6442450944
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on
+  # ---------------------------------------------------------------------------
+  ClusterUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-CLUSTER-UNHEALTHY'
+      AlarmDescription: Platform-level impact detected (failed nodes, API server errors, pods that cannot be scheduled)
+      AlarmRule: !Sub >-
+        ALARM("${FailedNodesAlarm}") OR ALARM("${ApiServer5xxAlarm}") OR ALARM("${PendingPodsAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 05-containers-eks }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: control plane, nodes, workloads. Application-level metrics (requests, latency) come
+  # from the ALB the Load Balancer Controller creates; add its widgets once the Ingress exists.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-eks'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - Kubernetes on EKS. Rows: control plane, nodes, workloads." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API server requests and 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/EKS", "apiserver_request_total", "ClusterName", "${ClusterName}" ],
+                               [ ".", "apiserver_request_total_5XX", ".", ".", { "yAxis": "right" } ],
+                               [ ".", "apiserver_request_total_429", ".", ".", { "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "API server latency (s) and etcd size (bytes)", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/EKS", "apiserver_request_duration_seconds", "ClusterName", "${ClusterName}", { "stat": "Average" } ],
+                               [ ".", "apiserver_storage_size_bytes", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Scheduler: pending pods and attempts", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/EKS", "scheduler_pending_pods", "ClusterName", "${ClusterName}", { "stat": "Maximum" } ],
+                               [ ".", "scheduler_schedule_attempts_total", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Nodes: count and failed", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "ContainerInsights", "cluster_node_count", "ClusterName", "${ClusterName}" ],
+                               [ ".", "cluster_failed_node_count", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Nodes: CPU / memory / disk utilisation %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "ContainerInsights", "node_cpu_utilization", "ClusterName", "${ClusterName}" ],
+                               [ ".", "node_memory_utilization", ".", "." ],
+                               [ ".", "node_filesystem_utilization", ".", "." ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Nodes: reserved capacity % (requests vs allocatable)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "ContainerInsights", "node_cpu_reserved_capacity", "ClusterName", "${ClusterName}" ],
+                               [ ".", "node_memory_reserved_capacity", ".", "." ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Pods: running and container restarts", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "ContainerInsights", "node_number_of_running_pods", "ClusterName", "${ClusterName}", { "stat": "Sum" } ],
+                               [ ".", "pod_number_of_container_restarts", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Pods: CPU / memory over limit %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                  "metrics": [ [ "ContainerInsights", "pod_cpu_utilization_over_pod_limit", "ClusterName", "${ClusterName}" ],
+                               [ ".", "pod_memory_utilization_over_pod_limit", ".", "." ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "text", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "markdown": "### Runbook\n* `kubectl get nodes` / `kubectl describe node` for NotReady\n* `kubectl get pods -A --field-selector status.phase=Pending` then `kubectl describe pod` (events explain why)\n* `kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter` when nodes do not appear\n* Container logs: `/aws/containerinsights/${ClusterName}/application`\n* Audit log: `/aws/eks/${ClusterName}/cluster` (stream `kube-apiserver-audit-*`)" } }
+            ]
+          }
+        - ClusterName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ClusterName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref ClusterUnhealthyAlarm

@@ -1,0 +1,1056 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 23 CI/CD pipeline | Layer 20 - application blue/green on ECS.
+  Self-contained ECS Fargate service (own small VPC, ALB with a production listener and a test
+  listener, two target groups) whose deployments are owned by CodeDeploy: blue/green with a
+  10%-then-100% canary traffic shift, an AfterAllowTestTraffic Lambda hook, alarm-based automatic
+  rollback and termination of the old task set five minutes after success. A CodePipeline builds
+  (mirrors) the container image into ECR, renders taskdef.json and appspec.yaml from the
+  codedeploy/ folder and runs the CodeDeploy deployment from an image tag pipeline variable.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Network }
+        Parameters: [VpcCidr, CertificateArn]
+      - Label: { default: Service }
+        Parameters: [InitialImage, DesiredCount]
+      - Label: { default: Source }
+        Parameters: [RepositoryId, BranchName, CodeDeployFolder]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  VpcCidr:
+    Type: String
+    Default: 10.23.0.0/16
+    Description: CIDR block for the VPC (four /24 subnets are carved from it).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/(1[6-9]|2[0-2])$'
+    ConstraintDescription: must be a valid IPv4 CIDR between /16 and /22
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN (same Region). When set the production listener is HTTPS 443 and port 80 redirects.
+  InitialImage:
+    Type: String
+    Default: public.ecr.aws/nginx/nginx-unprivileged:1.28-alpine
+    Description: >-
+      Image of the first task definition (created by CloudFormation). Every later revision comes from
+      the pipeline, which pushes this public image into the pattern's ECR repository under the tag it
+      is given. Public, multi-arch, runs as non-root.
+  DesiredCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Running tasks. CodeDeploy starts the same number in the green task set during a deployment.
+  RepositoryId:
+    Type: String
+    Default: example-org/app-patterns-on-aws
+    Description: Git repository as owner/name (a fork of this repository).
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  BranchName:
+    Type: String
+    Default: main
+  CodeDeployFolder:
+    Type: String
+    Default: patterns/23-ci-cd-pipeline/codedeploy
+    Description: Folder in the repository holding taskdef.json and appspec-ecs.yaml; pushes here trigger the application pipeline.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Network: public subnets for the ALB and the NAT gateway(s), private subnets for the tasks.
+  # Tasks pull images and write logs through the NAT gateway (interface endpoints for ECR and
+  # CloudWatch Logs are the private alternative, see pattern 03).
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-vpc' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-igw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-public-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-public-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 4, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 4, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatEipA:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-a' }
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatEipB:
+    Type: AWS::EC2::EIP
+    Condition: IsProd
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-b' }
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    Condition: IsProd
+    Properties:
+      AllocationId: !GetAtt NatEipB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-public-rt' }
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-rt-a' }
+  PrivateDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTableA
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-rt-b' }
+  PrivateDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !If [IsProd, !Ref NatGatewayB, !Ref NatGatewayA]
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTableB
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]   # ECR image layers are served from S3
+
+  # ---------------------------------------------------------------------------
+  # Security groups. The ALB takes 80/443 from the internet; the test listener (8080) only from
+  # inside the VPC, so the green task set can be exercised before it is exposed. Tasks accept
+  # traffic from the ALB only.
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-alb-sg'
+      GroupDescription: Internet-facing ALB - HTTP/HTTPS from anywhere, test listener from the VPC only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP from the internet }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS from the internet }
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref VpcCidr, Description: Test listener (green task set) from inside the VPC }
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-alb-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlbToServiceEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref ServiceSecurityGroup
+      Description: ALB to tasks
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-service-sg'
+      GroupDescription: Fargate tasks - container port from the ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Container port from the ALB
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS to ECR and CloudWatch Logs }
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-service-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # ECS cluster, roles, log group and the *initial* task definition. After the first deployment
+  # every task definition revision is registered by the pipeline from codedeploy/taskdef.json; the
+  # one below only exists so the service can start.
+  # ---------------------------------------------------------------------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${ProjectName}-${Environment}-bluegreen'
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+      ClusterSettings:
+        - Name: containerInsights
+          Value: !If [IsProd, enabled, disabled]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/app'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-task-execution'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: task-execution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: EcrAuth
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'   # no resource-level scope for this API
+              - Sid: EcrPull
+                Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:GetDownloadUrlForLayer, ecr:BatchGetImage]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ImageRepositoryArn'
+              - Sid: DecryptImagesViaEcr
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals: { 'kms:ViaService': !Sub 'ecr.${AWS::Region}.amazonaws.com' }
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt AppLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-task'
+      Description: Permissions of the application code (none needed by the sample container)
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  InitialTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${ProjectName}-${Environment}-app'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: app
+          Image: !Ref InitialImage
+          Essential: true
+          PortMappings:
+            - { ContainerPort: 8080, Protocol: tcp }
+          Environment:
+            - { Name: APP_VERSION, Value: initial }
+            - { Name: APP_COLOR, Value: blue }
+          # Same start command as codedeploy/taskdef.json: a JSON API that reports version and colour.
+          Command:
+            - /bin/sh
+            - -c
+            - |
+              printf '%s\n' 'worker_processes auto; pid /tmp/nginx.pid; error_log /dev/stderr warn; events { worker_connections 1024; }' 'http { client_body_temp_path /tmp/cb; proxy_temp_path /tmp/p; fastcgi_temp_path /tmp/f; uwsgi_temp_path /tmp/u; scgi_temp_path /tmp/s; access_log /dev/stdout; default_type application/json;' 'server { listen 8080; location = /health { access_log off; return 200 "{\"status\":\"ok\",\"version\":\"__V__\"}"; } location / { return 200 "{\"version\":\"__V__\",\"color\":\"__C__\",\"task\":\"$hostname\"}"; } } }' > /tmp/nginx.conf
+              sed -i "s|__V__|$APP_VERSION|g; s|__C__|$APP_COLOR|g" /tmp/nginx.conf
+              exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+          ReadonlyRootFilesystem: true
+          MountPoints:
+            - { SourceVolume: tmp, ContainerPath: /tmp, ReadOnly: false }
+          LinuxParameters:
+            InitProcessEnabled: true
+          HealthCheck:
+            Command: ['CMD-SHELL', 'wget -q -O /dev/null http://localhost:8080/health || exit 1']
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 10
+          StopTimeout: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AppLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # ---------------------------------------------------------------------------
+  # Load balancer with TWO target groups and TWO listeners. Blue/green on ECS works by CodeDeploy
+  # starting a second task set (green) registered in the *other* target group, pointing the test
+  # listener at it, running hooks, then re-pointing the production listener. Which target group is
+  # "live" therefore swaps on every deployment (CloudFormation only knows the initial wiring).
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-bg-alb'   # <= 32 characters
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: deletion_protection.enabled, Value: !If [IsProd, 'true', 'false'] }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+  BlueTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-blue'
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }   # connection draining before a task set is removed
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  GreenTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-green'
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  # Production traffic: 80 (or 443 with a redirect from 80 when a certificate is provided).
+  ProductionListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [HasCertificate, 443, 80]
+      Protocol: !If [HasCertificate, HTTPS, HTTP]
+      SslPolicy: !If [HasCertificate, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref AWS::NoValue]
+      Certificates: !If
+        - HasCertificate
+        - [{ CertificateArn: !Ref CertificateArn }]
+        - !Ref AWS::NoValue
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref BlueTargetGroup
+  HttpRedirectListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig: { Protocol: HTTPS, Port: '443', StatusCode: HTTP_301 }
+  # Test traffic: the green task set is reachable here (from inside the VPC) before the shift.
+  TestListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 8080
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref GreenTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # The service. DeploymentController CODE_DEPLOY hands deployments to CodeDeploy: from now on the
+  # task definition, image and load balancer wiring of this service are changed by CodeDeploy
+  # deployments, not by CloudFormation updates (CloudFormation would reject them).
+  # ---------------------------------------------------------------------------
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [ProductionListener, TestListener]
+    Properties:
+      ServiceName: app
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref InitialTaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      DeploymentController:
+        Type: CODE_DEPLOY
+      HealthCheckGracePeriodSeconds: 60
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+          SecurityGroups: [!Ref ServiceSecurityGroup]
+      LoadBalancers:
+        - ContainerName: app
+          ContainerPort: 8080
+          TargetGroupArn: !Ref BlueTargetGroup
+      PropagateTags: SERVICE
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Rollback signals. CodeDeploy watches these alarms during a deployment; any of them in ALARM
+  # stops the deployment and shifts traffic back. Alarms cover both target groups because their
+  # roles swap on every deployment.
+  # ---------------------------------------------------------------------------
+  Target5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bg-target-5xx'
+      AlarmDescription: Tasks behind the blue/green ALB are returning 5xx (rollback signal for CodeDeploy)
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  LatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bg-latency-p99'
+      AlarmDescription: p99 target response time above 1 second (rollback signal for CodeDeploy)
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  BlueUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bg-blue-unhealthy'
+      AlarmDescription: Unhealthy targets in the blue target group (rollback signal for CodeDeploy)
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt BlueTargetGroup.TargetGroupFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  GreenUnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bg-green-unhealthy'
+      AlarmDescription: Unhealthy targets in the green target group (rollback signal for CodeDeploy)
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt GreenTargetGroup.TargetGroupFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ---------------------------------------------------------------------------
+  # Lifecycle hook: AfterAllowTestTraffic. Runs while the green task set receives test traffic
+  # only. It checks that every registered target in both target groups is healthy and reports
+  # Succeeded or Failed to CodeDeploy; Failed aborts the deployment before users see anything.
+  # Extend it with functional checks against the test listener (from inside the VPC) or with a
+  # short load test.
+  # ---------------------------------------------------------------------------
+  HookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/ecs-test-traffic-hook'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  HookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-ecs-hook'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: hook
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt HookLogGroup.Arn
+              - Sid: ReadTargetHealth
+                Effect: Allow
+                Action: elasticloadbalancing:DescribeTargetHealth
+                Resource: '*'   # Describe APIs have no resource-level permissions
+              - Sid: ReportToCodeDeploy
+                Effect: Allow
+                Action: codedeploy:PutLifecycleEventHookExecutionStatus
+                Resource: !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${ProjectName}-${Environment}-ecs/${ProjectName}-${Environment}-ecs-bluegreen'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  TestTrafficHookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-ecs-test-traffic-hook'
+      Description: CodeDeploy AfterAllowTestTraffic hook - verifies target health of the green task set
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 120
+      Role: !GetAtt HookRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref HookLogGroup
+      Environment:
+        Variables:
+          TARGET_GROUP_ARNS: !Sub '${BlueTargetGroup},${GreenTargetGroup}'
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+          import time
+
+          import boto3
+
+          elb = boto3.client("elbv2")
+          codedeploy = boto3.client("codedeploy")
+          log = logging.getLogger()
+          TARGET_GROUPS = os.environ["TARGET_GROUP_ARNS"].split(",")
+
+
+          def unhealthy_targets():
+              # A target group with no registered targets is fine (the idle colour); registered
+              # targets that are not "healthy" are not.
+              bad = []
+              for arn in TARGET_GROUPS:
+                  for t in elb.describe_target_health(TargetGroupArn=arn)["TargetHealthDescriptions"]:
+                      state = t["TargetHealth"]["State"]
+                      if state not in ("healthy", "draining"):
+                          bad.append({"targetGroup": arn.split("/")[-2], "target": t["Target"]["Id"], "state": state,
+                                      "reason": t["TargetHealth"].get("Reason")})
+              return bad
+
+
+          def handler(event, context):
+              deployment_id = event["DeploymentId"]
+              hook_id = event["LifecycleEventHookExecutionId"]
+              status = "Failed"
+              try:
+                  # Health checks need a few intervals; poll instead of judging on the first look.
+                  for attempt in range(6):
+                      bad = unhealthy_targets()
+                      if not bad:
+                          status = "Succeeded"
+                          break
+                      log.info(json.dumps({"deploymentId": deployment_id, "attempt": attempt, "unhealthy": bad}))
+                      time.sleep(10)
+              except Exception as exc:   # report Failed rather than time out silently
+                  log.error(json.dumps({"deploymentId": deployment_id, "error": str(exc)}))
+              log.info(json.dumps({"deploymentId": deployment_id, "hook": "AfterAllowTestTraffic", "status": status}))
+              codedeploy.put_lifecycle_event_hook_execution_status(
+                  deploymentId=deployment_id, lifecycleEventHookExecutionId=hook_id, status=status)
+              return {"status": status}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # ---------------------------------------------------------------------------
+  # CodeDeploy: application (ECS platform) and deployment group.
+  #   * ECSCanary10Percent5Minutes: 10% of production traffic to green for 5 minutes, then 100%.
+  #     ECSLinear10PercentEvery1Minutes and ECSAllAtOnce are the other built-ins.
+  #   * Blue stays alive for 5 minutes after success: a rollback in that window is instant.
+  #   * In prod the deployment pauses after test traffic (STOP_DEPLOYMENT, 30 min) so a human can
+  #     check the green set on the test listener; dev continues automatically.
+  # ---------------------------------------------------------------------------
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-codedeploy-ecs'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codedeploy.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSCodeDeployRoleForECS'
+      Policies:
+        - PolicyName: hooks-and-notifications
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeHooks
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt TestTrafficHookFunction.Arn
+              # The managed policy allows sns:Publish, but the topic is encrypted with the pattern's
+              # CMK, so the role also needs to generate data keys with it.
+              - Sid: PublishToEncryptedTopic
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Sub '${ProjectName}-${Environment}-ecs'
+      ComputePlatform: ECS
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  DeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: !Sub '${ProjectName}-${Environment}-ecs-bluegreen'
+      ServiceRoleArn: !GetAtt CodeDeployServiceRole.Arn
+      DeploymentConfigName: CodeDeployDefault.ECSCanary10Percent5Minutes
+      DeploymentStyle:
+        DeploymentType: BLUE_GREEN
+        DeploymentOption: WITH_TRAFFIC_CONTROL
+      BlueGreenDeploymentConfiguration:
+        DeploymentReadyOption:
+          ActionOnTimeout: !If [IsProd, STOP_DEPLOYMENT, CONTINUE_DEPLOYMENT]
+          WaitTimeInMinutes: !If [IsProd, 30, !Ref AWS::NoValue]   # only meaningful with STOP_DEPLOYMENT
+        TerminateBlueInstancesOnDeploymentSuccess:
+          Action: TERMINATE
+          TerminationWaitTimeInMinutes: 5
+      ECSServices:
+        - ClusterName: !Ref Cluster
+          ServiceName: !GetAtt Service.Name
+      LoadBalancerInfo:
+        TargetGroupPairInfoList:
+          - TargetGroups:
+              - { Name: !GetAtt BlueTargetGroup.TargetGroupName }
+              - { Name: !GetAtt GreenTargetGroup.TargetGroupName }
+            ProdTrafficRoute:
+              ListenerArns: [!Ref ProductionListener]
+            TestTrafficRoute:
+              ListenerArns: [!Ref TestListener]
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events: [DEPLOYMENT_FAILURE, DEPLOYMENT_STOP_ON_ALARM, DEPLOYMENT_STOP_ON_REQUEST]
+      AlarmConfiguration:
+        Enabled: true
+        IgnorePollAlarmFailure: false
+        Alarms:
+          - { Name: !Ref Target5xxAlarm }
+          - { Name: !Ref LatencyP99Alarm }
+          - { Name: !Ref BlueUnhealthyAlarm }
+          - { Name: !Ref GreenUnhealthyAlarm }
+      TriggerConfigurations:
+        - TriggerName: deployment-events
+          TriggerEvents: [DeploymentStart, DeploymentSuccess, DeploymentFailure, DeploymentRollback, DeploymentStop]
+          TriggerTargetArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Image build: mirrors the public image into the pattern's ECR repository under the requested
+  # tag (a real project runs docker build here), renders taskdef.json and appspec.yaml from the
+  # codedeploy/ templates and emits imageDetail.json for the CodeDeployToECS action.
+  # ---------------------------------------------------------------------------
+  ImageBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/image-build'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ImageBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-image-build'
+      Description: Push the application image to ECR and render the CodeDeploy artifacts
+      ServiceRole:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BuildRoleArn'
+      EncryptionKey:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      TimeoutInMinutes: 20
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: ARM_CONTAINER   # arm64 host pulls the arm64 variant of the multi-arch image, matching the ARM64 task
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        PrivilegedMode: true   # required for the Docker daemon
+        EnvironmentVariables:
+          - Name: REPOSITORY_URI
+            Value:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ImageRepositoryUri'
+          - { Name: SOURCE_IMAGE, Value: public.ecr.aws/nginx/nginx-unprivileged }
+          - { Name: CODEDEPLOY_DIR, Value: !Ref CodeDeployFolder }
+          - { Name: TASK_FAMILY, Value: !Sub '${ProjectName}-${Environment}-app' }
+          - { Name: TASK_EXECUTION_ROLE_ARN, Value: !GetAtt TaskExecutionRole.Arn }
+          - { Name: TASK_ROLE_ARN, Value: !GetAtt TaskRole.Arn }
+          - { Name: LOG_GROUP, Value: !Ref AppLogGroup }
+          - { Name: HOOK_FUNCTION, Value: !Ref TestTrafficHookFunction }
+          - { Name: PROJECT_NAME, Value: !Ref ProjectName }
+          - { Name: ENVIRONMENT, Value: !Ref Environment }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref ImageBuildLogGroup
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            pre_build:
+              commands:
+                - REGISTRY="${REPOSITORY_URI%%/*}"
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+                - 'APP_VERSION="${IMAGE_TAG}-${CODEBUILD_RESOLVED_SOURCE_VERSION:0:7}"'
+                - echo "image tag $IMAGE_TAG, app version $APP_VERSION, colour $APP_COLOR"
+            build:
+              commands:
+                # Tags are immutable in this repository: push only if the tag does not exist yet.
+                - |
+                  set -euo pipefail
+                  if aws ecr describe-images --repository-name "${REPOSITORY_URI#*/}" --image-ids imageTag="$IMAGE_TAG" > /dev/null 2>&1; then
+                    echo "tag $IMAGE_TAG already in ECR (immutable) - reusing"
+                  else
+                    docker pull "$SOURCE_IMAGE:$IMAGE_TAG"     # a real build: docker build -t ... .
+                    docker tag "$SOURCE_IMAGE:$IMAGE_TAG" "$REPOSITORY_URI:$IMAGE_TAG"
+                    docker push "$REPOSITORY_URI:$IMAGE_TAG"
+                  fi
+                  DIGEST=$(aws ecr describe-images --repository-name "${REPOSITORY_URI#*/}" --image-ids imageTag="$IMAGE_TAG" --query 'imageDetails[0].imageDigest' --output text)
+                  echo "deploying $REPOSITORY_URI@$DIGEST"
+                # Render the CodeDeploy artifacts. <IMAGE1_NAME> and <TASK_DEFINITION> stay for CodePipeline.
+                - |
+                  set -euo pipefail
+                  sed -e "s|__TASK_FAMILY__|$TASK_FAMILY|g" -e "s|__TASK_EXECUTION_ROLE_ARN__|$TASK_EXECUTION_ROLE_ARN|g" \
+                      -e "s|__TASK_ROLE_ARN__|$TASK_ROLE_ARN|g" -e "s|__LOG_GROUP__|$LOG_GROUP|g" -e "s|__AWS_REGION__|$AWS_REGION|g" \
+                      -e "s|__APP_VERSION__|$APP_VERSION|g" -e "s|__APP_COLOR__|$APP_COLOR|g" \
+                      -e "s|__PROJECT_NAME__|$PROJECT_NAME|g" -e "s|__ENVIRONMENT__|$ENVIRONMENT|g" \
+                      "$CODEDEPLOY_DIR/taskdef.json" > taskdef.json
+                  sed -e "s|__TEST_TRAFFIC_HOOK_FUNCTION__|$HOOK_FUNCTION|g" "$CODEDEPLOY_DIR/appspec-ecs.yaml" > appspec.yaml
+                  printf '{"ImageURI": "%s@%s"}\n' "$REPOSITORY_URI" "$DIGEST" > imageDetail.json
+                  python3 -c 'import json; json.load(open("taskdef.json")); json.load(open("imageDetail.json"))' && echo "artifacts rendered"
+                  cat imageDetail.json
+          artifacts:
+            files: [taskdef.json, appspec.yaml, imageDetail.json]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # ---------------------------------------------------------------------------
+  # Application pipeline: source -> build image -> CodeDeploy blue/green. Started by pushes to the
+  # codedeploy/ folder or by hand with variables (aws codepipeline start-pipeline-execution
+  # --variables name=ImageTag,value=1.29-alpine name=AppColor,value=green).
+  # ---------------------------------------------------------------------------
+  AppPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-ecs-app'
+      PipelineType: V2
+      ExecutionMode: QUEUED   # releases are applied in order, never superseded mid-deployment
+      RestartExecutionOnUpdate: false
+      RoleArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PipelineRoleArn'
+      ArtifactStore:
+        Type: S3
+        Location:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ArtifactBucketName'
+        EncryptionKey:
+          Type: KMS
+          Id:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Variables:
+        - Name: ImageTag
+          DefaultValue: 1.28-alpine
+          Description: Tag of the image to deploy (pushed to ECR by the build stage if missing)
+        - Name: AppColor
+          DefaultValue: green
+          Description: Value the new tasks report at / - makes the canary visible with curl
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: GitHub
+            Push:
+              - Branches:
+                  Includes: [!Ref BranchName]
+                FilePaths:
+                  Includes: [!Sub '${CodeDeployFolder}/**']
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1' }
+              Configuration:
+                ConnectionArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SourceConnectionArn'
+                FullRepositoryId: !Ref RepositoryId
+                BranchName: !Ref BranchName
+                OutputArtifactFormat: CODE_ZIP
+                DetectChanges: 'false'
+              OutputArtifacts: [{ Name: Source }]
+              Namespace: SourceVariables
+        - Name: BuildImage
+          Actions:
+            - Name: PushImageAndRenderArtifacts
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1' }
+              Configuration:
+                ProjectName: !Ref ImageBuildProject
+                EnvironmentVariables: '[{"name":"IMAGE_TAG","value":"#{variables.ImageTag}","type":"PLAINTEXT"},{"name":"APP_COLOR","value":"#{variables.AppColor}","type":"PLAINTEXT"}]'
+              InputArtifacts: [{ Name: Source }]
+              OutputArtifacts: [{ Name: BuildOutput }]
+        - Name: DeployBlueGreen
+          Actions:
+            - Name: CodeDeploy
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CodeDeployToECS, Version: '1' }
+              Configuration:
+                ApplicationName: !Ref CodeDeployApplication
+                DeploymentGroupName: !Ref DeploymentGroup
+                TaskDefinitionTemplateArtifact: BuildOutput
+                TaskDefinitionTemplatePath: taskdef.json
+                AppSpecTemplateArtifact: BuildOutput
+                AppSpecTemplatePath: appspec.yaml
+                Image1ArtifactName: BuildOutput
+                Image1ContainerName: IMAGE1_NAME   # the <IMAGE1_NAME> placeholder in taskdef.json
+              InputArtifacts: [{ Name: BuildOutput }]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterName'
+  ServiceName:
+    Value: !GetAtt Service.Name
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-BlueGreenServiceName'
+  AlbDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+  AlbFullName:
+    Description: Dimension value for AWS/ApplicationELB metrics
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbFullName'
+  ApplicationUrl:
+    Description: Production listener (blue or green, whichever is live)
+    Value: !If [HasCertificate, !Sub 'https://${LoadBalancer.DNSName}/', !Sub 'http://${LoadBalancer.DNSName}/']
+  TestUrl:
+    Description: Test listener - reachable from inside the VPC only
+    Value: !Sub 'http://${LoadBalancer.DNSName}:8080/'
+  CodeDeployApplicationName:
+    Value: !Ref CodeDeployApplication
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EcsCodeDeployApplicationName'
+  DeploymentGroupName:
+    Value: !Ref DeploymentGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EcsDeploymentGroupName'
+  AppPipelineName:
+    Value: !Ref AppPipeline
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-EcsAppPipelineName'
+  ImageBuildProjectName:
+    Value: !Ref ImageBuildProject
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ImageBuildProjectName'

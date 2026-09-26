@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "CanarySchedule", "ParameterValue": "rate(1 minute)" },
+  { "ParameterKey": "LatencyP99ThresholdSeconds", "ParameterValue": "1" }
+]

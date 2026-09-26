@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "RoutingMode", "ParameterValue": "static" },
+  { "ParameterKey": "EnableFailoverOrigin", "ParameterValue": "true" },
+  { "ParameterKey": "PriceClass", "ParameterValue": "PriceClass_All" },
+  { "ParameterKey": "DomainName", "ParameterValue": "example.com" },
+  { "ParameterKey": "HostedZoneId", "ParameterValue": "Z0123456789ABCDEFGHIJ" },
+  { "ParameterKey": "CertificateArn", "ParameterValue": "arn:aws:acm:us-east-1:123456789012:certificate/REPLACE-WITH-US-EAST-1-CERT" },
+  { "ParameterKey": "CreateWwwRedirect", "ParameterValue": "true" }
+]

@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 05 Containers on EKS | Layer 10 - cluster.
+  Amazon EKS control plane with API_AND_CONFIG_MAP authentication, an access entry for an admin
+  role, all five control plane log types, Kubernetes secrets encrypted with a customer-managed KMS
+  key, private + restricted public API endpoint, OIDC provider (IRSA), and the networking add-ons
+  that must exist before nodes join (vpc-cni with network policy and prefix delegation, kube-proxy,
+  eks-pod-identity-agent). KMS key and SNS alarm topic for the whole pattern.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Cluster }
+        Parameters: [KubernetesVersion, PublicAccessCidrs, AdminRoleArn]
+      - Label: { default: Operations }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  KubernetesVersion:
+    Type: String
+    Default: '1.31'
+    AllowedPattern: '^1\.[0-9]{2}$'
+    Description: >-
+      Kubernetes minor version. EKS supports each minor for 14 months of standard support, then 12 of
+      extended support at a higher hourly price. Upgrade one minor at a time: control plane first,
+      then add-ons, then node groups.
+  PublicAccessCidrs:
+    Type: CommaDelimitedList
+    Default: 0.0.0.0/0
+    Description: >-
+      CIDR blocks allowed to reach the public Kubernetes API endpoint (IAM-authenticated, TLS). Restrict
+      it to your office/VPN ranges; nodes and pods use the private endpoint regardless. The prod
+      parameter file uses a placeholder you must replace.
+  AdminRoleArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional IAM role ARN that receives cluster-admin through an EKS access entry (for example your
+      SSO administrator role). The identity that creates the stack is cluster-admin regardless
+      (BootstrapClusterCreatorAdminPermissions).
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasAdminRole: !Not [!Equals [!Ref AdminRoleArn, '']]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: Kubernetes secrets (envelope encryption in etcd), persistent volumes (EBS CSI), log groups, SNS.
+  # Node root volumes use the AWS-managed EBS key by default: granting this key to the EC2 Auto Scaling
+  # service-linked role is only possible once that role exists in the account (see layer 20).
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} EKS key (secrets, volumes, logs)'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # Pattern log groups, the EKS control plane log group and the Container Insights log groups.
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn':
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/eks/${ProjectName}-${Environment}/*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/containerinsights/${ProjectName}-${Environment}/*'
+          - Sid: AllowSnsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 05-containers-eks }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # Cluster IAM role: lets the EKS control plane manage ENIs, security groups and load balancers.
+  # ---------------------------------------------------------------------------
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-eks-cluster'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Additional control plane security group. EKS also creates the "cluster security group" that
+  # nodes and control plane ENIs share; this one only exists so it can be referenced and tagged.
+  ControlPlaneSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-eks-control-plane-sg'
+      GroupDescription: Additional security group for the EKS control plane ENIs
+      VpcId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcCidr'
+          Description: Kubernetes API from inside the VPC (nodes, Karpenter nodes, CI runners)
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 1025
+          ToPort: 65535
+          CidrIp:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-VpcCidr'
+          Description: Control plane to kubelets and webhooks
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-eks-control-plane-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Control plane logs. EKS writes to /aws/eks/<cluster>/cluster; creating the group first lets us
+  # set retention and encryption (otherwise it is created with "never expire").
+  ControlPlaneLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/eks/${ProjectName}-${Environment}/cluster'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId: !GetAtt KmsKey.Arn
+
+  # ---------------------------------------------------------------------------
+  # The cluster. Control plane ENIs live in the private subnets; the API is reachable privately
+  # from the VPC and publicly from PublicAccessCidrs only.
+  # ---------------------------------------------------------------------------
+  Cluster:
+    Type: AWS::EKS::Cluster
+    DependsOn: ControlPlaneLogGroup
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}'
+      Version: !Ref KubernetesVersion
+      RoleArn: !GetAtt ClusterRole.Arn
+      ResourcesVpcConfig:
+        SubnetIds:
+          Fn::Split:
+            - ','
+            - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+        SecurityGroupIds: [!Ref ControlPlaneSecurityGroup]
+        EndpointPrivateAccess: true
+        EndpointPublicAccess: true
+        PublicAccessCidrs: !Ref PublicAccessCidrs
+      KubernetesNetworkConfig:
+        IpFamily: ipv4
+        ServiceIpv4Cidr: 172.20.0.0/16   # must not overlap the VPC or anything it peers with
+      # Authentication: IAM principals get Kubernetes permissions through access entries (API);
+      # the legacy aws-auth ConfigMap keeps working during migrations.
+      AccessConfig:
+        AuthenticationMode: API_AND_CONFIG_MAP
+        BootstrapClusterCreatorAdminPermissions: true
+      # Envelope encryption of Kubernetes Secrets in etcd with the pattern's CMK (SEC 8).
+      EncryptionConfig:
+        - Provider: { KeyArn: !GetAtt KmsKey.Arn }
+          Resources: [secrets]
+      Logging:
+        ClusterLogging:
+          EnabledTypes:
+            - { Type: api }
+            - { Type: audit }             # who did what: the log the security team asks for
+            - { Type: authenticator }     # IAM -> Kubernetes identity mapping decisions
+            - { Type: controllerManager }
+            - { Type: scheduler }
+      # STANDARD: the cluster is auto-upgraded when the version leaves standard support (cheap, forces
+      # discipline in dev). EXTENDED: stays on the version for 12 more months at ~6x the hourly price.
+      UpgradePolicy:
+        SupportType: !If [IsProd, EXTENDED, STANDARD]
+      # Route 53 ARC zonal shift: move traffic away from an impaired AZ with one API call (prod).
+      ZonalShiftConfig:
+        Enabled: !If [IsProd, true, false]
+      # No default self-managed add-ons: vpc-cni, kube-proxy and coredns are installed as managed
+      # add-ons below and in layer 20, so their versions and configuration are under our control.
+      BootstrapSelfManagedAddons: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 05-containers-eks }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Cluster-admin for an operator role through an access entry (no aws-auth ConfigMap editing).
+  AdminAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Condition: HasAdminRole
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !Ref AdminRoleArn
+      Type: STANDARD
+      AccessPolicies:
+        - PolicyArn: !Sub 'arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
+          AccessScope: { Type: cluster }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # OIDC provider: lets IAM trust tokens issued by this cluster (IAM Roles for Service Accounts).
+  # Pod Identity (layer 30) does not need it, but many Helm charts and older guides still use IRSA.
+  # IAM validates the issuer's certificate against its trusted root CAs; the thumbprint is kept for
+  # compatibility with partitions that still require it.
+  # ---------------------------------------------------------------------------
+  OidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: !GetAtt Cluster.OpenIdConnectIssuerUrl
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList: [9e99a48a9960b14926bb7f3b02e22da2b0ab7280]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Add-ons that must exist before the first node joins. They run as DaemonSets, so they are
+  # ACTIVE with zero nodes; coredns (a Deployment) and the observability agent live in layer 20.
+  # ---------------------------------------------------------------------------
+  VpcCniAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: vpc-cni
+      ResolveConflicts: OVERWRITE
+      # Prefix delegation: each ENI gets /28 prefixes instead of single IPs, so a node can run many
+      # more pods. enableNetworkPolicy turns on the node agent that enforces Kubernetes NetworkPolicy.
+      ConfigurationValues: |
+        {
+          "enableNetworkPolicy": "true",
+          "env": {
+            "ENABLE_PREFIX_DELEGATION": "true",
+            "WARM_PREFIX_TARGET": "1"
+          }
+        }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  KubeProxyAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: kube-proxy
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PodIdentityAgentAddon:
+    Type: AWS::EKS::Addon
+    Properties:
+      ClusterName: !Ref Cluster
+      AddonName: eks-pod-identity-agent
+      ResolveConflicts: OVERWRITE
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterName'
+  ClusterArn:
+    Value: !GetAtt Cluster.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterArn'
+  ClusterEndpoint:
+    Description: Kubernetes API server URL
+    Value: !GetAtt Cluster.Endpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterEndpoint'
+  ClusterSecurityGroupId:
+    Description: The EKS-managed cluster security group shared by control plane ENIs and nodes (tag it karpenter.sh/discovery for Karpenter)
+    Value: !GetAtt Cluster.ClusterSecurityGroupId
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ClusterSecurityGroupId'
+  ControlPlaneSecurityGroupId:
+    Value: !Ref ControlPlaneSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ControlPlaneSecurityGroupId'
+  OidcIssuerUrl:
+    Value: !GetAtt Cluster.OpenIdConnectIssuerUrl
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OidcIssuerUrl'
+  OidcProviderArn:
+    Value: !GetAtt OidcProvider.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-OidcProviderArn'
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  KubeconfigCommand:
+    Description: Run this to talk to the cluster
+    Value: !Sub 'aws eks update-kubeconfig --region ${AWS::Region} --name ${Cluster}'

@@ -1,0 +1,736 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (snapshot in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 22 Cost optimization | Layer 10 - compute.
+  Small two-AZ VPC (single NAT gateway in dev, one per AZ in prod, S3 gateway endpoint), an Auto
+  Scaling group with a mixed instances policy (on-demand base + Spot, price-capacity-optimized
+  allocation over eight Graviton instance types, capacity rebalancing, interruption handler in user
+  data), office-hours scheduled scaling in non-prod, a small RDS for MySQL instance, and EventBridge
+  Scheduler schedules that stop the database at night and start it in the morning with universal
+  SDK targets (no Lambda).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Network }
+        Parameters: [VpcCidr]
+      - Label: { default: Compute }
+        Parameters: [AmiId, OnDemandPercentageAboveBaseProd, SpotMaxPrice]
+      - Label: { default: Schedules (non-prod) }
+        Parameters: [ScheduleTimeZone, OfficeStartCron, OfficeEndCron]
+      - Label: { default: Database }
+        Parameters: [DbEngineVersion, DbInstanceClassDev, DbInstanceClassProd]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  VpcCidr:
+    Type: String
+    Default: 10.22.0.0/16
+    Description: CIDR block for the VPC (four /24 subnets are carved from it).
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/(1[6-9]|2[0-2])$'
+    ConstraintDescription: must be a valid IPv4 CIDR between /16 and /22
+  AmiId:
+    # arm64 image: every instance type in the mixed instances policy is Graviton.
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: SSM parameter path of the AMI (arm64 Amazon Linux 2023).
+  OnDemandPercentageAboveBaseProd:
+    Type: Number
+    Default: 25
+    MinValue: 0
+    MaxValue: 100
+    Description: >-
+      In prod, percentage of capacity above the on-demand base that stays on-demand (the rest is
+      Spot). Dev runs 100% Spot. 25 means 3 of every 4 scale-out instances are Spot.
+  SpotMaxPrice:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional maximum Spot price per instance-hour (USD). Leave empty to pay the current Spot price up
+      to the on-demand price, which is the recommended setting: a low cap only increases interruptions.
+  ScheduleTimeZone:
+    Type: String
+    Default: Europe/Madrid
+    Description: IANA time zone for the office-hours schedules (Auto Scaling and RDS stop/start).
+  OfficeStartCron:
+    Type: String
+    Default: '0 7 * * 1-5'
+    Description: Cron (minute hour day month weekday) when non-prod capacity comes back - 07:00 Monday to Friday.
+  OfficeEndCron:
+    Type: String
+    Default: '0 20 * * 1-5'
+    Description: Cron when non-prod capacity goes to zero - 20:00 Monday to Friday. Weekends stay off.
+  DbEngineVersion:
+    Type: String
+    Default: '8.0'
+    Description: MySQL major version. RDS picks the latest minor version and auto-upgrades minors.
+  DbInstanceClassDev:
+    Type: String
+    Default: db.t4g.micro
+    Description: Instance class for dev/staging (burstable Graviton, free-tier eligible).
+  DbInstanceClassProd:
+    Type: String
+    Default: db.m7g.large
+    Description: Instance class for prod (Graviton general purpose).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  IsNotProd: !Not [!Equals [!Ref Environment, prod]]
+  HasSpotMaxPrice: !Not [!Equals [!Ref SpotMaxPrice, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Network: two AZs, public subnets for the NAT gateways, private subnets for instances and the
+  # database. The NAT gateway is the most expensive line in a small VPC (USD 32/month + 0.045/GB),
+  # hence one in dev and the S3 gateway endpoint to keep bucket traffic off it.
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-vpc' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 22-cost-optimization }
+        - { Key: ManagedBy, Value: cloudformation }
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-igw' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-public-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-public-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 4, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 4, 8]]
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  NatEipA:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEipA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatEipB:
+    Type: AWS::EC2::EIP
+    Condition: IsProd
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    Condition: IsProd
+    Properties:
+      AllocationId: !GetAtt NatEipB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-nat-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-public-rt' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-rt-a' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTableA
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-private-rt-b' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  PrivateDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      # Cross-AZ NAT in dev costs cross-AZ data transfer (USD 0.01/GB each way) but saves a gateway.
+      NatGatewayId: !If [IsProd, !Ref NatGatewayB, !Ref NatGatewayA]
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTableB
+
+  # Gateway endpoints are free and remove S3 (and DynamoDB, layer 20) traffic from the NAT bill.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
+
+  # ---------------------------------------------------------------------------
+  # Security groups: instances accept nothing inbound (SSM Session Manager for access), the
+  # database accepts MySQL from the instances only.
+  # ---------------------------------------------------------------------------
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-app-sg'
+      GroupDescription: Worker instances - no inbound, HTTPS outbound for AWS APIs and packages
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS APIs and package repositories
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP to package repositories
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-app-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AppToDataEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref DataSecurityGroup
+      Description: MySQL to the database
+  DataSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${ProjectName}-${Environment}-data-sg'
+      GroupDescription: Database - MySQL from the worker instances only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: MySQL from worker instances
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: No outbound traffic
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-data-sg' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Instances: IAM role (SSM only), launch template with IMDSv2, encrypted gp3 root volume and a
+  # user-data script that detects whether it runs on Spot and installs a 2-minute interruption
+  # handler. The instance type is NOT set in the launch template: the mixed instances policy owns it.
+  # ---------------------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-worker'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${ProjectName}-${Environment}-worker'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        EbsOptimized: true
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3   # gp3: 20% cheaper than gp2 and IOPS/throughput are independent of size
+              VolumeSize: 16
+              Encrypted: true
+              KmsKeyId:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-worker' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Owner, Value: platform }
+              - { Key: CostCenter, Value: CC-1000 }
+              - { Key: Pattern, Value: 22-cost-optimization }
+              - { Key: ManagedBy, Value: cloudformation }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-worker' }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Environment, Value: !Ref Environment }
+              - { Key: Owner, Value: platform }
+              - { Key: CostCenter, Value: CC-1000 }
+              - { Key: Backup, Value: daily }   # picked up by the DLM snapshot policy in layer 20
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -uxo pipefail
+            exec > >(tee /var/log/user-data.log | logger -t user-data) 2>&1
+
+            TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            META="curl -sH X-aws-ec2-metadata-token:$TOKEN http://169.254.169.254/latest/meta-data"
+            LIFECYCLE=$($META/instance-life-cycle)      # "spot" or "on-demand"
+            TYPE=$($META/instance-type)
+            echo "instance lifecycle=$LIFECYCLE type=$TYPE project=${ProjectName} env=${Environment}"
+
+            # Spot interruption handler. EC2 publishes the termination notice to the instance
+            # metadata two minutes before reclaiming the capacity (and to EventBridge, see the
+            # SpotInterruptionRule). A worker should: stop taking new work, finish or checkpoint the
+            # current unit, and exit. Replace the systemctl line with your drain step.
+            cat > /usr/local/bin/spot-drain.sh <<'EOF'
+            #!/bin/bash
+            while true; do
+              T=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+              if curl -sf -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/spot/instance-action >/dev/null; then
+                logger -t spot-drain "interruption notice received - draining work"
+                systemctl stop worker.service 2>/dev/null || true
+                exit 0
+              fi
+              sleep 5
+            done
+            EOF
+            chmod +x /usr/local/bin/spot-drain.sh
+            if [ "$LIFECYCLE" = "spot" ]; then
+              nohup /usr/local/bin/spot-drain.sh >/var/log/spot-drain.log 2>&1 &
+            fi
+
+            # Stand-in for the real workload: a service that does nothing but can be drained.
+            cat > /etc/systemd/system/worker.service <<'EOF'
+            [Unit]
+            Description=sample worker (replace with your application)
+            [Service]
+            ExecStart=/bin/sleep infinity
+            KillSignal=SIGTERM
+            TimeoutStopSec=110
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now worker.service
+
+  # ---------------------------------------------------------------------------
+  # Auto Scaling group with a mixed instances policy.
+  #   * On-demand base: capacity that must never be interrupted (0 in dev, 2 in prod).
+  #   * Above the base: a percentage on-demand, the rest Spot (100% Spot in dev).
+  #   * price-capacity-optimized: pick the Spot pools with the most spare capacity, then the
+  #     cheapest among them: the fewest interruptions per dollar.
+  #   * Eight Graviton types across three families: diversification is what makes Spot reliable.
+  #     Every pool is an (instance type, AZ) pair, so 8 types x 2 AZs = 16 pools.
+  #   * Capacity rebalancing launches a replacement as soon as EC2 signals elevated interruption
+  #     risk, before the 2-minute notice.
+  # Alternative to the explicit list: attribute-based selection (InstanceRequirements with
+  # VCpuCount, MemoryMiB, CpuManufacturers: [amazon-web-services]) picks every matching type,
+  # including families launched after this template was written.
+  # ---------------------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${ProjectName}-${Environment}-mixed-asg'
+      VPCZoneIdentifier: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      MinSize: !If [IsProd, '2', '1']
+      MaxSize: !If [IsProd, '12', '4']
+      DesiredCapacity: !If [IsProd, '2', '1']
+      CapacityRebalance: true
+      DefaultInstanceWarmup: 120
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 120
+      TerminationPolicies: [AllocationStrategy, OldestLaunchTemplate, OldestInstance]   # keep the fleet aligned with the allocation strategy on scale-in
+      MetricsCollection:
+        - Granularity: 1Minute
+      MixedInstancesPolicy:
+        InstancesDistribution:
+          OnDemandBaseCapacity: !If [IsProd, 2, 0]
+          OnDemandPercentageAboveBaseCapacity: !If [IsProd, !Ref OnDemandPercentageAboveBaseProd, 0]
+          OnDemandAllocationStrategy: lowest-price
+          SpotAllocationStrategy: price-capacity-optimized
+          SpotMaxPrice: !If [HasSpotMaxPrice, !Ref SpotMaxPrice, !Ref AWS::NoValue]
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref LaunchTemplate
+            Version: !GetAtt LaunchTemplate.LatestVersionNumber
+          Overrides:
+            # WeightedCapacity: how many capacity units an instance of this type provides.
+            # Desired/Min/Max are expressed in units, so a 2-unit xlarge counts as two larges.
+            - { InstanceType: m7g.large, WeightedCapacity: '1' }
+            - { InstanceType: m6g.large, WeightedCapacity: '1' }
+            - { InstanceType: c7g.large, WeightedCapacity: '1' }
+            - { InstanceType: c6g.large, WeightedCapacity: '1' }
+            - { InstanceType: r7g.large, WeightedCapacity: '1' }
+            - { InstanceType: r6g.large, WeightedCapacity: '1' }
+            - { InstanceType: m7g.xlarge, WeightedCapacity: '2' }
+            - { InstanceType: c7g.xlarge, WeightedCapacity: '2' }
+      Tags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-worker', PropagateAtLaunch: true }
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: true }
+        - { Key: Environment, Value: !Ref Environment, PropagateAtLaunch: true }
+        - { Key: Pattern, Value: 22-cost-optimization, PropagateAtLaunch: true }
+
+  # Elasticity: capacity follows load (COST 9). Target tracking on CPU keeps the fleet at ~60%.
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60
+
+  # Office hours (non-prod only): 13 hours x 5 days = 65 of 168 hours a week, a 61% saving on
+  # anything that does not need to run at night or at the weekend.
+  ScaleInAfterHours:
+    Type: AWS::AutoScaling::ScheduledAction
+    Condition: IsNotProd
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      Recurrence: !Ref OfficeEndCron
+      TimeZone: !Ref ScheduleTimeZone
+      MinSize: 0
+      DesiredCapacity: 0
+  ScaleOutOfficeHours:
+    Type: AWS::AutoScaling::ScheduledAction
+    Condition: IsNotProd
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      Recurrence: !Ref OfficeStartCron
+      TimeZone: !Ref ScheduleTimeZone
+      MinSize: 1
+      DesiredCapacity: 1
+
+  # Spot interruption notices also arrive on EventBridge: keep a record and notify the FinOps topic
+  # so interruption frequency per instance type can be reviewed (and the pool list adjusted).
+  SpotInterruptionRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-spot-interruptions'
+      Description: EC2 Spot interruption warnings and rebalance recommendations for the fleet
+      State: ENABLED
+      EventPattern:
+        source: [aws.ec2]
+        detail-type:
+          - EC2 Spot Instance Interruption Warning
+          - EC2 Instance Rebalance Recommendation
+      Targets:
+        - Id: finops-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Database: the smallest RDS for MySQL that does the job, stopped outside office hours in
+  # non-prod by EventBridge Scheduler. Multi-AZ, deletion protection and long backups in prod.
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-db-subnets'
+      DBSubnetGroupDescription: Private subnets for RDS
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-mysql'
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !If [IsProd, !Ref DbInstanceClassProd, !Ref DbInstanceClassDev]
+      DBName: appdb
+      MasterUsername: dbadmin
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      StorageType: gp3
+      AllocatedStorage: 20
+      MaxAllocatedStorage: !If [IsProd, 500, 100]   # storage autoscaling: pay for what is used, not what was guessed
+      StorageEncrypted: true
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      MultiAZ: !If [IsProd, true, false]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DataSecurityGroup]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: !If [IsProd, 35, 7]
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:30-sun:05:30
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: !If [IsProd, false, true]
+      DeletionProtection: !If [IsProd, true, false]
+      AutoMinorVersionUpgrade: true
+      EnablePerformanceInsights: !If [IsProd, true, false]   # free tier: 7 days of history
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Owner, Value: platform }
+        - { Key: CostCenter, Value: CC-1000 }
+        - { Key: Pattern, Value: 22-cost-optimization }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # EventBridge Scheduler calls the RDS API directly ("universal targets": any AWS SDK action),
+  # so there is no Lambda to write, patch or pay for. A stopped RDS instance is billed for storage
+  # and backups only. RDS restarts a stopped instance automatically after 7 days; the weekday
+  # start schedule keeps that from being a surprise.
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: IsNotProd
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-db-scheduler'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: stop-start-database
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [rds:StopDBInstance, rds:StartDBInstance]
+                Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${Database}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Condition: IsNotProd
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-office-hours'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  StopDatabaseSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: IsNotProd
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-stop-db'
+      GroupName: !Ref ScheduleGroup
+      Description: Stop the non-prod database at the end of the office day
+      # Scheduler cron has six fields: minutes hours day-of-month month day-of-week year.
+      ScheduleExpression: cron(0 20 ? * MON-FRI *)
+      ScheduleExpressionTimezone: !Ref ScheduleTimeZone
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: ENABLED
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:rds:stopDBInstance'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"DBInstanceIdentifier": "${Database}"}'   # request parameters of the RDS API, PascalCase
+        RetryPolicy:
+          MaximumRetryAttempts: 5          # e.g. the instance is still "modifying" at 20:00
+          MaximumEventAgeInSeconds: 3600
+  StartDatabaseSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: IsNotProd
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-start-db'
+      GroupName: !Ref ScheduleGroup
+      Description: Start the non-prod database before the office day (about 5 minutes to become available)
+      ScheduleExpression: cron(45 6 ? * MON-FRI *)
+      ScheduleExpressionTimezone: !Ref ScheduleTimeZone
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: ENABLED
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:rds:startDBInstance'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"DBInstanceIdentifier": "${Database}"}'   # request parameters of the RDS API, PascalCase
+        RetryPolicy:
+          MaximumRetryAttempts: 5
+          MaximumEventAgeInSeconds: 3600
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcId'
+  VpcCidr:
+    Value: !Ref VpcCidr
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-VpcCidr'
+  PrivateAppSubnetIds:
+    Value: !Join [',', [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateAppSubnetIds'
+  PrivateRouteTableIds:
+    Description: Route tables of the private subnets (layer 20 attaches the DynamoDB gateway endpoint)
+    Value: !Join [',', [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PrivateRouteTableIds'
+  AppSecurityGroupId:
+    Value: !Ref AppSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppSecurityGroupId'
+  DataSecurityGroupId:
+    Value: !Ref DataSecurityGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+  NatGatewayId:
+    Description: NAT gateway in AZ a (dimension value for AWS/NATGateway metrics)
+    Value: !Ref NatGatewayA
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-NatGatewayId'
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AppAsgName'
+  DbInstanceIdentifier:
+    Value: !Ref Database
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  DbSecretArn:
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+  ScheduleGroupName:
+    Value: !If [IsNotProd, !Ref ScheduleGroup, 'none (prod runs 24x7)']

@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "RepositoryId", "ParameterValue": "REPLACE-WITH-ORG/app-patterns-on-aws" },
+  { "ParameterKey": "BranchName", "ParameterValue": "main" },
+  { "ParameterKey": "HookChecks", "ParameterValue": "10" }
+]

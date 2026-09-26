@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ServerlessMinCapacity", "ParameterValue": "0.5" },
+  { "ParameterKey": "ServerlessMaxCapacity", "ParameterValue": "4" },
+  { "ParameterKey": "InstanceTypeDev", "ParameterValue": "t4g.small" }
+]

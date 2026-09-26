@@ -1,0 +1,594 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 23 CI/CD pipeline | Layer 30 - application canary on Lambda.
+  A Lambda function behind a "live" alias, a CodeDeploy application (Lambda platform) and a
+  deployment group using CodeDeployDefault.LambdaCanary10Percent5Minutes, BeforeAllowTraffic and
+  AfterAllowTraffic hook functions that smoke-test the new version and report through
+  PutLifecycleEventHookExecutionStatus, an Errors alarm on the alias for automatic rollback, and a
+  CodeBuild release job that publishes a new version, renders codedeploy/appspec-lambda.yaml and
+  runs the CodeDeploy deployment.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Function }
+        Parameters: [CodeRevision, HookChecks]
+      - Label: { default: Source }
+        Parameters: [RepositoryId, BranchName, CodeDeployFolder]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  CodeRevision:
+    Type: String
+    Default: '1'
+    Description: Bump when the inline function code changes so CloudFormation publishes a new initial version.
+  HookChecks:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 50
+    Description: Invocations each hook performs against the new version / the alias before reporting.
+  RepositoryId:
+    Type: String
+    Default: example-org/app-patterns-on-aws
+    Description: Git repository as owner/name (a fork of this repository); the release job reads codedeploy/appspec-lambda.yaml from it.
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  BranchName:
+    Type: String
+    Default: main
+  CodeDeployFolder:
+    Type: String
+    Default: patterns/23-ci-cd-pipeline/codedeploy
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups
+  # ---------------------------------------------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/lambda-app'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  HooksLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/lambda-hooks'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ReleaseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/lambda-release'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # The application: a function that answers a health probe and a business call. Two environment
+  # variables exist only for the Validation section: FAIL_RATE makes a fraction of business calls
+  # fail (alarm-based rollback), BREAK_HEALTH makes the health probe fail (hook-based rollback).
+  # ---------------------------------------------------------------------------
+  AppFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-canary-app'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt AppLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AppFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-canary-app'
+      Description: Sample application deployed with CodeDeploy canary traffic shifting - app-patterns-on-aws 23
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt AppFunctionRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        LogGroup: !Ref AppLogGroup
+      Environment:
+        Variables:
+          APP_VERSION: initial
+          FAIL_RATE: '0'
+          BREAK_HEALTH: '0'
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+          import random
+
+          log = logging.getLogger()
+          VERSION = os.environ.get("APP_VERSION", "initial")
+          FAIL_RATE = float(os.environ.get("FAIL_RATE", "0"))
+          BREAK_HEALTH = os.environ.get("BREAK_HEALTH", "0") == "1"
+
+
+          def handler(event, context):
+              alias = context.invoked_function_arn.split(":")[-1]
+              if (event or {}).get("probe") == "health":
+                  if BREAK_HEALTH:
+                      raise RuntimeError(f"health probe broken on purpose in version {VERSION}")
+                  return {"statusCode": 200, "body": json.dumps({"status": "ok", "version": VERSION,
+                                                                 "functionVersion": context.function_version})}
+              if random.random() < FAIL_RATE:
+                  raise RuntimeError(f"injected failure (FAIL_RATE={FAIL_RATE}) in version {VERSION}")
+              log.info(json.dumps({"event": "request", "version": VERSION, "functionVersion": context.function_version, "via": alias}))
+              return {"statusCode": 200, "body": json.dumps({"message": "hello", "version": VERSION,
+                                                             "functionVersion": context.function_version, "via": alias})}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+  # The initial version and alias come from CloudFormation; every later version is published by the
+  # release job and the alias is moved by CodeDeploy. A later CloudFormation update of this template
+  # would try to point the alias back at its own version: bump CodeRevision only for a real code
+  # change and let the release job run afterwards.
+  AppFunctionVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref AppFunction
+      Description: !Sub 'revision ${CodeRevision}'
+  LiveAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref AppFunction
+      FunctionVersion: !GetAtt AppFunctionVersion.Version
+      Name: live
+      Description: Alias that callers invoke; CodeDeploy shifts its weights between versions
+
+  # Rollback signal: errors on the alias (traffic on the new version counts here as soon as the
+  # canary starts). Also notifies the topic.
+  AliasErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-canary-app-errors'
+      AlarmDescription: Errors on the live alias of the canary application (CodeDeploy rolls the deployment back)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref AppFunction }
+        - { Name: Resource, Value: !Sub '${AppFunction}:live' }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Lifecycle hooks. CodeDeploy invokes them with {DeploymentId, LifecycleEventHookExecutionId};
+  # they must call PutLifecycleEventHookExecutionStatus with Succeeded or Failed (or the deployment
+  # waits for the hook timeout and fails). Names start with CodeDeployHook_ because the managed
+  # AWSCodeDeployRoleForLambda policy allows invoking exactly that prefix.
+  # ---------------------------------------------------------------------------
+  HookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lambda-hooks'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: hooks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt HooksLogGroup.Arn
+              - Sid: InvokeApplicationVersionsAndAlias
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt AppFunction.Arn
+                  - !Sub '${AppFunction.Arn}:*'
+              - Sid: ReadDeploymentAndReport
+                Effect: Allow
+                Action: [codedeploy:GetDeployment, codedeploy:PutLifecycleEventHookExecutionStatus]
+                Resource: !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${ProjectName}-${Environment}-lambda/${ProjectName}-${Environment}-lambda-canary'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # BeforeAllowTraffic: the new version has been published but receives no traffic yet. The hook
+  # finds the target version in the deployment's AppSpec and invokes it directly.
+  PreTrafficHook:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'CodeDeployHook_${ProjectName}-${Environment}-pre'
+      Description: BeforeAllowTraffic hook - smoke-tests the target version before any traffic shifts
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 120
+      Role: !GetAtt HookRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref HooksLogGroup
+      Environment:
+        Variables:
+          FUNCTION_NAME: !Ref AppFunction
+          CHECKS: !Ref HookChecks
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+
+          import boto3
+
+          codedeploy = boto3.client("codedeploy")
+          lam = boto3.client("lambda")
+          log = logging.getLogger()
+          FUNCTION = os.environ["FUNCTION_NAME"]
+          CHECKS = int(os.environ.get("CHECKS", "5"))
+
+
+          def target_version(deployment_id):
+              # The AppSpec is stored with the deployment; TargetVersion is the version under test.
+              content = codedeploy.get_deployment(deploymentId=deployment_id)["deploymentInfo"]["revision"]["appSpecContent"]["content"]
+              for line in content.splitlines():
+                  if "TargetVersion" in line:
+                      return line.split(":", 1)[1].strip().strip('"')
+              raise RuntimeError("TargetVersion not found in AppSpec")
+
+
+          def handler(event, context):
+              deployment_id = event["DeploymentId"]
+              hook_id = event["LifecycleEventHookExecutionId"]
+              status = "Failed"
+              try:
+                  version = target_version(deployment_id)
+                  for i in range(CHECKS):
+                      r = lam.invoke(FunctionName=f"{FUNCTION}:{version}", Payload=json.dumps({"probe": "health"}))
+                      body = json.loads(r["Payload"].read() or b"{}")
+                      if r.get("FunctionError") or body.get("statusCode") != 200:
+                          raise RuntimeError(f"health probe {i + 1}/{CHECKS} on version {version} failed: {body}")
+                  status = "Succeeded"
+                  log.info(json.dumps({"deploymentId": deployment_id, "hook": "BeforeAllowTraffic", "targetVersion": version, "checks": CHECKS, "status": status}))
+              except Exception as exc:
+                  log.error(json.dumps({"deploymentId": deployment_id, "hook": "BeforeAllowTraffic", "status": status, "error": str(exc)}))
+              codedeploy.put_lifecycle_event_hook_execution_status(
+                  deploymentId=deployment_id, lifecycleEventHookExecutionId=hook_id, status=status)
+              return {"status": status}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # AfterAllowTraffic: 100% of traffic is on the new version. The hook calls the business path
+  # through the alias (what users call) and fails the deployment if any invocation errors.
+  PostTrafficHook:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'CodeDeployHook_${ProjectName}-${Environment}-post'
+      Description: AfterAllowTraffic hook - verifies the live alias after the shift completed
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 120
+      Role: !GetAtt HookRole.Arn
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref HooksLogGroup
+      Environment:
+        Variables:
+          FUNCTION_NAME: !Ref AppFunction
+          ALIAS_NAME: live
+          CHECKS: !Ref HookChecks
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+
+          import boto3
+
+          codedeploy = boto3.client("codedeploy")
+          lam = boto3.client("lambda")
+          log = logging.getLogger()
+          TARGET = f"{os.environ['FUNCTION_NAME']}:{os.environ.get('ALIAS_NAME', 'live')}"
+          CHECKS = int(os.environ.get("CHECKS", "5"))
+
+
+          def handler(event, context):
+              deployment_id = event["DeploymentId"]
+              hook_id = event["LifecycleEventHookExecutionId"]
+              failures, versions = 0, set()
+              for _ in range(CHECKS):
+                  r = lam.invoke(FunctionName=TARGET, Payload=json.dumps({"path": "/hello"}))
+                  if r.get("FunctionError"):
+                      failures += 1
+                      continue
+                  body = json.loads(r["Payload"].read() or b"{}")
+                  versions.add(json.loads(body.get("body", "{}")).get("functionVersion"))
+              status = "Succeeded" if failures == 0 else "Failed"
+              log.info(json.dumps({"deploymentId": deployment_id, "hook": "AfterAllowTraffic", "checks": CHECKS,
+                                   "failures": failures, "versionsSeen": sorted(v for v in versions if v), "status": status}))
+              codedeploy.put_lifecycle_event_hook_execution_status(
+                  deploymentId=deployment_id, lifecycleEventHookExecutionId=hook_id, status=status)
+              return {"status": status, "failures": failures}
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # ---------------------------------------------------------------------------
+  # CodeDeploy: Lambda platform. Built-in configurations: LambdaCanary10Percent5Minutes (10% for
+  # 5 minutes, then 100%), LambdaCanary10Percent30Minutes, LambdaLinear10PercentEvery1Minute
+  # (and 2, 3, 10 minutes), LambdaAllAtOnce. Custom configs allow any percentage / interval.
+  # ---------------------------------------------------------------------------
+  CodeDeployServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-codedeploy-lambda'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codedeploy.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSCodeDeployRoleForLambda'
+      Policies:
+        - PolicyName: hooks-and-notifications
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeHooks
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: [!GetAtt PreTrafficHook.Arn, !GetAtt PostTrafficHook.Arn]
+              # Deployment triggers publish to the CMK-encrypted topic.
+              - Sid: PublishToEncryptedTopic
+                Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Sub '${ProjectName}-${Environment}-lambda'
+      ComputePlatform: Lambda
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  DeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: !Sub '${ProjectName}-${Environment}-lambda-canary'
+      ServiceRoleArn: !GetAtt CodeDeployServiceRole.Arn
+      DeploymentConfigName: CodeDeployDefault.LambdaCanary10Percent5Minutes
+      DeploymentStyle:
+        DeploymentType: BLUE_GREEN
+        DeploymentOption: WITH_TRAFFIC_CONTROL
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events: [DEPLOYMENT_FAILURE, DEPLOYMENT_STOP_ON_ALARM, DEPLOYMENT_STOP_ON_REQUEST]
+      AlarmConfiguration:
+        Enabled: true
+        IgnorePollAlarmFailure: false
+        Alarms:
+          - { Name: !Ref AliasErrorsAlarm }
+      TriggerConfigurations:
+        - TriggerName: deployment-events
+          TriggerEvents: [DeploymentStart, DeploymentSuccess, DeploymentFailure, DeploymentRollback, DeploymentStop]
+          TriggerTargetArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Release job (CodeBuild, no pipeline): publishes a new version, renders the AppSpec from the
+  # repository and starts the CodeDeploy deployment, then waits for it. Start it with
+  # aws codebuild start-build; environment variable overrides inject the failure scenarios.
+  # ---------------------------------------------------------------------------
+  ReleaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-lambda-release'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: release
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ReleaseLogGroup.Arn
+              - Sid: ReadSource
+                Effect: Allow
+                Action: codeconnections:UseConnection
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SourceConnectionArn'
+              - Sid: PublishVersions
+                Effect: Allow
+                Action:
+                  - lambda:GetAlias
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:PublishVersion
+                Resource:
+                  - !GetAtt AppFunction.Arn
+                  - !Sub '${AppFunction.Arn}:*'
+              - Sid: Deploy
+                Effect: Allow
+                Action: [codedeploy:CreateDeployment, codedeploy:GetDeployment, codedeploy:RegisterApplicationRevision, codedeploy:GetApplicationRevision, codedeploy:GetApplication]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:application:${CodeDeployApplication}'
+                  - !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentgroup:${CodeDeployApplication}/${DeploymentGroup}'
+              - Sid: ReadDeploymentConfigs
+                Effect: Allow
+                Action: codedeploy:GetDeploymentConfig
+                Resource: !Sub 'arn:${AWS::Partition}:codedeploy:${AWS::Region}:${AWS::AccountId}:deploymentconfig:*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ReleaseProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-lambda-release'
+      Description: Publish a new function version and run the CodeDeploy canary deployment
+      ServiceRole: !GetAtt ReleaseRole.Arn
+      EncryptionKey:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      TimeoutInMinutes: 60
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        EnvironmentVariables:
+          - { Name: FUNCTION_NAME, Value: !Ref AppFunction }
+          - { Name: ALIAS_NAME, Value: live }
+          - { Name: APPLICATION_NAME, Value: !Ref CodeDeployApplication }
+          - { Name: DEPLOYMENT_GROUP, Value: !Ref DeploymentGroup }
+          - { Name: PRE_HOOK, Value: !Ref PreTrafficHook }
+          - { Name: POST_HOOK, Value: !Ref PostTrafficHook }
+          - { Name: CODEDEPLOY_DIR, Value: !Ref CodeDeployFolder }
+          # Overridable per build (aws codebuild start-build --environment-variables-override ...)
+          - { Name: RELEASE_LABEL, Value: '' }
+          - { Name: FAIL_RATE, Value: '0' }
+          - { Name: BREAK_HEALTH, Value: '0' }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref ReleaseLogGroup
+      SourceVersion: !Ref BranchName
+      Source:
+        Type: GITHUB
+        Location: !Sub 'https://github.com/${RepositoryId}.git'
+        Auth:
+          Type: CODECONNECTIONS
+          Resource:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SourceConnectionArn'
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  CURRENT=$(aws lambda get-alias --function-name "$FUNCTION_NAME" --name "$ALIAS_NAME" --query FunctionVersion --output text)
+                  LABEL="${RELEASE_LABEL:-build-$CODEBUILD_BUILD_NUMBER}"
+                  # "Ship" the change. A real release runs update-function-code with the new package;
+                  # here the change is an environment variable so the demo needs no build artefacts.
+                  aws lambda update-function-configuration --function-name "$FUNCTION_NAME" \
+                    --environment "Variables={APP_VERSION=$LABEL,FAIL_RATE=$FAIL_RATE,BREAK_HEALTH=$BREAK_HEALTH}" > /dev/null
+                  aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+                  TARGET=$(aws lambda publish-version --function-name "$FUNCTION_NAME" --description "$LABEL" --query Version --output text)
+                  echo "alias $ALIAS_NAME: version $CURRENT -> $TARGET ($LABEL, FAIL_RATE=$FAIL_RATE, BREAK_HEALTH=$BREAK_HEALTH)"
+                  sed -e "s|__FUNCTION_NAME__|$FUNCTION_NAME|g" -e "s|__ALIAS_NAME__|$ALIAS_NAME|g" \
+                      -e "s|__CURRENT_VERSION__|$CURRENT|g" -e "s|__TARGET_VERSION__|$TARGET|g" \
+                      -e "s|__PRE_TRAFFIC_HOOK_FUNCTION__|$PRE_HOOK|g" -e "s|__POST_TRAFFIC_HOOK_FUNCTION__|$POST_HOOK|g" \
+                      "$CODEDEPLOY_DIR/appspec-lambda.yaml" > appspec.yaml
+                  cat appspec.yaml
+                  python3 - <<'PY'
+                  import json
+                  spec = open("appspec.yaml").read()
+                  json.dump({"revisionType": "AppSpecContent", "appSpecContent": {"content": spec}}, open("revision.json", "w"))
+                  PY
+                  DEPLOYMENT=$(aws deploy create-deployment --application-name "$APPLICATION_NAME" \
+                    --deployment-group-name "$DEPLOYMENT_GROUP" --revision file://revision.json \
+                    --description "$LABEL" --query deploymentId --output text)
+                  echo "deployment $DEPLOYMENT started: https://$AWS_REGION.console.aws.amazon.com/codesuite/codedeploy/deployments/$DEPLOYMENT"
+                  # Waits through hooks and the 5-minute canary; a rollback makes the wait (and this build) fail.
+                  aws deploy wait deployment-successful --deployment-id "$DEPLOYMENT"
+                  aws deploy get-deployment --deployment-id "$DEPLOYMENT" --query 'deploymentInfo.[status,completeTime]' --output text
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+Outputs:
+  FunctionName:
+    Value: !Ref AppFunction
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CanaryFunctionName'
+  LiveAliasArn:
+    Description: Invoke this ARN to see the canary in action (the functionVersion field changes)
+    Value: !Ref LiveAlias
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CanaryAliasArn'
+  CodeDeployApplicationName:
+    Value: !Ref CodeDeployApplication
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LambdaCodeDeployApplicationName'
+  DeploymentGroupName:
+    Value: !Ref DeploymentGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LambdaDeploymentGroupName'
+  ReleaseProjectName:
+    Description: aws codebuild start-build --project-name <this> starts a canary release
+    Value: !Ref ReleaseProject
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-LambdaReleaseProjectName'
+  AliasErrorsAlarmName:
+    Value: !Ref AliasErrorsAlarm

@@ -1,0 +1,1050 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required for Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain log buckets in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 20 Security baseline | Layer 00 - logging.
+  Organisation-aware AWS CloudTrail (multi-Region, log file validation, KMS CMK, S3 bucket with
+  Object Lock in prod, CloudWatch Logs delivery), the 14 CIS Benchmark metric filters and alarms
+  (root usage, unauthorised API calls, console login without MFA, IAM/CloudTrail/Config/KMS/S3/
+  network changes), AWS Config recorder and delivery channel (skippable when Control Tower already
+  records) with 15 managed rules and one automatic remediation, the pattern's KMS key and the
+  alarm topic.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: CloudTrail }
+        Parameters: [IsOrganizationTrail, OrganizationId]
+      - Label: { default: AWS Config }
+        Parameters: [ConfigSetup, RequiredTagKey1, RequiredTagKey2]
+      - Label: { default: Alerting }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  IsOrganizationTrail:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Deploy from the Organizations management (or delegated CloudTrail administrator) account and
+      record every member account into this bucket. Requires trusted access for CloudTrail
+      (aws organizations enable-aws-service-access --service-principal cloudtrail.amazonaws.com).
+  OrganizationId:
+    Type: String
+    Default: ''
+    Description: Organization id (o-xxxxxxxxxx), required when IsOrganizationTrail is true (member accounts write under AWSLogs/<org-id>/).
+    AllowedPattern: '^(o-[a-z0-9]{10,32})?$'
+  ConfigSetup:
+    Type: String
+    Default: create
+    AllowedValues: [create, existing]
+    Description: >-
+      create = this stack creates the AWS Config recorder, delivery channel, bucket and role.
+      existing = the account already records (AWS Control Tower, a landing zone, or an earlier
+      deployment): only the rules and the remediation are created and attach to the existing
+      recorder. An account can have exactly one recorder and one delivery channel per Region.
+  RequiredTagKey1:
+    Type: String
+    Default: Project
+    Description: First tag key every taggable resource must carry (REQUIRED_TAGS rule).
+  RequiredTagKey2:
+    Type: String
+    Default: Environment
+    Description: Second required tag key.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the alarm topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  OrgTrail: !Equals [!Ref IsOrganizationTrail, 'true']
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  CreateRecorder: !Equals [!Ref ConfigSetup, create]
+  UseExistingRecorder: !Not [!Equals [!Ref ConfigSetup, create]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS key for CloudTrail, the log buckets, CloudWatch Logs and SNS. CloudTrail is only allowed
+  # to use the key for THIS trail (encryption context + source ARN), CloudWatch Logs only for
+  # this pattern's log groups.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} security baseline key (CloudTrail, Config, logs, SNS)'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudTrailEncrypt
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: kms:GenerateDataKey*
+            Resource: '*'
+            Condition:
+              StringLike:
+                'kms:EncryptionContext:aws:cloudtrail:arn': !Sub 'arn:${AWS::Partition}:cloudtrail:*:${AWS::AccountId}:trail/*'
+              StringEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-${Environment}-trail'
+          - Sid: AllowCloudTrailDescribe
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: kms:DescribeKey
+            Resource: '*'
+          # Anyone in this account who can read the bucket can decrypt the logs (CloudTrail
+          # encryption context), which is what auditors and Athena need.
+          - Sid: AllowDecryptOfTrailLogsInAccount
+            Effect: Allow
+            Principal: { AWS: '*' }
+            Action: kms:Decrypt
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'kms:CallerAccount': !Ref AWS::AccountId
+              StringLike:
+                'kms:EncryptionContext:aws:cloudtrail:arn': !Sub 'arn:${AWS::Partition}:cloudtrail:*:${AWS::AccountId}:trail/*'
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/${Environment}/*'
+          # The Config recorder role encrypts snapshots and history in the Config bucket with
+          # this key (only when this stack creates the recorder).
+          - !If
+            - CreateRecorder
+            - Sid: AllowConfigDelivery
+              Effect: Allow
+              Principal: { AWS: !GetAtt ConfigRole.Arn }
+              Action:
+                - kms:GenerateDataKey*
+                - kms:Decrypt
+              Resource: '*'
+            - !Ref AWS::NoValue
+          - Sid: AllowSnsCloudWatchAndEvents
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+        - { Key: ManagedBy, Value: cloudformation }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-security'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Alarm topic: every CIS alarm and every layer's alarms publish here. Route it to the security
+  # on-call, not to the application on-call.
+  # ---------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-security-alarms'
+      DisplayName: !Sub '${ProjectName} ${Environment} security alarms'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarmsAndEventBridge
+            Effect: Allow
+            Principal:
+              Service: [cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # CloudTrail bucket. Versioned, KMS-encrypted, private, TLS-only. In prod: Object Lock in
+  # GOVERNANCE mode for one year (nobody without s3:BypassGovernanceRetention can delete or
+  # overwrite a log file, including an attacker with the account's admin credentials), retained
+  # on stack deletion, 7-year lifecycle.
+  # ---------------------------------------------------------------------------
+  CloudTrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-cloudtrail-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      ObjectLockEnabled: !If [IsProd, true, !Ref AWS::NoValue]
+      ObjectLockConfiguration: !If
+        - IsProd
+        - ObjectLockEnabled: Enabled
+          Rule:
+            DefaultRetention:
+              Mode: GOVERNANCE
+              Days: 365
+        - !Ref AWS::NoValue
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-and-expire
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+              - StorageClass: GLACIER_IR
+                TransitionInDays: 180
+            ExpirationInDays: !If [IsProd, 2555, 90]   # 7 years in prod (common regulatory horizon)
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+        - { Key: ManagedBy, Value: cloudformation }
+  CloudTrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CloudTrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt CloudTrailBucket.Arn
+            Condition:
+              StringEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-${Environment}-trail'
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !If
+              - OrgTrail
+              - - !Sub '${CloudTrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+                - !Sub '${CloudTrailBucket.Arn}/AWSLogs/${OrganizationId}/*'
+              - - !Sub '${CloudTrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-${Environment}-trail'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt CloudTrailBucket.Arn
+              - !Sub '${CloudTrailBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Logs delivery: near-real-time copy of every event so metric filters can alarm
+  # within minutes (S3 delivery alone is for retention and Athena, not for alerting).
+  # ---------------------------------------------------------------------------
+  CloudTrailLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/cloudtrail'
+      RetentionInDays: !If [IsProd, 365, 90]
+      KmsKeyId: !GetAtt KmsKey.Arn
+  CloudTrailLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-cloudtrail-events
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${CloudTrailLogGroup.Arn}:*'   # log streams are children of the group ARN
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: CloudTrailBucketPolicy
+    Properties:
+      TrailName: !Sub '${ProjectName}-${Environment}-trail'
+      IsLogging: true
+      IsMultiRegionTrail: true            # one trail records every Region, including new ones
+      IncludeGlobalServiceEvents: true    # IAM, STS, CloudFront, Route 53 events
+      IsOrganizationTrail: !If [OrgTrail, true, false]
+      EnableLogFileValidation: true       # SHA-256 digest files prove nothing was altered or deleted
+      KMSKeyId: !GetAtt KmsKey.Arn
+      S3BucketName: !Ref CloudTrailBucket
+      CloudWatchLogsLogGroupArn: !GetAtt CloudTrailLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt CloudTrailLogsRole.Arn
+      EventSelectors:
+        - IncludeManagementEvents: true
+          ReadWriteType: All
+      # Insights events (unusual API call rates / error rates) cost USD 0.35 per 100k events analysed.
+      InsightSelectors: !If
+        - IsProd
+        - - InsightType: ApiCallRateInsight
+          - InsightType: ApiErrorRateInsight
+        - !Ref AWS::NoValue
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # CIS AWS Foundations Benchmark monitoring (section 4). Each metric filter turns a pattern in
+  # the CloudTrail log group into a metric; each alarm fires on the first occurrence in a
+  # 5-minute window. Metric filter syntax: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/FilterAndPatternSyntax.html
+  # ---------------------------------------------------------------------------
+  UnauthorizedApiCallsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.errorCode = "*UnauthorizedOperation") || ($.errorCode = "AccessDenied*") }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: UnauthorizedApiCalls, MetricValue: '1', DefaultValue: 0 }
+  UnauthorizedApiCallsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-unauthorized-api-calls'
+      AlarmDescription: 'CIS 4.1 - Unauthorised API calls (AccessDenied / UnauthorizedOperation): a principal is probing permissions or a deployment lacks rights. Tune the threshold to your baseline.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: UnauthorizedApiCalls
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !If [IsProd, 10, 25]
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ConsoleSigninWithoutMfaFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = "ConsoleLogin") && ($.additionalEventData.MFAUsed != "Yes") && ($.userIdentity.type = "IAMUser") && ($.responseElements.ConsoleLogin = "Success") }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: ConsoleSigninWithoutMfa, MetricValue: '1', DefaultValue: 0 }
+  ConsoleSigninWithoutMfaAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-console-signin-without-mfa'
+      AlarmDescription: 'CIS 4.2 - An IAM user signed in to the console without MFA. Enforce MFA (see 20-guardrails) and move humans to IAM Identity Center.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: ConsoleSigninWithoutMfa
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  RootUsageFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ $.userIdentity.type = "Root" && $.userIdentity.invokedBy NOT EXISTS && $.eventType != "AwsServiceEvent" }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: RootAccountUsage, MetricValue: '1', DefaultValue: 0 }
+  RootUsageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-root-account-usage'
+      AlarmDescription: 'CIS 4.3 - The root user was used. Root should only ever be used for the handful of tasks that require it; treat any other use as an incident.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: RootAccountUsage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  IamPolicyChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventSource = iam.amazonaws.com) && (($.eventName = DeleteGroupPolicy) || ($.eventName = DeleteRolePolicy) || ($.eventName = DeleteUserPolicy) || ($.eventName = PutGroupPolicy) || ($.eventName = PutRolePolicy) || ($.eventName = PutUserPolicy) || ($.eventName = CreatePolicy) || ($.eventName = DeletePolicy) || ($.eventName = CreatePolicyVersion) || ($.eventName = DeletePolicyVersion) || ($.eventName = AttachRolePolicy) || ($.eventName = DetachRolePolicy) || ($.eventName = AttachUserPolicy) || ($.eventName = DetachUserPolicy) || ($.eventName = AttachGroupPolicy) || ($.eventName = DetachGroupPolicy)) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: IamPolicyChanges, MetricValue: '1', DefaultValue: 0 }
+  IamPolicyChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-iam-policy-changes'
+      AlarmDescription: 'CIS 4.4 - IAM policy created, changed, attached or deleted. Expected from CI/CD; unexpected from humans outside a change window.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: IamPolicyChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  CloudTrailChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = CreateTrail) || ($.eventName = UpdateTrail) || ($.eventName = DeleteTrail) || ($.eventName = StartLogging) || ($.eventName = StopLogging) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: CloudTrailChanges, MetricValue: '1', DefaultValue: 0 }
+  CloudTrailChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-cloudtrail-changes'
+      AlarmDescription: 'CIS 4.5 - CloudTrail configuration changed or logging stopped. Attackers disable logging first; verify immediately.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: CloudTrailChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ConsoleAuthFailuresFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = ConsoleLogin) && ($.errorMessage = "Failed authentication") }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: ConsoleAuthFailures, MetricValue: '1', DefaultValue: 0 }
+  ConsoleAuthFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-console-auth-failures'
+      AlarmDescription: 'CIS 4.6 - Repeated console authentication failures: password spraying or a locked-out user. Check sourceIPAddress in the events.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: ConsoleAuthFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  KmsKeyDisableOrDeleteFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventSource = kms.amazonaws.com) && (($.eventName = DisableKey) || ($.eventName = ScheduleKeyDeletion)) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: KmsKeyDisableOrDelete, MetricValue: '1', DefaultValue: 0 }
+  KmsKeyDisableOrDeleteAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-kms-key-disable-or-delete'
+      AlarmDescription: 'CIS 4.7 - A KMS key was disabled or scheduled for deletion. Data encrypted with it becomes unreadable; cancel the deletion unless it was planned.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: KmsKeyDisableOrDelete
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  S3BucketPolicyChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventSource = s3.amazonaws.com) && (($.eventName = PutBucketAcl) || ($.eventName = PutBucketPolicy) || ($.eventName = PutBucketCors) || ($.eventName = PutBucketLifecycle) || ($.eventName = PutBucketReplication) || ($.eventName = DeleteBucketPolicy) || ($.eventName = DeleteBucketCors) || ($.eventName = DeleteBucketLifecycle) || ($.eventName = DeleteBucketReplication)) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: S3BucketPolicyChanges, MetricValue: '1', DefaultValue: 0 }
+  S3BucketPolicyChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-s3-bucket-policy-changes'
+      AlarmDescription: 'CIS 4.8 - S3 bucket policy, ACL, CORS, lifecycle or replication changed. Public exposure and exfiltration start here.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: S3BucketPolicyChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ConfigChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventSource = config.amazonaws.com) && (($.eventName = StopConfigurationRecorder) || ($.eventName = DeleteDeliveryChannel) || ($.eventName = PutDeliveryChannel) || ($.eventName = PutConfigurationRecorder)) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: ConfigChanges, MetricValue: '1', DefaultValue: 0 }
+  ConfigChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-config-changes'
+      AlarmDescription: 'CIS 4.9 - AWS Config recorder or delivery channel changed. Compliance evaluation may be blind from now on.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: ConfigChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  SecurityGroupChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = AuthorizeSecurityGroupIngress) || ($.eventName = AuthorizeSecurityGroupEgress) || ($.eventName = RevokeSecurityGroupIngress) || ($.eventName = RevokeSecurityGroupEgress) || ($.eventName = CreateSecurityGroup) || ($.eventName = DeleteSecurityGroup) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: SecurityGroupChanges, MetricValue: '1', DefaultValue: 0 }
+  SecurityGroupChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-security-group-changes'
+      AlarmDescription: 'CIS 4.10 - Security group rule changed. Noisy in accounts with active CI/CD: scope the filter to prod VPC ids or route to a ticket queue instead of a pager.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: SecurityGroupChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  NaclChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = CreateNetworkAcl) || ($.eventName = CreateNetworkAclEntry) || ($.eventName = DeleteNetworkAcl) || ($.eventName = DeleteNetworkAclEntry) || ($.eventName = ReplaceNetworkAclEntry) || ($.eventName = ReplaceNetworkAclAssociation) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: NaclChanges, MetricValue: '1', DefaultValue: 0 }
+  NaclChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-nacl-changes'
+      AlarmDescription: 'CIS 4.11 - Network ACL changed. NACLs change rarely; an unexpected change usually opens a subnet.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: NaclChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  NetworkGatewayChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = CreateCustomerGateway) || ($.eventName = DeleteCustomerGateway) || ($.eventName = AttachInternetGateway) || ($.eventName = CreateInternetGateway) || ($.eventName = DeleteInternetGateway) || ($.eventName = DetachInternetGateway) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: NetworkGatewayChanges, MetricValue: '1', DefaultValue: 0 }
+  NetworkGatewayChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-network-gateway-changes'
+      AlarmDescription: 'CIS 4.12 - Internet or customer gateway created, attached or deleted. A new internet gateway on a private VPC is an exposure.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: NetworkGatewayChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  RouteTableChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventSource = ec2.amazonaws.com) && (($.eventName = CreateRoute) || ($.eventName = CreateRouteTable) || ($.eventName = ReplaceRoute) || ($.eventName = ReplaceRouteTableAssociation) || ($.eventName = DeleteRouteTable) || ($.eventName = DeleteRoute) || ($.eventName = DisassociateRouteTable)) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: RouteTableChanges, MetricValue: '1', DefaultValue: 0 }
+  RouteTableChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-route-table-changes'
+      AlarmDescription: 'CIS 4.13 - Route table changed. A route to an unexpected gateway or instance is how traffic gets redirected.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: RouteTableChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  VpcChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventName = CreateVpc) || ($.eventName = DeleteVpc) || ($.eventName = ModifyVpcAttribute) || ($.eventName = AcceptVpcPeeringConnection) || ($.eventName = CreateVpcPeeringConnection) || ($.eventName = DeleteVpcPeeringConnection) || ($.eventName = RejectVpcPeeringConnection) }'
+      MetricTransformations:
+        - { MetricNamespace: !Sub '${ProjectName}/${Environment}/Security', MetricName: VpcChanges, MetricValue: '1', DefaultValue: 0 }
+  VpcChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-cis-vpc-changes'
+      AlarmDescription: 'CIS 4.14 - VPC created, deleted or peered. Peering to an unknown account is a classic exfiltration path.'
+      Namespace: !Sub '${ProjectName}/${Environment}/Security'
+      MetricName: VpcChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  # ---------------------------------------------------------------------------
+  # AWS Config: records the configuration of every supported resource (a timeline you can
+  # query: "what did this security group look like last Tuesday?") and evaluates rules.
+  # Only ONE recorder and one delivery channel are allowed per Region: in an account where
+  # Control Tower or a landing zone already created them, deploy with ConfigSetup=existing and
+  # everything in this block is skipped; the rules below attach to the existing recorder.
+  # ---------------------------------------------------------------------------
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateRecorder
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-config-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-history
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+            ExpirationInDays: !If [IsProd, 2555, 90]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 20-security-baseline }
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateRecorder
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSConfigBucketPermissionsCheck
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: [s3:GetBucketAcl, s3:ListBucket]
+            Resource: !GetAtt ConfigBucket.Arn
+            Condition:
+              StringEquals: { 'AWS:SourceAccount': !Ref AWS::AccountId }
+          - Sid: AWSConfigBucketDelivery
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${ConfigBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+                'AWS:SourceAccount': !Ref AWS::AccountId
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ConfigBucket.Arn
+              - !Sub '${ConfigBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRecorder
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-config-recorder'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWS_ConfigRole'   # read-only Describe/List on every service Config records
+      Policies:
+        - PolicyName: deliver-to-bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-config-${AWS::AccountId}-${AWS::Region}/AWSLogs/${AWS::AccountId}/Config/*'
+                Condition:
+                  StringEquals: { 's3:x-amz-acl': bucket-owner-full-control }
+              - Effect: Allow
+                Action: [s3:GetBucketAcl, s3:ListBucket]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${Environment}-config-${AWS::AccountId}-${AWS::Region}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  ConfigurationRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: CreateRecorder
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-recorder'
+      RoleARN: !GetAtt ConfigRole.Arn
+      RecordingGroup:
+        AllSupported: true
+        IncludeGlobalResourceTypes: true   # IAM users, roles, policies (record them in ONE Region only)
+  DeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Condition: CreateRecorder
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-delivery'
+      S3BucketName: !Ref ConfigBucket
+      S3KmsKeyArn: !GetAtt KmsKey.Arn
+      ConfigSnapshotDeliveryProperties:
+        DeliveryFrequency: TwentyFour_Hours
+
+  # Config rules fail to create when no recorder exists yet, so they must wait for it. DependsOn
+  # cannot point at a conditional resource, hence the wait-condition idiom: RecorderReady
+  # completes immediately (Count 0) but transitively depends on the recorder when we create it,
+  # and on nothing when the account already has one.
+  RecorderCreatedHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Condition: CreateRecorder
+    DependsOn: [ConfigurationRecorder, DeliveryChannel]
+  RecorderExistingHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Condition: UseExistingRecorder
+  RecorderReady:
+    Type: AWS::CloudFormation::WaitCondition
+    Properties:
+      Handle: !If [CreateRecorder, !Ref RecorderCreatedHandle, !Ref RecorderExistingHandle]
+      Timeout: '1'
+      Count: 0
+
+  # ---------------------------------------------------------------------------
+  # Managed Config rules. Change-triggered rules evaluate when a resource changes; periodic rules
+  # (IAM, CloudTrail, GuardDuty) run on a schedule. A conformance pack bundles rules like these
+  # into one deployable unit (see the README); individual rules are used here so each one is
+  # visible and can be dropped or tuned.
+  # ---------------------------------------------------------------------------
+  RuleS3PublicRead:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-s3-bucket-public-read-prohibited'
+      Description: S3 buckets must not allow public read (ACL or policy)
+      Scope: { ComplianceResourceTypes: ['AWS::S3::Bucket'] }
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED }
+  RuleS3PublicWrite:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-s3-bucket-public-write-prohibited'
+      Description: S3 buckets must not allow public write
+      Scope: { ComplianceResourceTypes: ['AWS::S3::Bucket'] }
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_WRITE_PROHIBITED }
+  RuleS3Encryption:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-s3-bucket-sse-enabled'
+      Description: S3 buckets must have default encryption
+      Scope: { ComplianceResourceTypes: ['AWS::S3::Bucket'] }
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED }
+  RuleEbsEncrypted:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-encrypted-volumes'
+      Description: Attached EBS volumes must be encrypted
+      Scope: { ComplianceResourceTypes: ['AWS::EC2::Volume'] }
+      Source: { Owner: AWS, SourceIdentifier: ENCRYPTED_VOLUMES }
+  RuleRdsEncrypted:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-rds-storage-encrypted'
+      Description: RDS instances must have storage encryption
+      Scope: { ComplianceResourceTypes: ['AWS::RDS::DBInstance'] }
+      Source: { Owner: AWS, SourceIdentifier: RDS_STORAGE_ENCRYPTED }
+  RuleNoSshFromInternet:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-incoming-ssh-disabled'
+      Description: No security group allows SSH (22) from 0.0.0.0/0
+      Scope: { ComplianceResourceTypes: ['AWS::EC2::SecurityGroup'] }
+      Source: { Owner: AWS, SourceIdentifier: INCOMING_SSH_DISABLED }
+  RuleRestrictedCommonPorts:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-restricted-common-ports'
+      Description: No security group allows RDP, databases or Redis from 0.0.0.0/0
+      Scope: { ComplianceResourceTypes: ['AWS::EC2::SecurityGroup'] }
+      Source: { Owner: AWS, SourceIdentifier: RESTRICTED_INCOMING_TRAFFIC }
+      InputParameters: { blockedPort1: '3389', blockedPort2: '3306', blockedPort3: '5432', blockedPort4: '1433', blockedPort5: '6379' }
+  RuleImdsv2:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-ec2-imdsv2-check'
+      Description: EC2 instances must require IMDSv2 (blocks SSRF credential theft)
+      Scope: { ComplianceResourceTypes: ['AWS::EC2::Instance'] }
+      Source: { Owner: AWS, SourceIdentifier: EC2_IMDSV2_CHECK }
+  RuleRequiredTags:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-required-tags'
+      Description: Common resources must carry the cost-allocation tags
+      Scope:
+        ComplianceResourceTypes:
+          - AWS::EC2::Instance
+          - AWS::EC2::Volume
+          - AWS::EC2::SecurityGroup
+          - AWS::RDS::DBInstance
+          - AWS::S3::Bucket
+          - AWS::Lambda::Function
+          - AWS::DynamoDB::Table
+      Source: { Owner: AWS, SourceIdentifier: REQUIRED_TAGS }
+      InputParameters: { tag1Key: !Ref RequiredTagKey1, tag2Key: !Ref RequiredTagKey2 }
+  RuleVpcFlowLogs:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-vpc-flow-logs-enabled'
+      Description: Every VPC must have flow logs
+      Source: { Owner: AWS, SourceIdentifier: VPC_FLOW_LOGS_ENABLED }
+      InputParameters: { trafficType: ALL }
+      MaximumExecutionFrequency: TwentyFour_Hours
+  RuleRootAccessKeys:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-iam-root-access-key-check'
+      Description: The root user must have no access keys
+      Source: { Owner: AWS, SourceIdentifier: IAM_ROOT_ACCESS_KEY_CHECK }
+      MaximumExecutionFrequency: TwentyFour_Hours
+  RuleRootMfa:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-root-account-mfa-enabled'
+      Description: The root user must have MFA (hardware MFA in prod, ROOT_ACCOUNT_HARDWARE_MFA_ENABLED)
+      Source: { Owner: AWS, SourceIdentifier: ROOT_ACCOUNT_MFA_ENABLED }
+      MaximumExecutionFrequency: TwentyFour_Hours
+  RuleIamUserMfa:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-mfa-enabled-for-iam-console-access'
+      Description: IAM users with a console password must have MFA
+      Source: { Owner: AWS, SourceIdentifier: MFA_ENABLED_FOR_IAM_CONSOLE_ACCESS }
+      MaximumExecutionFrequency: TwentyFour_Hours
+  RuleCloudTrailEnabled:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-cloud-trail-enabled'
+      Description: At least one CloudTrail trail must be logging
+      Source: { Owner: AWS, SourceIdentifier: CLOUD_TRAIL_ENABLED }
+      MaximumExecutionFrequency: TwentyFour_Hours
+  RuleGuardDutyEnabled:
+    Type: AWS::Config::ConfigRule
+    DependsOn: RecorderReady
+    Properties:
+      ConfigRuleName: !Sub '${ProjectName}-${Environment}-guardduty-enabled-centralized'
+      Description: GuardDuty must be enabled (layer 10 does it)
+      Source: { Owner: AWS, SourceIdentifier: GUARDDUTY_ENABLED_CENTRALIZED }
+      MaximumExecutionFrequency: TwentyFour_Hours
+
+  # ---------------------------------------------------------------------------
+  # Automatic remediation: a bucket that becomes publicly readable gets Block Public Access
+  # applied by an SSM Automation document. Manual (one click in the console) in dev so you can
+  # see the mechanism; automatic in prod.
+  # ---------------------------------------------------------------------------
+  RemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-config-remediation'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ssm.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: block-public-access-on-any-bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                # Any bucket in the account can become non-compliant, so the resource is a wildcard.
+                Action: [s3:PutBucketPublicAccessBlock, s3:GetBucketPublicAccessBlock]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  S3PublicReadRemediation:
+    Type: AWS::Config::RemediationConfiguration
+    Properties:
+      ConfigRuleName: !Ref RuleS3PublicRead
+      TargetType: SSM_DOCUMENT
+      TargetId: AWS-ConfigureS3BucketPublicAccessBlock
+      TargetVersion: '1'
+      ResourceType: AWS::S3::Bucket
+      Automatic: !If [IsProd, true, false]
+      MaximumAutomaticAttempts: !If [IsProd, 3, !Ref AWS::NoValue]
+      RetryAttemptSeconds: !If [IsProd, 60, !Ref AWS::NoValue]
+      Parameters:
+        AutomationAssumeRole:
+          StaticValue: { Values: [!GetAtt RemediationRole.Arn] }
+        BucketName:
+          ResourceValue: { Value: RESOURCE_ID }
+        BlockPublicAcls:
+          StaticValue: { Values: ['true'] }
+        IgnorePublicAcls:
+          StaticValue: { Values: ['true'] }
+        BlockPublicPolicy:
+          StaticValue: { Values: ['true'] }
+        RestrictPublicBuckets:
+          StaticValue: { Values: ['true'] }
+
+Outputs:
+  KmsKeyArn:
+    Description: Customer-managed KMS key ARN for the pattern
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  AlarmTopicArn:
+    Description: SNS topic that receives every security alarm
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  CloudTrailArn:
+    Value: !GetAtt Trail.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CloudTrailArn'
+  CloudTrailBucketName:
+    Value: !Ref CloudTrailBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CloudTrailBucketName'
+  CloudTrailLogGroupName:
+    Description: CloudTrail events in CloudWatch Logs (metric filters in layers 00 and 20 read it)
+    Value: !Ref CloudTrailLogGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CloudTrailLogGroupName'
+  ConfigBucketName:
+    Description: Config history bucket (created here) or "existing" when ConfigSetup=existing
+    Value: !If [CreateRecorder, !Ref ConfigBucket, existing]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ConfigBucketName'
+  SecurityMetricNamespace:
+    Description: CloudWatch namespace of the CIS and security metrics
+    Value: !Sub '${ProjectName}/${Environment}/Security'
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-SecurityMetricNamespace'
+  ConfigRulePrefix:
+    Description: Prefix of the Config rule names created here
+    Value: !Sub '${ProjectName}-${Environment}-'

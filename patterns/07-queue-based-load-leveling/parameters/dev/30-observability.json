@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "ConsumerErrorThreshold", "ParameterValue": "1" },
+  { "ParameterKey": "Api5xxThreshold", "ParameterValue": "1" }
+]

@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "DataFreshnessThresholdSeconds", "ParameterValue": "1800" },
+  { "ParameterKey": "AthenaDailyScanBudgetGb", "ParameterValue": "5000" },
+  { "ParameterKey": "AthenaFailedQueriesPerHour", "ParameterValue": "20" },
+  { "ParameterKey": "RedshiftStorageGbThreshold", "ParameterValue": "5000" }
+]

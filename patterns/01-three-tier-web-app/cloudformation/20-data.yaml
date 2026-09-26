@@ -1,0 +1,422 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (snapshot in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 01 Three-tier web app | Layer 20 - data.
+  Amazon RDS for MySQL (Multi-AZ + read replica in prod, password managed by Secrets Manager),
+  ElastiCache (Valkey) replication group with encryption, S3 bucket for static assets and
+  S3 bucket for ALB access logs.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Database }
+        Parameters: [DbName, DbEngineVersion, DbInstanceClassDev, DbInstanceClassProd, DbAllocatedStorageGb]
+      - Label: { default: Cache }
+        Parameters: [CacheNodeTypeDev, CacheNodeTypeProd]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DbName:
+    Type: String
+    Default: appdb
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,63}$'
+    Description: Initial database (schema) name.
+  DbEngineVersion:
+    Type: String
+    Default: '8.0'
+    Description: MySQL major version. RDS picks the latest minor version and auto-upgrades minors.
+  DbInstanceClassDev:
+    Type: String
+    Default: db.t4g.micro
+    Description: Instance class for dev/staging (burstable Graviton, free-tier eligible).
+  DbInstanceClassProd:
+    Type: String
+    Default: db.r7g.large
+    Description: Instance class for prod (memory optimised Graviton).
+  DbAllocatedStorageGb:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 65536
+    Description: Initial storage in GiB. Storage autoscaling can grow it up to 5x.
+  CacheNodeTypeDev:
+    Type: String
+    Default: cache.t4g.micro
+  CacheNodeTypeProd:
+    Type: String
+    Default: cache.r7g.large
+
+Mappings:
+  # Account ids used by Elastic Load Balancing to write access logs, per Region.
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/enable-access-logging.html
+  ElbAccountId:
+    us-east-1: { Id: '127311923021' }
+    us-east-2: { Id: '033677994240' }
+    us-west-1: { Id: '027434742980' }
+    us-west-2: { Id: '797873946194' }
+    ca-central-1: { Id: '985666609251' }
+    eu-west-1: { Id: '156460612806' }
+    eu-west-2: { Id: '652711504416' }
+    eu-west-3: { Id: '009996457667' }
+    eu-central-1: { Id: '054676820928' }
+    eu-north-1: { Id: '897822967062' }
+    ap-southeast-1: { Id: '114774131450' }
+    ap-southeast-2: { Id: '783225319266' }
+    ap-northeast-1: { Id: '582318560864' }
+    ap-northeast-2: { Id: '600734575887' }
+    ap-south-1: { Id: '718504428378' }
+    sa-east-1: { Id: '507241528517' }
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Relational database: Amazon RDS for MySQL
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-db-subnets'
+      DBSubnetGroupDescription: Isolated data subnets for RDS
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub '${ProjectName}-${Environment}-mysql8'
+      Description: MySQL 8 tuning for a web application
+      Family: mysql8.0
+      Parameters:
+        # Log queries slower than 1s so the slow query log is useful, not noisy.
+        slow_query_log: '1'
+        long_query_time: '1'
+        log_output: FILE
+        # Enforce TLS from the application tier (SEC 9).
+        require_secure_transport: '1'
+        # Web apps open many short connections; make sure the limit is above the app's pool size.
+        max_connections: !If [IsProd, '2000', '200']
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Enhanced Monitoring: OS-level metrics (per-process CPU, memory, file system) at 60s granularity.
+  DbMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: monitoring.rds.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole'
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    # Keep a final snapshot in prod; in dev just delete so cleanup is cheap and fast.
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-mysql'
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !If [IsProd, !Ref DbInstanceClassProd, !Ref DbInstanceClassDev]
+      DBName: !Ref DbName
+      # RDS creates and rotates the admin password in Secrets Manager. No password ever
+      # passes through a template, a parameter file or a CI log.
+      MasterUsername: dbadmin
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      # Storage: gp3 gives a 3000 IOPS / 125 MiB/s baseline regardless of size.
+      StorageType: gp3
+      AllocatedStorage: !Ref DbAllocatedStorageGb
+      MaxAllocatedStorage: !If [IsProd, 1000, 100]     # storage autoscaling ceiling
+      StorageEncrypted: true
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      # Availability: synchronous standby in another AZ, automatic failover (~60-120s).
+      MultiAZ: !If [IsProd, true, false]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+      PubliclyAccessible: false
+      DBParameterGroupName: !Ref DbParameterGroup
+      # Backups: automated daily snapshots + transaction logs => point-in-time recovery.
+      BackupRetentionPeriod: !If [IsProd, 35, 7]
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:30-sun:05:30
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: !If [IsProd, false, true]
+      DeletionProtection: !If [IsProd, true, false]
+      AutoMinorVersionUpgrade: true
+      # Observability: OS metrics, Performance Insights (prod), engine logs to CloudWatch Logs.
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: !If [IsProd, true, false]
+      PerformanceInsightsRetentionPeriod: !If [IsProd, 7, !Ref AWS::NoValue]
+      PerformanceInsightsKMSKeyId: !If
+        - IsProd
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        - !Ref AWS::NoValue
+      EnableCloudwatchLogsExports: [error, slowquery]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 01-three-tier-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Read replica (prod only): offloads reporting/read-heavy queries from the primary.
+  # Asynchronous replication => reads may lag by milliseconds to seconds.
+  DatabaseReadReplica:
+    Type: AWS::RDS::DBInstance
+    Condition: IsProd
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-mysql-replica'
+      SourceDBInstanceIdentifier: !Ref Database
+      DBInstanceClass: !Ref DbInstanceClassProd
+      StorageType: gp3
+      PubliclyAccessible: false
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: true
+      PerformanceInsightsKMSKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 01-three-tier-web-app }
+
+  # ---------------------------------------------------------------------------
+  # Cache: ElastiCache (Valkey). Sessions, rendered fragments and hot query results live
+  # here so the database only sees cache misses.
+  # ---------------------------------------------------------------------------
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      CacheSubnetGroupName: !Sub '${ProjectName}-${Environment}-cache-subnets'
+      Description: Isolated data subnets for ElastiCache
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+
+  CacheReplicationGroup:
+    Type: AWS::ElastiCache::ReplicationGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      ReplicationGroupId: !Sub '${ProjectName}-${Environment}-cache'
+      ReplicationGroupDescription: Session and query cache for the web tier
+      Engine: valkey
+      EngineVersion: '8.0'
+      CacheNodeType: !If [IsProd, !Ref CacheNodeTypeProd, !Ref CacheNodeTypeDev]
+      # prod: primary + replica in different AZs with automatic failover.
+      # dev: single node (a cache miss is not an outage, the database still answers).
+      NumCacheClusters: !If [IsProd, 2, 1]
+      MultiAZEnabled: !If [IsProd, true, false]
+      AutomaticFailoverEnabled: !If [IsProd, true, false]
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CacheSecurityGroupId'
+      Port: 6379
+      AtRestEncryptionEnabled: true
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyId'
+      TransitEncryptionEnabled: true
+      AutoMinorVersionUpgrade: true
+      SnapshotRetentionLimit: !If [IsProd, 7, 1]
+      SnapshotWindow: 02:00-03:00
+      PreferredMaintenanceWindow: sun:03:30-sun:04:30
+      NotificationTopicArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 01-three-tier-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Static assets bucket (served through CloudFront with Origin Access Control in layer 40)
+  # ---------------------------------------------------------------------------
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-assets-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+            BucketKeyEnabled: true   # cuts KMS request costs by ~99% for busy buckets
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-and-expire
+            Status: Enabled
+            Transitions:
+              - StorageClass: INTELLIGENT_TIERING
+                TransitionInDays: 0
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 01-three-tier-web-app }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # The bucket policy (TLS-only + CloudFront Origin Access Control read) lives in layer 40,
+  # because a bucket can have exactly one policy and it must reference the distribution ARN.
+
+  # ---------------------------------------------------------------------------
+  # ALB access logs bucket. ALB access logging only supports SSE-S3 (not SSE-KMS), which is
+  # why this bucket does not use the pattern's CMK.
+  # ---------------------------------------------------------------------------
+  AlbLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-alb-logs-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-logs
+            Status: Enabled
+            ExpirationInDays: !If [IsProd, 365, 30]
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 01-three-tier-web-app }
+
+  AlbLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AlbLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowElbLogDelivery
+            Effect: Allow
+            Principal:
+              AWS: !Sub
+                - 'arn:${AWS::Partition}:iam::${ElbAccount}:root'
+                - ElbAccount: !FindInMap [ElbAccountId, !Ref AWS::Region, Id]
+            Action: s3:PutObject
+            Resource: !Sub '${AlbLogsBucket.Arn}/alb/AWSLogs/${AWS::AccountId}/*'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AlbLogsBucket.Arn
+              - !Sub '${AlbLogsBucket.Arn}/*'
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+Outputs:
+  DbEndpoint:
+    Description: Writer endpoint of the MySQL instance
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  DbPort:
+    Value: !GetAtt Database.Endpoint.Port
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbPort'
+  DbName:
+    Value: !Ref DbName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbName'
+  DbInstanceIdentifier:
+    Value: !Ref Database
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+  DbSecretArn:
+    Description: Secrets Manager secret (managed by RDS) with username/password
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+  DbReadReplicaEndpoint:
+    Description: Read replica endpoint (prod only, empty otherwise)
+    Value: !If [IsProd, !GetAtt DatabaseReadReplica.Endpoint.Address, 'none']
+  CacheEndpoint:
+    Description: Primary endpoint of the Valkey replication group
+    Value: !GetAtt CacheReplicationGroup.PrimaryEndPoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CacheEndpoint'
+  CacheReplicationGroupId:
+    Value: !Ref CacheReplicationGroup
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-CacheReplicationGroupId'
+  AssetsBucketName:
+    Value: !Ref AssetsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucketName'
+  AssetsBucketArn:
+    Value: !GetAtt AssetsBucket.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucketArn'
+  AssetsBucketDomainName:
+    Value: !GetAtt AssetsBucket.RegionalDomainName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AssetsBucketDomainName'
+  AlbLogsBucketName:
+    Value: !Ref AlbLogsBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlbLogsBucketName'

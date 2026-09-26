@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "VaultLockMode", "ParameterValue": "governance" },
+  { "ParameterKey": "VaultMinRetentionDays", "ParameterValue": "7" },
+  { "ParameterKey": "VaultMaxRetentionDays", "ParameterValue": "400" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "dr-oncall@example.com" }
+]

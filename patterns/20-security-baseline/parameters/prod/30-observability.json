@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "NonCompliantRulesThreshold", "ParameterValue": "0" },
+  { "ParameterKey": "MetricsScheduleExpression", "ParameterValue": "rate(1 hour)" }
+]

@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "InputPricePer1kTokensUsd", "ParameterValue": "0.001" },
+  { "ParameterKey": "OutputPricePer1kTokensUsd", "ParameterValue": "0.005" },
+  { "ParameterKey": "DailyBudgetUsd", "ParameterValue": "150" },
+  { "ParameterKey": "LatencyP99ThresholdMs", "ParameterValue": "12000" },
+  { "ParameterKey": "GuardrailInterventionsPerHourThreshold", "ParameterValue": "100" }
+]

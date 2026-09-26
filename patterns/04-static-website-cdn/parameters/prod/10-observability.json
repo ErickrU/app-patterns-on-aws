@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "EnableCanary", "ParameterValue": "true" },
+  { "ParameterKey": "CanarySchedule", "ParameterValue": "rate(5 minutes)" },
+  { "ParameterKey": "ErrorRate5xxPercent", "ParameterValue": "0.5" },
+  { "ParameterKey": "CacheHitRateMinPercent", "ParameterValue": "90" }
+]

@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "InstanceTypeDev", "ParameterValue": "t4g.medium" },
+  { "ParameterKey": "EnableSpotNodeGroup", "ParameterValue": "false" },
+  { "ParameterKey": "EnableFargateProfile", "ParameterValue": "false" }
+]

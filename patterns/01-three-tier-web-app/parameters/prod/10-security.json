@@ -1,0 +1,4 @@
+[
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" },
+  { "ParameterKey": "WafRateLimitPer5Minutes", "ParameterValue": "5000" }
+]

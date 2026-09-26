@@ -1,0 +1,6 @@
+[
+  { "ParameterKey": "ExperimentDurationMinutes", "ParameterValue": "10" },
+  { "ParameterKey": "StopInstancesPercent", "ParameterValue": "50" },
+  { "ParameterKey": "InstanceAction", "ParameterValue": "terminate" },
+  { "ParameterKey": "EnableRecurringExperiment", "ParameterValue": "false" }
+]

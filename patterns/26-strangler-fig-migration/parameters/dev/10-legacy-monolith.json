@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "InstanceType", "ParameterValue": "t3.micro" },
+  { "ParameterKey": "DesiredCapacity", "ParameterValue": "1" },
+  { "ParameterKey": "DbInstanceClass", "ParameterValue": "db.t3.small" }
+]

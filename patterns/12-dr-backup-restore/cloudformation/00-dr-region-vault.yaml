@@ -1,0 +1,286 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain the vault in prod).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 12 DR backup and restore | Layer 00 - DR Region vault.
+  Deployed in the DR REGION. Customer-managed KMS key, AWS Backup vault that receives
+  cross-Region copies of every recovery point (optional Vault Lock in governance or compliance
+  mode), SNS topic for vault events and an EventBridge rule that reports restore jobs run in
+  this Region.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Vault immutability }
+        Parameters: [VaultLockMode, VaultMinRetentionDays, VaultMaxRetentionDays]
+      - Label: { default: Notifications }
+        Parameters: [AlarmEmail]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  VaultLockMode:
+    Type: String
+    Default: none
+    AllowedValues: [none, governance, compliance]
+    Description: >-
+      AWS Backup Vault Lock. none = recovery points can be deleted by anyone with IAM permission.
+      governance = retention rules are enforced but an administrator can still remove the lock.
+      compliance = after a 3-day cooling-off period the lock becomes immutable: nobody, including the
+      root user and AWS Support, can shorten retention or delete recovery points early. Use
+      compliance only in prod and only after a test deployment: a locked vault cannot be deleted
+      until every recovery point in it has expired.
+  VaultMinRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    Description: >-
+      Minimum retention the vault accepts (Vault Lock). Copy jobs with a shorter lifecycle are
+      rejected. Must be <= the shortest rule lifecycle in layer 10 (7 days in dev).
+  VaultMaxRetentionDays:
+    Type: Number
+    Default: 400
+    MinValue: 1
+    Description: >-
+      Maximum retention the vault accepts (Vault Lock). Must be >= the longest rule lifecycle in
+      layer 10 (365 days for the weekly rule in prod). Prevents a mistaken 100-year retention
+      from silently inflating the bill.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address subscribed to the DR Region notification topic (leave empty to skip).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasVaultLock: !Not [!Equals [!Ref VaultLockMode, none]]
+  # Compliance mode is expressed by setting ChangeableForDays. Omitting it gives governance mode.
+  IsComplianceLock: !Equals [!Ref VaultLockMode, compliance]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # KMS: a key that lives in the DR Region. Recovery points copied here are re-encrypted with
+  # this key, so a compromise of the primary Region's key does not expose the DR copies. The
+  # key is retained on stack deletion because recovery points may outlive the stack.
+  # ---------------------------------------------------------------------------
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub '${ProjectName}-${Environment} DR Region backup encryption key'
+      EnableKeyRotation: true
+      PendingWindowInDays: !If [IsProd, 30, 7]
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+          # AWS Backup encrypts recovery points in the vault and the copy job re-encrypts data
+          # arriving from the primary Region with this key.
+          - Sid: AllowAwsBackup
+            Effect: Allow
+            Principal: { Service: backup.amazonaws.com }
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+              - kms:CreateGrant
+              - kms:ListGrants
+              - kms:RetireGrant
+            Resource: '*'
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          # SNS (encrypted topic below) and EventBridge, which publishes restore events to it.
+          - Sid: AllowSnsAndEvents
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - events.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: '*'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+        - { Key: ManagedBy, Value: cloudformation }
+        - { Key: DrRole, Value: dr-region }
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${ProjectName}-${Environment}-dr-backup'
+      TargetKeyId: !Ref KmsKey
+
+  # ---------------------------------------------------------------------------
+  # Notification topic in the DR Region. Vault events (copy arrived, restore finished) are
+  # published here; the primary Region has its own topic in layer 10.
+  # ---------------------------------------------------------------------------
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-dr-backup-events'
+      DisplayName: !Sub '${ProjectName} ${Environment} DR Region backup events'
+      KmsMasterKeyId: !Ref KmsKey
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 12-dr-backup-restore }
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowBackupVaultNotifications
+            Effect: Allow
+            Principal: { Service: backup.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+          - Sid: AllowEventBridge
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+  NotificationEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # The DR vault. Copy jobs from the primary Region (layer 10, CopyActions) land here. Vault
+  # Lock, when enabled, is the ransomware control: a compromised primary account/Region cannot
+  # shorten retention or delete these copies.
+  #
+  #   * governance mode: LockConfiguration without ChangeableForDays. Min/max retention are
+  #     enforced for everybody, but a principal with backup:DeleteBackupVaultLockConfiguration
+  #     can remove the lock. Good default for prod.
+  #   * compliance mode: ChangeableForDays >= 3. During those days you can still adjust or
+  #     remove the lock; afterwards it is immutable for the life of the vault (WORM). The vault
+  #     cannot be deleted until every recovery point has expired, and CloudFormation cannot
+  #     roll it back. Treat it like a one-way door.
+  # ---------------------------------------------------------------------------
+  DrBackupVault:
+    Type: AWS::Backup::BackupVault
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      BackupVaultName: !Sub '${ProjectName}-${Environment}-dr-vault'
+      EncryptionKeyArn: !GetAtt KmsKey.Arn
+      LockConfiguration: !If
+        - HasVaultLock
+        - MinRetentionDays: !Ref VaultMinRetentionDays
+          MaxRetentionDays: !Ref VaultMaxRetentionDays
+          ChangeableForDays: !If [IsComplianceLock, 3, !Ref AWS::NoValue]
+        - !Ref AWS::NoValue
+      Notifications:
+        SNSTopicArn: !Ref NotificationTopic
+        BackupVaultEvents:
+          - COPY_JOB_SUCCESSFUL
+          - COPY_JOB_FAILED
+          - RESTORE_JOB_COMPLETED
+          - RESTORE_JOB_FAILED
+          - RECOVERY_POINT_MODIFIED
+          - S3_RESTORE_OBJECT_FAILED
+      # prod: deny deletion of recovery points to everyone except a break-glass role named
+      # <project>-<env>-backup-admin* (create it in your identity baseline; it is deliberately not
+      # part of this stack). Combined with Vault Lock this is defence in depth; without Vault Lock
+      # it is the only guard against a compromised operator credential. The vault access policy
+      # itself stays editable so the stack can be updated and, in an emergency, the deny removed.
+      AccessPolicy: !If
+        - IsProd
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: DenyRecoveryPointDeletion
+              Effect: Deny
+              Principal: '*'
+              Action:
+                - backup:DeleteRecoveryPoint
+                - backup:UpdateRecoveryPointLifecycle
+              Resource: '*'
+              Condition:
+                ArnNotLike:
+                  'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-${Environment}-backup-admin*'
+        - !Ref AWS::NoValue
+      BackupVaultTags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 12-dr-backup-restore
+        ManagedBy: cloudformation
+        DrRole: dr-region
+
+  # ---------------------------------------------------------------------------
+  # Restore jobs started in this Region (during a real recovery or a drill) are reported to
+  # the topic with their status, so the person running the runbook does not have to poll.
+  # ---------------------------------------------------------------------------
+  RestoreJobEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-restore-jobs'
+      Description: AWS Backup restore job state changes in the DR Region
+      State: ENABLED
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Restore Job State Change]
+        detail:
+          status: [COMPLETED, FAILED, ABORTED]
+      Targets:
+        - Id: sns
+          Arn: !Ref NotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              status: $.detail.status
+              resourceType: $.detail.resourceType
+              createdResourceArn: $.detail.createdResourceArn
+              jobId: $.detail.restoreJobId
+            InputTemplate: |
+              "AWS Backup restore job <jobId> (<resourceType>) is <status>. Created resource: <createdResourceArn>"
+
+Outputs:
+  DrKmsKeyArn:
+    Description: KMS key in the DR Region (used by the S3 replica bucket in layer 05 and by copy jobs)
+    Value: !GetAtt KmsKey.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  DrBackupVaultArn:
+    Description: Pass this to layer 10 (DrVaultArn parameter) so copy jobs target this vault
+    Value: !GetAtt DrBackupVault.BackupVaultArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DrBackupVaultArn'
+  DrBackupVaultName:
+    Value: !Ref DrBackupVault
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DrBackupVaultName'
+  DrNotificationTopicArn:
+    Description: SNS topic in the DR Region for vault and restore events
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  VaultLockMode:
+    Value: !Ref VaultLockMode

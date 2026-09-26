@@ -1,0 +1,518 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 27 Live video streaming | Layer 20 - delivery (CDN).
+  Amazon CloudFront in front of the MediaPackage v2 origin with Origin Access Control (SigV4),
+  origin endpoint policies that only admit this distribution, separate cache policies for
+  manifests (seconds) and segments (hours), 1-second error caching, HTTP/3, Origin Shield in
+  prod, additional real-time metrics, optional signed URLs (key group), optional CloudFront-scope
+  WAF and access logs (us-east-1), optional custom domain with ACM + Route 53.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Custom domain (optional) }
+        Parameters: [DomainName, HostedZoneId, CloudFrontCertificateArn]
+      - Label: { default: Edge }
+        Parameters: [PriceClass, OriginShieldRegion, WafRateLimitPer5Minutes, EnableAccessLogs]
+      - Label: { default: Paid content (optional) }
+        Parameters: [SigningPublicKeyPem]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional fully qualified domain name for playback (for example live.example.com).
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route 53 hosted zone id that owns DomainName. Required when DomainName is set.
+  CloudFrontCertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate ARN for DomainName. MUST be in us-east-1 (CloudFront requirement).
+  PriceClass:
+    Type: String
+    Default: PriceClass_100
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: >-
+      Edge locations to use. A global audience (an eclipse, a world final) wants PriceClass_All so
+      viewers in South America, Asia and Australia hit a nearby edge; PriceClass_100 is fine for dev.
+  OriginShieldRegion:
+    Type: String
+    Default: ''
+    Description: >-
+      Origin Shield Region (prod only). Leave empty to use the deployment Region. Must be one of the
+      Regions where Origin Shield is offered; pick the one closest to the MediaPackage origin.
+  WafRateLimitPer5Minutes:
+    Type: Number
+    Default: 20000
+    MinValue: 100
+    Description: >-
+      Requests per 5 minutes from one IP before AWS WAF (us-east-1 deployments only) blocks it. Video
+      players fetch a manifest every 2-4 s plus segments (~1 req/s), and many viewers can share one
+      NAT address (offices, campuses, mobile carriers), so this must be far above a normal viewer.
+  EnableAccessLogs:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Deliver CloudFront standard logs (v2) to CloudWatch Logs (us-east-1 deployments only). Off by
+      default because a million viewers generate billions of log lines; prefer sampled real-time logs
+      or S3 delivery for very large events (see README).
+  SigningPublicKeyPem:
+    Type: String
+    Default: ''
+    NoEcho: false
+    Description: >-
+      Optional RSA-2048 public key (PEM, single line with \n escapes or multi-line) for CloudFront
+      signed URLs/cookies. When set, every request must carry a valid signature: the paid-event or
+      geo-restricted case. The private key stays with your entitlement service.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref CloudFrontCertificateArn, '']]
+  HasOriginShieldRegion: !Not [!Equals [!Ref OriginShieldRegion, '']]
+  HasSigningKey: !Not [!Equals [!Ref SigningPublicKeyPem, '']]
+  # CLOUDFRONT-scope web ACLs and CloudFront standard logs (v2) are managed from us-east-1.
+  IsUsEast1: !Equals [!Ref AWS::Region, us-east-1]
+  AccessLogsEnabled: !And [!Condition IsUsEast1, !Equals [!Ref EnableAccessLogs, 'true']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Origin Access Control: CloudFront signs every origin request with SigV4 and the origin
+  # endpoint policies below only accept requests signed on behalf of this distribution. Nobody
+  # can bypass the CDN (and its caching, WAF and signed URLs) by fetching from MediaPackage
+  # directly: the origin therefore never sees more than one request per object per edge/shield.
+  # ---------------------------------------------------------------------------
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${ProjectName}-${Environment}-mediapackage-oac'
+        Description: CloudFront access to the MediaPackage v2 channel group
+        OriginAccessControlOriginType: mediapackagev2
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  StandardEndpointPolicy:
+    Type: AWS::MediaPackageV2::OriginEndpointPolicy
+    Properties:
+      ChannelGroupName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+      ChannelName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+      OriginEndpointName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontDistributionOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action:
+              - mediapackagev2:GetObject
+              - mediapackagev2:GetHeadObject   # HEAD requests (players probing, media quality-aware resiliency)
+            Resource:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointArn'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+  LowLatencyEndpointPolicy:
+    Type: AWS::MediaPackageV2::OriginEndpointPolicy
+    Properties:
+      ChannelGroupName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+      ChannelName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+      OriginEndpointName:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointName'
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontDistributionOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action:
+              - mediapackagev2:GetObject
+              - mediapackagev2:GetHeadObject
+            Resource:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointArn'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+  # ---------------------------------------------------------------------------
+  # Cache policies. Live video has two very different object types:
+  #  * manifests (.m3u8/.mpd) change every segment: cache for 1-5 s, keep query strings in the
+  #    key (LL-HLS blocking reloads use _HLS_msn/_HLS_part; start-over uses start/end; manifest
+  #    filters use aws.manifestfilter). MaxTTL caps whatever Cache-Control the origin sends.
+  #  * segments are immutable (unique names): cache for hours, they leave the window anyway.
+  # ---------------------------------------------------------------------------
+  ManifestCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-live-manifests'
+        Comment: Live manifests - seconds of TTL, query strings in the cache key
+        MinTTL: 1
+        DefaultTTL: 2
+        MaxTTL: 5
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          HeadersConfig:
+            HeaderBehavior: none
+          CookiesConfig:
+            CookieBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: all
+  SegmentCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-live-segments'
+        Comment: Live segments - immutable objects, long TTL
+        MinTTL: 1
+        DefaultTTL: 3600
+        MaxTTL: 86400
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: false    # video is already compressed
+          EnableAcceptEncodingBrotli: false
+          HeadersConfig:
+            HeaderBehavior: none
+          CookiesConfig:
+            CookieBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: all         # LL-HLS partial segments are addressed with query strings
+
+  # ---------------------------------------------------------------------------
+  # Signed URLs / cookies (optional): a key group with your public key. Your entitlement service
+  # signs playback URLs (or sets signed cookies) with the matching private key after checking the
+  # viewer paid / is in the right country; CloudFront rejects everything else with 403.
+  # ---------------------------------------------------------------------------
+  SigningPublicKey:
+    Type: AWS::CloudFront::PublicKey
+    Condition: HasSigningKey
+    Properties:
+      PublicKeyConfig:
+        Name: !Sub '${ProjectName}-${Environment}-playback-signing'
+        CallerReference: !Sub '${ProjectName}-${Environment}-playback-signing-v1'
+        Comment: Public half of the playback URL signing key pair
+        EncodedKey: !Ref SigningPublicKeyPem
+  SigningKeyGroup:
+    Type: AWS::CloudFront::KeyGroup
+    Condition: HasSigningKey
+    Properties:
+      KeyGroupConfig:
+        Name: !Sub '${ProjectName}-${Environment}-playback-signing'
+        Comment: Keys allowed to sign playback URLs and cookies
+        Items: [!Ref SigningPublicKey]
+
+  # ---------------------------------------------------------------------------
+  # Optional CloudFront-scope WAF (us-east-1 only). Rate limiting protects the origin from a
+  # misbehaving player or scraper; the IP reputation list drops known bad actors before caching.
+  # Count mode outside prod so a legitimate campus NAT never gets blocked during a rehearsal.
+  # ---------------------------------------------------------------------------
+  CloudFrontWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: IsUsEast1
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-live-acl'
+      Scope: CLOUDFRONT
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${ProjectName}-${Environment}-live-acl'
+      Rules:
+        - Name: RateLimitPerIp
+          Priority: 0
+          Action: !If [IsProd, { Block: {} }, { Count: {} }]
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref WafRateLimitPer5Minutes
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitPerIp
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: IpReputation
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The distribution. One origin (the channel group egress domain); paths are passed through
+  # unchanged, so a playback URL is the MediaPackage manifest URL with the host swapped.
+  # ---------------------------------------------------------------------------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${ProjectName}-${Environment} live video streaming'
+        Enabled: true
+        HttpVersion: http2and3      # HTTP/3 (QUIC) helps players on lossy mobile networks
+        IPV6Enabled: true
+        PriceClass: !Ref PriceClass
+        Aliases: !If [HasDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasDomain
+          - AcmCertificateArn: !Ref CloudFrontCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        WebACLId: !If [IsUsEast1, !GetAtt CloudFrontWebAcl.Arn, !Ref AWS::NoValue]
+        Origins:
+          - Id: mediapackage
+            DomainName:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpEgressDomain'
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30      # LL-HLS blocking playlist requests wait for the next part
+              OriginKeepaliveTimeout: 5
+            # Origin Shield adds a Regional caching layer between all edge locations and the origin:
+            # with a million viewers on 100+ edges, the origin sees one request per object instead
+            # of one per edge. Small per-request fee; enabled in prod only.
+            OriginShield: !If
+              - IsProd
+              - Enabled: true
+                OriginShieldRegion: !If [HasOriginShieldRegion, !Ref OriginShieldRegion, !Ref AWS::Region]
+              - Enabled: false
+        # Default behaviour = segments (everything that is not a manifest).
+        DefaultCacheBehavior:
+          TargetOriginId: mediapackage
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD, OPTIONS]
+          Compress: false
+          CachePolicyId: !Ref SegmentCachePolicy
+          # Managed CORS-With-Preflight: browsers' players (hls.js, dash.js, Shaka) load media
+          # cross-origin and need Access-Control-Allow-Origin on every response, OPTIONS included.
+          ResponseHeadersPolicyId: 5cc3b908-e619-4b99-88e5-2cf7f45965bd
+          TrustedKeyGroups: !If [HasSigningKey, [!Ref SigningKeyGroup], !Ref AWS::NoValue]
+        CacheBehaviors:
+          - PathPattern: '*.m3u8'
+            TargetOriginId: mediapackage
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD, OPTIONS]
+            Compress: true
+            CachePolicyId: !Ref ManifestCachePolicy
+            ResponseHeadersPolicyId: 5cc3b908-e619-4b99-88e5-2cf7f45965bd
+            TrustedKeyGroups: !If [HasSigningKey, [!Ref SigningKeyGroup], !Ref AWS::NoValue]
+          - PathPattern: '*.mpd'
+            TargetOriginId: mediapackage
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD, OPTIONS]
+            Compress: true
+            CachePolicyId: !Ref ManifestCachePolicy
+            ResponseHeadersPolicyId: 5cc3b908-e619-4b99-88e5-2cf7f45965bd
+            TrustedKeyGroups: !If [HasSigningKey, [!Ref SigningKeyGroup], !Ref AWS::NoValue]
+        # Error caching: CloudFront's default is 10 s. During a live event a 404 for a segment that
+        # is one second away from being published (or a 5xx from a switching pipeline) must not be
+        # cached for 10 s, or every viewer behind that edge stalls. One second is the minimum.
+        CustomErrorResponses:
+          - { ErrorCode: 400, ErrorCachingMinTTL: 1 }
+          - { ErrorCode: 403, ErrorCachingMinTTL: 1 }
+          - { ErrorCode: 404, ErrorCachingMinTTL: 1 }
+          - { ErrorCode: 500, ErrorCachingMinTTL: 1 }
+          - { ErrorCode: 502, ErrorCachingMinTTL: 1 }
+          - { ErrorCode: 503, ErrorCachingMinTTL: 1 }
+          - { ErrorCode: 504, ErrorCachingMinTTL: 1 }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 27-live-video-streaming }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Additional real-time metrics (cache hit rate, origin latency, error rates by status class).
+  # Billed like a handful of custom metrics; indispensable for a live event.
+  DistributionMonitoring:
+    Type: AWS::CloudFront::MonitoringSubscription
+    Properties:
+      DistributionId: !Ref Distribution
+      MonitoringSubscription:
+        RealtimeMetricsSubscriptionConfig:
+          RealtimeMetricsSubscriptionStatus: Enabled
+
+  # ---------------------------------------------------------------------------
+  # CloudFront standard logs (v2) to CloudWatch Logs (opt-in, us-east-1 only).
+  # ---------------------------------------------------------------------------
+  CloudFrontLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: AccessLogsEnabled
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/live-streaming/cloudfront'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  CloudFrontLogDeliverySource:
+    Type: AWS::Logs::DeliverySource
+    Condition: AccessLogsEnabled
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-live-cloudfront'
+      LogType: ACCESS_LOGS
+      ResourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+  CloudFrontLogDeliveryDestination:
+    Type: AWS::Logs::DeliveryDestination
+    Condition: AccessLogsEnabled
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-live-cloudfront-logs'
+      DestinationResourceArn: !GetAtt CloudFrontLogGroup.Arn
+      OutputFormat: json
+  CloudFrontLogDelivery:
+    Type: AWS::Logs::Delivery
+    Condition: AccessLogsEnabled
+    Properties:
+      DeliverySourceName: !Ref CloudFrontLogDeliverySource
+      DeliveryDestinationArn: !GetAtt CloudFrontLogDeliveryDestination.Arn
+
+  # ---------------------------------------------------------------------------
+  # DNS (optional). Z2FDTNDATAQYW2 is the fixed hosted zone id of every CloudFront distribution.
+  # ---------------------------------------------------------------------------
+  DnsRecordIpv4:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+  DnsRecordIpv6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+  # ---------------------------------------------------------------------------
+  # Playback URLs as SSM parameters: the player app, the runbook and the load test read them from
+  # one place (aws ssm get-parameter --name /<project>/<env>/live-streaming/hls-url). A playback
+  # URL is the MediaPackage manifest URL with the origin host replaced by the CDN host.
+  # ---------------------------------------------------------------------------
+  HlsPlaybackUrlParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/live-streaming/hls-url'
+      Type: String
+      Description: Standard-latency HLS playback URL (through CloudFront)
+      Value: !Sub
+        - 'https://${Host}/out/v1/${Group}/${Channel}/${Endpoint}/index.m3u8'
+        - Host: !If [HasDomain, !Ref DomainName, !GetAtt Distribution.DomainName]
+          Group:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+          Channel:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+          Endpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+  DelayedHlsPlaybackUrlParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/live-streaming/hls-delayed-url'
+      Type: String
+      Description: Time-delayed HLS playback URL (through CloudFront)
+      Value: !Sub
+        - 'https://${Host}/out/v1/${Group}/${Channel}/${Endpoint}/delayed.m3u8'
+        - Host: !If [HasDomain, !Ref DomainName, !GetAtt Distribution.DomainName]
+          Group:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+          Channel:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+          Endpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+  DashPlaybackUrlParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/live-streaming/dash-url'
+      Type: String
+      Description: Standard-latency DASH playback URL (through CloudFront)
+      Value: !Sub
+        - 'https://${Host}/out/v1/${Group}/${Channel}/${Endpoint}/index.mpd'
+        - Host: !If [HasDomain, !Ref DomainName, !GetAtt Distribution.DomainName]
+          Group:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+          Channel:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+          Endpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpStandardEndpointName'
+  LowLatencyHlsPlaybackUrlParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${ProjectName}/${Environment}/live-streaming/ll-hls-url'
+      Type: String
+      Description: Low-latency HLS playback URL (through CloudFront)
+      Value: !Sub
+        - 'https://${Host}/out/v1/${Group}/${Channel}/${Endpoint}/index.m3u8'
+        - Host: !If [HasDomain, !Ref DomainName, !GetAtt Distribution.DomainName]
+          Group:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelGroupName'
+          Channel:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpChannelName'
+          Endpoint:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-MpLowLatencyEndpointName'
+
+Outputs:
+  DistributionId:
+    Value: !Ref Distribution
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionId'
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DistributionDomainName'
+  PlaybackHost:
+    Description: Hostname viewers use (custom domain when configured)
+    Value: !If [HasDomain, !Ref DomainName, !GetAtt Distribution.DomainName]
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-PlaybackHost'
+  HlsPlaybackUrl:
+    Description: Standard-latency HLS (paste into Safari, VLC or hls.js)
+    Value: !GetAtt HlsPlaybackUrlParameter.Value
+  DelayedHlsPlaybackUrl:
+    Description: Time-delayed HLS manifest (broadcast delay feed)
+    Value: !GetAtt DelayedHlsPlaybackUrlParameter.Value
+  DashPlaybackUrl:
+    Description: Standard-latency DASH (dash.js, Shaka, Android ExoPlayer)
+    Value: !GetAtt DashPlaybackUrlParameter.Value
+  LowLatencyHlsPlaybackUrl:
+    Description: Low-latency HLS (players with LL-HLS support - Safari, hls.js, AVPlayer)
+    Value: !GetAtt LowLatencyHlsPlaybackUrlParameter.Value
+  SignedUrlsEnabled:
+    Value: !If [HasSigningKey, 'true', 'false']

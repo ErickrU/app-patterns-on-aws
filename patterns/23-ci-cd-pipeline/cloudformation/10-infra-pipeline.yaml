@@ -1,0 +1,461 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 23 CI/CD pipeline | Layer 10 - infrastructure pipeline.
+  CodePipeline V2 that takes a CloudFormation template of this repository from git to prod:
+  source from GitHub through CodeConnections with path-filtered triggers, a CodeBuild stage that
+  runs cfn-lint, cfn-guard security rules, template validation and unit tests (with test reports),
+  a dev deployment through a change set with automatic stage rollback and a smoke test, a manual
+  promotion gate, and a prod deployment where the change set is reviewed before it is executed.
+  Pipeline variables and a stage entry condition let one execution skip prod. EventBridge forwards
+  pipeline state changes to the notification topic.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Source }
+        Parameters: [RepositoryId, BranchName]
+      - Label: { default: Target (what the pipeline deploys) }
+        Parameters: [TargetPatternPath, TargetTemplateFile, TargetProjectName, DeployToProdDefault]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  RepositoryId:
+    Type: String
+    Default: example-org/app-patterns-on-aws
+    Description: Git repository as owner/name (a fork of this repository).
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  BranchName:
+    Type: String
+    Default: main
+    Description: Branch that triggers the pipeline (trunk-based development - one long-lived branch).
+  TargetPatternPath:
+    Type: String
+    Default: patterns/01-three-tier-web-app
+    Description: Directory (in the repository) of the pattern to lint and deploy. Pushes outside it do not trigger the pipeline.
+  TargetTemplateFile:
+    Type: String
+    Default: cloudformation/00-network.yaml
+    Description: Template inside TargetPatternPath deployed to dev and prod (the network layer of pattern 01 by default).
+  TargetProjectName:
+    Type: String
+    Default: pipeline-demo
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    Description: ProjectName parameter passed to the target template (must differ from this pattern's ProjectName to avoid export collisions).
+  DeployToProdDefault:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Default of the DeployToProd pipeline variable. false skips the prod stage (entry condition) unless
+      an execution is started with DeployToProd=true - handy while the pipeline itself is being tuned.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Log groups for the build projects (explicit: retention, encryption).
+  # ---------------------------------------------------------------------------
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/infra-build'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  SmokeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/ci-cd/infra-smoke'
+      RetentionInDays: !If [IsProd, 365, 30]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+
+  # ---------------------------------------------------------------------------
+  # Build project: static checks. Everything that can fail *before* touching an AWS account
+  # happens here: cfn-lint (schema, best practice), cfn-guard (the organisation's security rules
+  # as code), CloudFormation ValidateTemplate, unit tests. Results are published as CodeBuild test
+  # reports so a red build shows *which* rule failed on *which* template.
+  # ---------------------------------------------------------------------------
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-infra-build'
+      Description: cfn-lint, cfn-guard, validate-template and unit tests for the target pattern
+      ServiceRole:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BuildRoleArn'
+      EncryptionKey:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      TimeoutInMinutes: 20
+      QueuedTimeoutInMinutes: 30
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: ARM_CONTAINER   # Graviton build hosts: same tools, lower price per minute
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        EnvironmentVariables:
+          - { Name: TARGET_PATTERN_PATH, Value: !Ref TargetPatternPath }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+      Source:
+        Type: CODEPIPELINE
+        # Plain block scalar (no Fn::Sub) so shell ${VAR} syntax needs no escaping; values from
+        # the template arrive as environment variables.
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            install:
+              runtime-versions:
+                python: 3.12
+              commands:
+                - pip install --quiet "cfn-lint>=1.30"
+                - curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/aws-cloudformation/cloudformation-guard/main/install-guard.sh | sh
+                - export PATH="$PATH:$HOME/.guard/bin"
+            pre_build:
+              commands:
+                - mkdir -p reports
+                - |
+                  # Security rules as code (cfn-guard). A starter set mirroring docs/conventions.md 2.6;
+                  # organisations keep theirs in a shared repository and version them like any code.
+                  cat > guard-rules.guard <<'GUARD'
+                  let s3_buckets = Resources.*[ Type == 'AWS::S3::Bucket' ]
+                  rule s3_public_access_blocked when %s3_buckets !empty {
+                      %s3_buckets.Properties.PublicAccessBlockConfiguration.BlockPublicAcls == true
+                      %s3_buckets.Properties.PublicAccessBlockConfiguration.BlockPublicPolicy == true
+                      %s3_buckets.Properties.PublicAccessBlockConfiguration.IgnorePublicAcls == true
+                      %s3_buckets.Properties.PublicAccessBlockConfiguration.RestrictPublicBuckets == true
+                  }
+                  rule s3_encrypted when %s3_buckets !empty {
+                      %s3_buckets.Properties.BucketEncryption exists
+                  }
+                  let launch_templates = Resources.*[ Type == 'AWS::EC2::LaunchTemplate' ]
+                  rule ec2_imdsv2_required when %launch_templates !empty {
+                      %launch_templates.Properties.LaunchTemplateData.MetadataOptions.HttpTokens == 'required'
+                  }
+                  let databases = Resources.*[ Type == 'AWS::RDS::DBInstance' ]
+                  rule rds_private_and_encrypted when %databases !empty {
+                      %databases {
+                          Properties.PubliclyAccessible == false
+                          Properties.StorageEncrypted == true or Properties.SourceDBInstanceIdentifier exists
+                      }
+                  }
+                  let open_ingress = Resources.*[ Type == 'AWS::EC2::SecurityGroup' ].Properties.SecurityGroupIngress[ CidrIp == '0.0.0.0/0' ]
+                  rule no_admin_ports_from_internet when %open_ingress !empty {
+                      %open_ingress.FromPort != 22
+                      %open_ingress.FromPort != 3389
+                  }
+                  GUARD
+            build:
+              commands:
+                - TEMPLATES=$(ls "$TARGET_PATTERN_PATH"/cloudformation/*.yaml)
+                - echo "Templates:" $TEMPLATES
+                # 1. cfn-lint: JUnit report for the console, then a human-readable run that fails the build.
+                - cfn-lint --config-file .cfnlintrc.yaml --format junit --output-file reports/cfn-lint.xml $TEMPLATES || true
+                - cfn-lint --config-file .cfnlintrc.yaml $TEMPLATES
+                # 2. cfn-guard: every template must pass every rule that applies to it.
+                - for t in $TEMPLATES; do echo "== guard $t"; cfn-guard validate --rules guard-rules.guard --data "$t" --show-summary fail; done
+                # 3. The service's own validation (syntax, intrinsic functions, size). Templates above 51,200
+                #    bytes must be validated from S3; the deploy stage does that implicitly.
+                - for t in $TEMPLATES; do if [ "$(wc -c < "$t")" -lt 51200 ]; then aws cloudformation validate-template --template-body "file://$t" > /dev/null && echo "validated $t"; else echo "skip validate-template (size) $t"; fi; done
+                # 4. Unit tests placeholder: pytest if the repository has a tests/ directory.
+                - if [ -d tests ]; then pip install --quiet pytest && pytest -q --junitxml=reports/pytest.xml tests; else echo "no tests/ directory - add unit tests for custom resources, Lambda code and template logic here"; fi
+          reports:
+            cfn-lint:
+              files: [reports/cfn-lint.xml]
+              file-format: JUNITXML
+          artifacts:
+            files:
+              - reports/**/*
+              - guard-rules.guard
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Smoke test: reads the dev stack outputs the previous action wrote, checks the stack status,
+  # calls a *Url output if there is one, and verifies the VPC exists otherwise. Replace with the
+  # integration tests of your application (the outputs file is how they find their endpoints).
+  SmokeTestProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-infra-smoke'
+      Description: Post-deployment smoke test against the dev target stack
+      ServiceRole:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-BuildRoleArn'
+      EncryptionKey:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      TimeoutInMinutes: 10
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        EnvironmentVariables:
+          - { Name: TARGET_STACK_NAME, Value: !Sub '${ProjectName}-${TargetProjectName}-dev' }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref SmokeLogGroup
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - echo "Outputs of $TARGET_STACK_NAME:" && cat outputs.json
+                - |
+                  set -euo pipefail
+                  STATUS=$(aws cloudformation describe-stacks --stack-name "$TARGET_STACK_NAME" --query 'Stacks[0].StackStatus' --output text)
+                  echo "stack status: $STATUS"
+                  case "$STATUS" in CREATE_COMPLETE|UPDATE_COMPLETE) ;; *) echo "unexpected stack status"; exit 1;; esac
+                  URL=$(python3 -c 'import json; d=json.load(open("outputs.json")); print(next((v for k, v in d.items() if k.lower().endswith("url")), ""))')
+                  if [ -n "$URL" ]; then
+                    for i in 1 2 3 4 5; do curl -sSf -o /dev/null -w "GET $URL -> %{http_code} in %{time_total}s\n" "$URL" && break || { echo "attempt $i failed"; sleep 15; }; done
+                  fi
+                  VPC=$(python3 -c 'import json; d=json.load(open("outputs.json")); print(d.get("VpcId", ""))')
+                  if [ -n "$VPC" ]; then aws ec2 describe-vpcs --vpc-ids "$VPC" --query 'Vpcs[0].State' --output text | grep -q available && echo "VPC $VPC is available"; fi
+                  if [ -z "$URL$VPC" ]; then echo "no *Url or VpcId output to test; stack status check only"; fi
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+
+  # ---------------------------------------------------------------------------
+  # The pipeline. V2 (pipeline-type V2) is required for triggers with filters, variables and
+  # stage-level conditions / rollback. SUPERSEDED execution mode: a newer commit replaces an
+  # execution waiting at a gate, which is what you want for infrastructure (QUEUED for releases
+  # that must all be applied in order, PARALLEL for independent feature branches).
+  # ---------------------------------------------------------------------------
+  InfraPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-infra'
+      PipelineType: V2
+      ExecutionMode: SUPERSEDED
+      RestartExecutionOnUpdate: false
+      RoleArn:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PipelineRoleArn'
+      ArtifactStore:
+        Type: S3
+        Location:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ArtifactBucketName'
+        EncryptionKey:
+          Type: KMS
+          Id:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      # Pipeline variables: set per execution (console, CLI --variables) with a default.
+      Variables:
+        - Name: DeployToProd
+          DefaultValue: !Ref DeployToProdDefault
+          Description: Set to false to stop after the dev deployment and smoke test
+      # Triggers with filters: only pushes to the branch that touch the target pattern start an
+      # execution. DetectChanges on the source action is false because the trigger owns detection.
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: GitHub
+            Push:
+              - Branches:
+                  Includes: [!Ref BranchName]
+                FilePaths:
+                  Includes:
+                    - !Sub '${TargetPatternPath}/**'
+                    - .cfnlintrc.yaml
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId: { Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1' }
+              Configuration:
+                ConnectionArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-SourceConnectionArn'
+                FullRepositoryId: !Ref RepositoryId
+                BranchName: !Ref BranchName
+                OutputArtifactFormat: CODE_ZIP
+                DetectChanges: 'false'
+              OutputArtifacts: [{ Name: Source }]
+              Namespace: SourceVariables   # exposes #{SourceVariables.CommitId}, BranchName, AuthorDate...
+
+        - Name: Build
+          Actions:
+            - Name: LintScanValidateTest
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1' }
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts: [{ Name: Source }]
+              OutputArtifacts: [{ Name: BuildReports }]
+              RunOrder: 1
+
+        # Dev: change set, execute, smoke test. If any action fails, the stage rolls the stack back
+        # to the state of the last successful execution of this stage (V2 stage-level rollback).
+        - Name: DeployDev
+          OnFailure:
+            Result: ROLLBACK
+          Actions:
+            - Name: CreateChangeSet
+              RunOrder: 1
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1' }
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Sub '${ProjectName}-${TargetProjectName}-dev'
+                ChangeSetName: pipeline-changes
+                TemplatePath: !Sub 'Source::${TargetPatternPath}/${TargetTemplateFile}'
+                Capabilities: CAPABILITY_IAM,CAPABILITY_NAMED_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CfnDeploymentRoleArn'
+                ParameterOverrides: !Sub '{"ProjectName": "${TargetProjectName}", "Environment": "dev"}'
+              InputArtifacts: [{ Name: Source }]
+            - Name: ExecuteChangeSet
+              RunOrder: 2
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1' }
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Sub '${ProjectName}-${TargetProjectName}-dev'
+                ChangeSetName: pipeline-changes
+                OutputFileName: outputs.json   # stack outputs as JSON for the next action
+              OutputArtifacts: [{ Name: DevOutputs }]
+              Namespace: DevStack
+            - Name: SmokeTest
+              RunOrder: 3
+              ActionTypeId: { Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1' }
+              Configuration:
+                ProjectName: !Ref SmokeTestProject
+              InputArtifacts: [{ Name: DevOutputs }]
+
+        # Gate: a human decides that dev looked right. The notification carries the commit.
+        - Name: PromoteToProd
+          Actions:
+            - Name: Approve
+              ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: '1' }
+              Configuration:
+                NotificationArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+                CustomData: !Sub 'Promote commit #{SourceVariables.CommitId} (${TargetPatternPath}) to prod? Dev smoke test passed.'
+                ExternalEntityLink: !Sub 'https://github.com/${RepositoryId}/commit/#{SourceVariables.CommitId}'
+              TimeoutInMinutes: 10080   # a week; older approvals expire and the execution fails
+
+        # Prod: the change set is created first and reviewed (the reviewer sees exactly which
+        # resources will be added, modified or replaced), then executed. Skipped entirely when the
+        # DeployToProd variable is false (entry condition).
+        - Name: DeployProd
+          BeforeEntry:
+            Conditions:
+              - Result: SKIP
+                Rules:
+                  - Name: DeployToProdIsTrue
+                    RuleTypeId: { Category: Rule, Owner: AWS, Provider: VariableCheck, Version: '1' }
+                    Configuration:
+                      Variable: '#{variables.DeployToProd}'
+                      Value: 'true'
+                      Operator: EQ
+          OnFailure:
+            Result: ROLLBACK
+          Actions:
+            - Name: CreateChangeSet
+              RunOrder: 1
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1' }
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Sub '${ProjectName}-${TargetProjectName}-prod'
+                ChangeSetName: pipeline-changes
+                TemplatePath: !Sub 'Source::${TargetPatternPath}/${TargetTemplateFile}'
+                Capabilities: CAPABILITY_IAM,CAPABILITY_NAMED_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-CfnDeploymentRoleArn'
+                ParameterOverrides: !Sub '{"ProjectName": "${TargetProjectName}", "Environment": "prod"}'
+              InputArtifacts: [{ Name: Source }]
+            - Name: ReviewChangeSet
+              RunOrder: 2
+              ActionTypeId: { Category: Approval, Owner: AWS, Provider: Manual, Version: '1' }
+              Configuration:
+                NotificationArn:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+                CustomData: !Sub 'Review change set pipeline-changes on stack ${ProjectName}-${TargetProjectName}-prod (look for Replacement=True) and approve to execute.'
+                ExternalEntityLink: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudformation/home?region=${AWS::Region}#/stacks?filteringText=${ProjectName}-${TargetProjectName}-prod'
+              TimeoutInMinutes: 1440
+            - Name: ExecuteChangeSet
+              RunOrder: 3
+              ActionTypeId: { Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1' }
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Sub '${ProjectName}-${TargetProjectName}-prod'
+                ChangeSetName: pipeline-changes
+                OutputFileName: outputs.json
+              OutputArtifacts: [{ Name: ProdOutputs }]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 23-ci-cd-pipeline }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # Pipeline execution state changes -> notification topic (all pipelines of this project, so the
+  # application pipelines of layers 20 and 30 are covered too). Manual approvals notify through
+  # the action itself.
+  # ---------------------------------------------------------------------------
+  PipelineStateRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-pipeline-state'
+      Description: CodePipeline execution started, succeeded, failed or stopped
+      State: ENABLED
+      EventPattern:
+        source: [aws.codepipeline]
+        detail-type: [CodePipeline Pipeline Execution State Change]
+        detail:
+          pipeline:
+            - prefix: !Sub '${ProjectName}-${Environment}-'
+          state: [STARTED, SUCCEEDED, FAILED, STOPPED]
+      Targets:
+        - Id: notification-topic
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              pipeline: $.detail.pipeline
+              state: $.detail.state
+              execution: $.detail.execution-id
+              region: $.region
+            InputTemplate: '"Pipeline <pipeline> is <state> (execution <execution>). Console: https://<region>.console.aws.amazon.com/codesuite/codepipeline/pipelines/<pipeline>/executions/<execution>"'
+
+Outputs:
+  PipelineName:
+    Value: !Ref InfraPipeline
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InfraPipelineName'
+  PipelineConsoleUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${InfraPipeline}/view'
+  BuildProjectName:
+    Value: !Ref BuildProject
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InfraBuildProjectName'
+  SmokeTestProjectName:
+    Value: !Ref SmokeTestProject
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-InfraSmokeProjectName'
+  TargetDevStackName:
+    Value: !Sub '${ProjectName}-${TargetProjectName}-dev'
+  TargetProdStackName:
+    Value: !Sub '${ProjectName}-${TargetProjectName}-prod'

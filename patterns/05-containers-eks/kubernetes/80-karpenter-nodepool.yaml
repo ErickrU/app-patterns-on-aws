@@ -1,0 +1,73 @@
+# app-patterns-on-aws | 05 Containers on EKS | Karpenter NodePool and EC2NodeClass (apply after
+# installing Karpenter with Helm, see helm-values.md).
+#
+# EC2NodeClass: *how* nodes are built. Subnets and the cluster security group are discovered by the
+# karpenter.sh/discovery tag (subnets are tagged by layer 00; tag the cluster security group once, see
+# the README). AL2023 arm64, IMDSv2, encrypted gp3 root volume with the pattern's key.
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: default
+spec:
+  amiSelectorTerms:
+    - alias: al2023@latest          # pin to a version (al2023@v20250101) in prod and roll deliberately
+  role: REPLACE-WITH-NodeRoleName-OUTPUT          # e.g. app-patterns-dev-eks-node (layer 20 output)
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: REPLACE-WITH-CLUSTER-NAME   # e.g. app-patterns-dev
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: REPLACE-WITH-CLUSTER-NAME
+  metadataOptions:
+    httpEndpoint: enabled
+    httpTokens: required
+    httpPutResponseHopLimit: 2
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 50Gi
+        volumeType: gp3
+        encrypted: true          # AWS-managed EBS key; add kmsKeyID once the key policy trusts the Karpenter controller role
+        deleteOnTermination: true
+  tags:
+    Project: app-patterns
+    Pattern: 05-containers-eks
+    ManagedBy: karpenter
+---
+# NodePool: *which* nodes may be launched and when they are removed. Graviton, on-demand and Spot,
+# current-generation general purpose / compute / memory families, sizes 2-16 vCPU. Consolidation
+# replaces under-used nodes with cheaper ones and removes empty ones within a minute. Nodes expire
+# after 30 days so AMI updates roll through automatically (PDBs keep the apps up).
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: default
+spec:
+  template:
+    metadata:
+      labels:
+        role: workers
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      expireAfter: 720h
+      requirements:
+        - { key: kubernetes.io/arch, operator: In, values: [arm64] }
+        - { key: kubernetes.io/os, operator: In, values: [linux] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand, spot] }
+        - { key: karpenter.k8s.aws/instance-category, operator: In, values: [c, m, r] }
+        - { key: karpenter.k8s.aws/instance-generation, operator: Gt, values: ["6"] }
+        - { key: karpenter.k8s.aws/instance-cpu, operator: In, values: ["2", "4", "8", "16"] }
+  limits:
+    cpu: "200"               # hard ceiling for the whole pool: 200 vCPU
+    memory: 800Gi
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+    budgets:
+      - nodes: 10%           # disrupt at most 10% of nodes at a time
+      - nodes: "0"           # ...and never during business hours on weekdays (UTC)
+        schedule: "0 9 * * mon-fri"
+        duration: 8h

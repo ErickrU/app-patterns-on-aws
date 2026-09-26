@@ -1,0 +1,5 @@
+[
+  { "ParameterKey": "ProvisionedShardCount", "ParameterValue": "4" },
+  { "ParameterKey": "RetentionHoursProd", "ParameterValue": "168" },
+  { "ParameterKey": "AlarmEmail", "ParameterValue": "oncall@example.com" }
+]

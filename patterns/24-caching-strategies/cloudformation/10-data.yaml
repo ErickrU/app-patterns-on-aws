@@ -1,0 +1,508 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Required to use Fn::If inside DeletionPolicy / UpdateReplacePolicy (retain/snapshot in prod, delete in dev).
+Transform: AWS::LanguageExtensions
+Description: >-
+  app-patterns-on-aws | 24 Caching strategies | Layer 10 - data and database-side caches.
+  DynamoDB table (system of record for the demo API, streams enabled for event-driven invalidation)
+  fronted by a DynamoDB Accelerator (DAX) cluster (read-through / write-through cache), and
+  Amazon RDS for MySQL (Multi-AZ in prod, password managed by Secrets Manager) fronted by
+  RDS Proxy (connection pooling, IAM authentication, fast failover).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: DAX (DynamoDB cache) }
+        Parameters: [DaxNodeTypeDev, DaxNodeTypeProd, DaxItemTtlSeconds, DaxQueryTtlSeconds]
+      - Label: { default: Relational database }
+        Parameters: [DbName, DbEngineVersion, DbInstanceClassDev, DbInstanceClassProd, DbAllocatedStorageGb]
+      - Label: { default: RDS Proxy }
+        Parameters: [ProxyIamAuth, ProxyMaxConnectionsPercent, ProxyMaxIdleConnectionsPercent, ProxyBorrowTimeoutSeconds]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  DaxNodeTypeDev:
+    Type: String
+    Default: dax.t3.small
+    Description: DAX node type for dev/staging (single node, ~USD 30/month).
+  DaxNodeTypeProd:
+    Type: String
+    Default: dax.r5.large
+    Description: DAX node type for prod (memory optimised; three nodes across AZs).
+  DaxItemTtlSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 1
+    MaxValue: 86400
+    Description: >-
+      How long DAX keeps an item in its item cache (GetItem/BatchGetItem). Writes through DAX update
+      the item cache immediately; writes that bypass DAX are only seen after this TTL.
+  DaxQueryTtlSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 1
+    MaxValue: 86400
+    Description: How long DAX keeps Query/Scan result sets. The query cache is never updated by writes, only expired.
+  DbName:
+    Type: String
+    Default: appdb
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,63}$'
+    Description: Initial database (schema) name.
+  DbEngineVersion:
+    Type: String
+    Default: '8.0'
+    Description: MySQL major version. RDS picks the latest minor version and auto-upgrades minors.
+  DbInstanceClassDev:
+    Type: String
+    Default: db.t4g.micro
+    Description: Instance class for dev/staging (burstable Graviton, free-tier eligible).
+  DbInstanceClassProd:
+    Type: String
+    Default: db.m7g.large
+    Description: Instance class for prod (general purpose Graviton).
+  DbAllocatedStorageGb:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 65536
+    Description: Initial storage in GiB. Storage autoscaling can grow it up to 5x.
+  ProxyIamAuth:
+    Type: String
+    Default: REQUIRED
+    AllowedValues: [REQUIRED, DISABLED]
+    Description: >-
+      REQUIRED: applications authenticate to the proxy with short-lived IAM tokens (rds-db:connect),
+      no database password in the application at all. DISABLED: applications send the MySQL
+      password from Secrets Manager; the proxy still uses the secret to reach the database.
+  ProxyMaxConnectionsPercent:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    MaxValue: 100
+    Description: >-
+      Share of the database's max_connections the proxy may open. Leave headroom (10%) for
+      administrators, migrations and monitoring tools connecting directly.
+  ProxyMaxIdleConnectionsPercent:
+    Type: Number
+    Default: 50
+    MinValue: 0
+    MaxValue: 100
+    Description: >-
+      Idle connections the proxy keeps open, as a share of max_connections. Higher = faster borrow
+      after a lull, lower = less memory used on the database. Must be <= ProxyMaxConnectionsPercent.
+  ProxyBorrowTimeoutSeconds:
+    Type: Number
+    Default: 120
+    MinValue: 0
+    MaxValue: 3600
+    Description: >-
+      How long a client request waits for a pooled connection when all are busy before the proxy
+      returns an error. Queueing here is what absorbs a connection storm instead of the database.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # DynamoDB: the system of record for the demo API. On-demand capacity (pay per request), CMK
+  # encryption, point-in-time recovery in prod, and a stream so layer 20 can invalidate cache
+  # entries whenever an item changes, no matter who changed it.
+  # ---------------------------------------------------------------------------
+  ItemsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      TableName: !Sub '${ProjectName}-${Environment}-items'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]
+      DeletionProtectionEnabled: !If [IsProd, true, false]
+      # NEW_AND_OLD_IMAGES: the invalidator only needs the key, but old/new images let you decide
+      # whether a change is relevant (for example ignore updates to a "lastViewed" attribute).
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # DAX: an in-memory, write-through cache that speaks the DynamoDB API. The application swaps the
+  # DynamoDB client for the DAX client and nothing else changes:
+  #   * GetItem/BatchGetItem  -> item cache, populated on miss (read-through), updated on writes
+  #                              that go through DAX (write-through)
+  #   * Query/Scan            -> query cache, keyed by the full request, expired by TTL only
+  #   * PutItem/UpdateItem/DeleteItem -> written to DynamoDB first, then the item cache is updated
+  # Microsecond reads and, above all, no per-key code in the application: DAX is the right tool
+  # when the read pattern is "the same DynamoDB keys, very often".
+  # ---------------------------------------------------------------------------
+  DaxServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-dax-service'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: dax.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        # DAX performs the DynamoDB calls on behalf of the application, so the *cluster* needs the
+        # table permissions. Scoped to the one table this pattern caches.
+        - PolicyName: dynamodb-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: TableAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeTable
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                Resource:
+                  - !GetAtt ItemsTable.Arn
+                  - !Sub '${ItemsTable.Arn}/index/*'
+              # The table is encrypted with the pattern's CMK; DAX reads/writes it through DynamoDB.
+              - Sid: UseKeyViaDynamoDb
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DaxSubnetGroup:
+    Type: AWS::DAX::SubnetGroup
+    Properties:
+      SubnetGroupName: !Sub '${ProjectName}-${Environment}-dax-subnets'
+      Description: Isolated data subnets for the DAX cluster
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+
+  DaxParameterGroup:
+    Type: AWS::DAX::ParameterGroup
+    Properties:
+      ParameterGroupName: !Sub '${ProjectName}-${Environment}-dax-params'
+      Description: Item and query cache TTLs
+      ParameterNameValues:
+        # Values are milliseconds. A 5-minute item TTL bounds staleness for writes that bypass DAX
+        # (console edits, batch imports); a shorter query TTL because result sets go stale on any
+        # write to the underlying items.
+        record-ttl-millis: !Sub '${DaxItemTtlSeconds}000'
+        query-ttl-millis: !Sub '${DaxQueryTtlSeconds}000'
+
+  DaxCluster:
+    Type: AWS::DAX::Cluster
+    Properties:
+      # No ClusterName: DAX cluster names are limited to 20 characters, which the
+      # "<project>-<environment>" prefix alone can exceed. CloudFormation generates one; the
+      # DaxClusterName output/export carries it to layer 40.
+      Description: !Sub '${ProjectName}-${Environment} DynamoDB read/write-through cache'
+      NodeType: !If [IsProd, !Ref DaxNodeTypeProd, !Ref DaxNodeTypeDev]
+      # prod: 3 nodes (one primary + two read replicas) spread over the subnet group's AZs; losing
+      # a node or an AZ keeps the cache serving. dev: 1 node (a DAX outage is a slower DynamoDB call).
+      ReplicationFactor: !If [IsProd, 3, 1]
+      IAMRoleARN: !GetAtt DaxServiceRole.Arn
+      SubnetGroupName: !Ref DaxSubnetGroup
+      ParameterGroupName: !Ref DaxParameterGroup
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DaxSecurityGroupId'
+      # Encryption at rest (AWS-owned key: DAX does not support CMKs) and in transit (TLS endpoint
+      # on port 9111; clients use the daxs:// scheme).
+      SSESpecification: { SSEEnabled: true }
+      ClusterEndpointEncryptionType: TLS
+      PreferredMaintenanceWindow: sun:05:00-sun:06:00
+      NotificationTopicARN:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        Pattern: 24-caching-strategies
+        ManagedBy: cloudformation
+
+  # ---------------------------------------------------------------------------
+  # Relational database: Amazon RDS for MySQL. Small and single-AZ in dev, Multi-AZ in prod.
+  # Nothing connects to it directly except RDS Proxy (see the data security group in layer 00).
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub '${ProjectName}-${Environment}-db-subnets'
+      DBSubnetGroupDescription: Isolated data subnets for RDS
+      SubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub '${ProjectName}-${Environment}-mysql8'
+      Description: MySQL 8 tuning for an application behind RDS Proxy
+      Family: mysql8.0
+      Parameters:
+        slow_query_log: '1'
+        long_query_time: '1'
+        log_output: FILE
+        # TLS from the proxy to the database (the proxy also requires TLS from clients).
+        require_secure_transport: '1'
+        # The proxy's MaxConnectionsPercent is a share of THIS value. Keep it modest on small
+        # instances: every idle connection costs the database memory.
+        max_connections: !If [IsProd, '2000', '100']
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  DbMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: monitoring.rds.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole'
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: !If [IsProd, Snapshot, Delete]
+    UpdateReplacePolicy: !If [IsProd, Snapshot, Delete]
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-${Environment}-mysql'
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !If [IsProd, !Ref DbInstanceClassProd, !Ref DbInstanceClassDev]
+      DBName: !Ref DbName
+      # RDS creates and rotates the admin password in Secrets Manager; the proxy reads the same
+      # secret. No password ever passes through a template or a parameter file.
+      MasterUsername: dbadmin
+      ManageMasterUserPassword: true
+      MasterUserSecret:
+        KmsKeyId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      StorageType: gp3
+      AllocatedStorage: !Ref DbAllocatedStorageGb
+      MaxAllocatedStorage: !If [IsProd, 1000, 100]
+      StorageEncrypted: true
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+      MultiAZ: !If [IsProd, true, false]
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DataSecurityGroupId'
+      PubliclyAccessible: false
+      DBParameterGroupName: !Ref DbParameterGroup
+      BackupRetentionPeriod: !If [IsProd, 35, 7]
+      PreferredBackupWindow: 03:00-04:00
+      PreferredMaintenanceWindow: sun:04:30-sun:05:30
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: !If [IsProd, false, true]
+      DeletionProtection: !If [IsProd, true, false]
+      AutoMinorVersionUpgrade: true
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      EnablePerformanceInsights: !If [IsProd, true, false]
+      PerformanceInsightsRetentionPeriod: !If [IsProd, 7, !Ref AWS::NoValue]
+      PerformanceInsightsKMSKeyId: !If
+        - IsProd
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+        - !Ref AWS::NoValue
+      EnableCloudwatchLogsExports: [error, slowquery]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # ---------------------------------------------------------------------------
+  # RDS Proxy: a connection pool that lives outside the application.
+  #   * Hundreds of Lambda environments (or app servers) open cheap connections to the proxy; the
+  #     proxy multiplexes them over a bounded pool of real database connections.
+  #   * On Multi-AZ failover the proxy keeps client connections open and reconnects to the new
+  #     primary itself, cutting the application-visible outage from 60-120 s to a few seconds.
+  #   * IAM authentication: clients present a 15-minute SigV4 token instead of a password; the
+  #     proxy holds the real credentials (from Secrets Manager) and the database never sees the client.
+  # ---------------------------------------------------------------------------
+  ProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-rds-proxy'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: rds.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: read-database-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt Database.MasterUserSecret.SecretArn
+              - Sid: DecryptSecret
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+                Condition:
+                  StringEquals:
+                    'kms:ViaService': !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  Proxy:
+    Type: AWS::RDS::DBProxy
+    Properties:
+      DBProxyName: !Sub '${ProjectName}-${Environment}-proxy'
+      EngineFamily: MYSQL
+      Auth:
+        # One entry per database user the proxy may connect as. Here the RDS-managed admin secret;
+        # a real application adds a least-privilege application user and its own secret.
+        - AuthScheme: SECRETS
+          SecretArn: !GetAtt Database.MasterUserSecret.SecretArn
+          IAMAuth: !Ref ProxyIamAuth
+          Description: Admin user managed by RDS
+      RoleArn: !GetAtt ProxyRole.Arn
+      VpcSubnetIds:
+        Fn::Split:
+          - ','
+          - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-PrivateDataSubnetIds'
+      VpcSecurityGroupIds:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ProxySecurityGroupId'
+      RequireTLS: true        # mandatory with IAM authentication, and the right default anyway
+      # Client connections idle longer than this are closed by the proxy (they hold no database
+      # connection while idle, so this is about tidiness, not capacity). 30 minutes.
+      IdleClientTimeout: 1800
+      DebugLogging: false     # true logs every SQL statement to CloudWatch Logs; only for troubleshooting
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 24-caching-strategies }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  ProxyTargetGroup:
+    Type: AWS::RDS::DBProxyTargetGroup
+    Properties:
+      DBProxyName: !Ref Proxy
+      TargetGroupName: default    # the only value RDS Proxy accepts today
+      DBInstanceIdentifiers: [!Ref Database]
+      ConnectionPoolConfigurationInfo:
+        # Pool = MaxConnectionsPercent x max_connections of the database (100 in dev -> 90 pooled
+        # connections shared by every Lambda environment; 2000 in prod -> 1800).
+        MaxConnectionsPercent: !Ref ProxyMaxConnectionsPercent
+        MaxIdleConnectionsPercent: !Ref ProxyMaxIdleConnectionsPercent
+        # When the pool is exhausted, requests queue for up to this long instead of failing
+        # immediately: this is the connection-storm shock absorber.
+        ConnectionBorrowTimeout: !Ref ProxyBorrowTimeoutSeconds
+        # Pinning: when a session changes state (SET variables, temp tables, prepared statements,
+        # LOCK TABLES...) the proxy can no longer share its database connection and "pins" the
+        # client to it until disconnect. Pinned sessions defeat multiplexing. This filter tells the
+        # proxy that SET <variable> statements are safe to ignore for pinning purposes (only do this
+        # when your application sets variables to the same values on every connection).
+        SessionPinningFilters: [EXCLUDE_VARIABLE_SETS]
+
+Outputs:
+  TableName:
+    Value: !Ref ItemsTable
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableName'
+  TableArn:
+    Value: !GetAtt ItemsTable.Arn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableArn'
+  TableStreamArn:
+    Description: DynamoDB stream consumed by the cache invalidator in layer 20
+    Value: !GetAtt ItemsTable.StreamArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-TableStreamArn'
+  DaxClusterName:
+    Description: Generated DAX cluster name (CloudWatch dimension ClusterId)
+    Value: !Ref DaxCluster
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DaxClusterName'
+  DaxEndpointUrl:
+    Description: Cluster discovery endpoint (daxs://host:9111) for the DAX client
+    Value: !GetAtt DaxCluster.ClusterDiscoveryEndpointURL
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DaxEndpointUrl'
+  DbInstanceIdentifier:
+    Value: !Ref Database
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbInstanceIdentifier'
+  DbEndpoint:
+    Description: Direct endpoint of the MySQL instance (reachable from the proxy only)
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbEndpoint'
+  DbPort:
+    Value: !GetAtt Database.Endpoint.Port
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbPort'
+  DbName:
+    Value: !Ref DbName
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbName'
+  DbSecretArn:
+    Description: Secrets Manager secret (managed by RDS) with username/password, read by the proxy
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DbSecretArn'
+  ProxyName:
+    Value: !Ref Proxy
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProxyName'
+  ProxyEndpoint:
+    Description: Applications connect here (port 3306) instead of the database endpoint
+    Value: !GetAtt Proxy.Endpoint
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProxyEndpoint'
+  ProxyArn:
+    Value: !GetAtt Proxy.DBProxyArn
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProxyArn'

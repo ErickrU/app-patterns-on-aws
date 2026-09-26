@@ -1,0 +1,520 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 28 Generative AI with RAG on Amazon Bedrock | Layer 30 - observability.
+  CloudWatch alarms for the model (throttles, client/server errors, p99 latency), a daily token
+  spend alarm computed from InputTokenCount/OutputTokenCount and per-1k-token prices, guardrail
+  intervention spikes, Lambda and API errors, knowledge base ingestion failures (from the log metric
+  filters of layer 10) and the ingestion dead-letter queue; a composite RAG-UNHEALTHY alarm; the log
+  group and IAM role for Bedrock model invocation logging (enabled with one CLI call, see outputs);
+  and a dashboard with tokens, estimated cost, latency, guardrail activity and ingestion health.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Cost }
+        Parameters: [InputPricePer1kTokensUsd, OutputPricePer1kTokensUsd, DailyBudgetUsd]
+      - Label: { default: Thresholds }
+        Parameters: [LatencyP99ThresholdMs, GuardrailInterventionsPerHourThreshold]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  InputPricePer1kTokensUsd:
+    Type: Number
+    Default: 0.001
+    Description: Price of 1,000 input tokens for the generation model (Claude Haiku 4.5 ≈ 0.001). Update when you change models.
+  OutputPricePer1kTokensUsd:
+    Type: Number
+    Default: 0.005
+    Description: Price of 1,000 output tokens for the generation model (Claude Haiku 4.5 ≈ 0.005).
+  DailyBudgetUsd:
+    Type: Number
+    Default: 25
+    Description: Estimated generation spend per day above which the budget alarm fires (dev default; prod parameter file raises it).
+  LatencyP99ThresholdMs:
+    Type: Number
+    Default: 15000
+    Description: p99 model invocation latency (ms). RAG answers of 500 tokens usually complete in 3-8 s.
+  GuardrailInterventionsPerHourThreshold:
+    Type: Number
+    Default: 50
+    Description: Guardrail interventions per hour above which someone is probing the assistant (or a policy is too strict).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Model invocation logging (account-level setting, one per Region). CloudFormation has no
+  # resource type for it, so this layer provides the encrypted log group and the role Bedrock
+  # assumes, and the EnableModelInvocationLoggingCommand output enables it. Logs contain the
+  # full prompt and completion: treat the group as sensitive (KMS, short retention, tight access).
+  # ---------------------------------------------------------------------------
+  ModelInvocationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/${Environment}/genai-rag/model-invocations'
+      RetentionInDays: !If [IsProd, 90, 14]
+      KmsKeyId:
+        Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KmsKeyArn'
+  ModelInvocationLoggingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-bedrock-invocation-logs'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:*'
+      Policies:
+        - PolicyName: write-invocation-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                # Bedrock writes one fixed stream name; the log group ARN ends in :* so the ARN is built by hand.
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ModelInvocationLogGroup}:log-stream:aws/bedrock/modelinvocations'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Model alarms (AWS/Bedrock, dimension ModelId = the identifier the API layer invokes).
+  # ---------------------------------------------------------------------------
+  BedrockThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bedrock-throttles'
+      AlarmDescription: Bedrock is throttling invocations - the account's requests/tokens-per-minute quota for this model is exhausted. Lower API throttling, request a quota increase, or move to provisioned throughput.
+      Namespace: AWS/Bedrock
+      MetricName: InvocationThrottles
+      Dimensions:
+        - Name: ModelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  BedrockClientErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bedrock-client-errors'
+      AlarmDescription: Invocations rejected by Bedrock (validation, access denied, model not enabled, context window exceeded). Check the ask function logs.
+      Namespace: AWS/Bedrock
+      MetricName: InvocationClientErrors
+      Dimensions:
+        - Name: ModelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  BedrockServerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bedrock-server-errors'
+      AlarmDescription: Bedrock returned 5xx for this model. Retries with backoff are built into the SDK; sustained errors mean a service event - check the AWS Health Dashboard.
+      Namespace: AWS/Bedrock
+      MetricName: InvocationServerErrors
+      Dimensions:
+        - Name: ModelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  BedrockLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bedrock-latency-p99'
+      AlarmDescription: p99 model latency above the threshold - long prompts (too many chunks), long answers (MaxOutputTokens) or a slow model. Users are waiting.
+      Namespace: AWS/Bedrock
+      MetricName: InvocationLatency
+      Dimensions:
+        - Name: ModelId
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+      ExtendedStatistic: p99
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: !Ref LatencyP99ThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Token spend: cost = input_tokens/1000 x input_price + output_tokens/1000 x output_price,
+  # summed over one day. One-day periods are the coarsest CloudWatch alarms allow, which is
+  # exactly the granularity of a daily budget. Embedding tokens (ingestion) are not included:
+  # they are a one-off per document and two orders of magnitude cheaper.
+  # ---------------------------------------------------------------------------
+  DailySpendAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-bedrock-daily-spend'
+      AlarmDescription: !Sub 'Estimated generation model spend for the day exceeds USD ${DailyBudgetUsd}. Check for a runaway client (WAF sampled requests), oversized prompts (NumberOfRetrievedChunks) or a price change.'
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref DailyBudgetUsd
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: input_tokens
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Bedrock
+              MetricName: InputTokenCount
+              Dimensions:
+                - Name: ModelId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+            Period: 86400
+            Stat: Sum
+        - Id: output_tokens
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Bedrock
+              MetricName: OutputTokenCount
+              Dimensions:
+                - Name: ModelId
+                  Value:
+                    Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+            Period: 86400
+            Stat: Sum
+        - Id: spend_usd
+          Expression: !Sub 'FILL(input_tokens, 0) / 1000 * ${InputPricePer1kTokensUsd} + FILL(output_tokens, 0) / 1000 * ${OutputPricePer1kTokensUsd}'
+          Label: Estimated daily spend (USD)
+          ReturnData: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Guardrail: a spike in interventions means either abuse (prompt injection attempts, off-topic
+  # probing) or a policy that is too strict for real users. Both deserve a look at the logs.
+  # ---------------------------------------------------------------------------
+  GuardrailInterventionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-guardrail-interventions'
+      AlarmDescription: The guardrail intervened more than the hourly threshold. Look at which policy fired (dashboard) and at the API access log for the source IPs/users.
+      Namespace: AWS/Bedrock/Guardrails
+      MetricName: InvocationsIntervened
+      Dimensions:
+        - Name: GuardrailArn
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GuardrailArn'
+        - Name: GuardrailVersion
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GuardrailVersion'
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref GuardrailInterventionsPerHourThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Application tier: the ask function and the API.
+  # ---------------------------------------------------------------------------
+  AskFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ask-function-errors'
+      AlarmDescription: The ask function is failing (unhandled exceptions, timeouts near the 29 s API limit). Check its log group.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AskFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  AskFunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-ask-function-throttles'
+      AlarmDescription: Lambda throttled the ask function - account concurrency exhausted or a reserved concurrency set too low.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AskFunctionName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-5xx'
+      AlarmDescription: The API is returning 5xx (function errors, integration timeouts). Users see failures.
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  Api4xxSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-api-4xx-spike'
+      AlarmDescription: Many 4xx in 5 minutes - expired tokens on a client, a scanner hitting the API, or throttling (429). Review the access log.
+      Namespace: AWS/ApiGateway
+      MetricName: 4XXError
+      Dimensions:
+        - Name: ApiName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+        - Name: Stage
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Knowledge freshness: ingestion. Metrics come from the log metric filters in layer 10 (Bedrock
+  # publishes no EventBridge events for ingestion jobs) and from the ingestion function's EMF lines.
+  # ---------------------------------------------------------------------------
+  IngestionJobsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-kb-ingestion-job-failed'
+      AlarmDescription: A knowledge base ingestion job FAILED - new documents are not searchable. Query the knowledge base log group for level = ERROR.
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: KbIngestionJobsFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  DocumentsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-kb-documents-failed'
+      AlarmDescription: Documents failed to embed or index during a sync (unsupported format, too large, metadata over the S3 Vectors limit). The job completed but those documents are missing.
+      Namespace: !Sub '${ProjectName}/${Environment}'
+      MetricName: KbDocumentsFailed
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+  IngestionDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-kb-ingestion-dlq'
+      AlarmDescription: Document events could not be delivered to the ingestion function after retries. The scheduled sync will catch up; inspect the DLQ message for the cause.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KbIngestionDlqName'
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # One alarm to page on: can users get answers right now?
+  # ---------------------------------------------------------------------------
+  RagUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-RAG-UNHEALTHY'
+      AlarmDescription: Users cannot get answers (API 5xx, function errors, model errors or throttling). Freshness and cost alarms are excluded on purpose.
+      AlarmRule: !Sub >-
+        ALARM("${Api5xxAlarm}") OR ALARM("${AskFunctionErrorsAlarm}") OR
+        ALARM("${BedrockServerErrorsAlarm}") OR ALARM("${BedrockThrottlesAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard: usage and cost first (the questions a product owner asks), then health.
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-genai-rag'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - RAG on Bedrock. Cost = input tokens/1k x ${InputPricePer1kTokensUsd} + output tokens/1k x ${OutputPricePer1kTokensUsd} (USD, generation model only)." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Questions answered (model invocations)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Bedrock", "Invocations", "ModelId", "${ModelId}" ] ] } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Tokens per 5 min (input vs output)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Bedrock", "InputTokenCount", "ModelId", "${ModelId}" ],
+                               [ ".", "OutputTokenCount", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Estimated spend per hour (USD)", "region": "${AWS::Region}", "view": "timeSeries", "period": 3600,
+                  "metrics": [ [ { "expression": "FILL(i,0)/1000*${InputPricePer1kTokensUsd} + FILL(o,0)/1000*${OutputPricePer1kTokensUsd}", "label": "USD per hour", "id": "cost" } ],
+                               [ "AWS/Bedrock", "InputTokenCount", "ModelId", "${ModelId}", { "id": "i", "stat": "Sum", "visible": false } ],
+                               [ ".", "OutputTokenCount", ".", ".", { "id": "o", "stat": "Sum", "visible": false } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Model latency p50 / p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/Bedrock", "InvocationLatency", "ModelId", "${ModelId}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Model throttles / errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Bedrock", "InvocationThrottles", "ModelId", "${ModelId}" ],
+                               [ ".", "InvocationClientErrors", ".", "." ],
+                               [ ".", "InvocationServerErrors", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Embedding model tokens (ingestion + queries)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Bedrock", "InputTokenCount", "ModelId", "${EmbeddingModelId}" ],
+                               [ ".", "Invocations", ".", ".", { "yAxis": "right" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Guardrail: invocations vs interventions", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/Bedrock/Guardrails", "Invocations", "GuardrailArn", "${GuardrailArn}", "GuardrailVersion", "${GuardrailVersion}" ],
+                               [ ".", "InvocationsIntervened", ".", ".", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "Guardrail interventions by policy type", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ { "expression": "SEARCH('{AWS/Bedrock/Guardrails,GuardrailPolicyType} MetricName=\"InvocationsIntervened\"', 'Sum', 300)", "id": "byPolicy" } ] ] } },
+              { "type": "metric", "x": 16, "y": 13, "width": 8, "height": 6,
+                "properties": { "title": "API requests, 4xx, 5xx", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 300,
+                  "metrics": [ [ "AWS/ApiGateway", "Count", "ApiName", "${ApiName}", "Stage", "${StageName}" ],
+                               [ ".", "4XXError", ".", ".", ".", "." ],
+                               [ ".", "5XXError", ".", ".", ".", "." ] ] } },
+
+              { "type": "metric", "x": 0, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Ask function duration p50 / p99 (ms) and errors", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [ [ "AWS/Lambda", "Duration", "FunctionName", "${AskFunction}", { "stat": "p50" } ],
+                               [ "...", { "stat": "p99" } ],
+                               [ ".", "Errors", ".", ".", { "stat": "Sum", "yAxis": "right" } ] ] } },
+              { "type": "metric", "x": 8, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Ingestion jobs started / skipped / failed", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 3600,
+                  "metrics": [ [ "${ProjectName}/${Environment}", "IngestionJobsStarted", "Service", "kb-ingestion" ],
+                               [ ".", "IngestionJobsSkipped", ".", "." ],
+                               [ "${ProjectName}/${Environment}", "KbIngestionJobsFailed" ],
+                               [ ".", "KbDocumentsFailed" ] ] } },
+              { "type": "log", "x": 16, "y": 19, "width": 8, "height": 6,
+                "properties": { "title": "Last ingestion job status changes", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${KbLogGroup}' | filter event_type = 'StartIngestionJob.StatusChanged' | fields @timestamp, event.ingestion_job_status, event.resource_statistics.number_of_resources_ingested as ingested, event.resource_statistics.number_of_resources_failed as failed | sort @timestamp desc | limit 10" } }
+            ]
+          }
+        - ModelId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GenerationModelId'
+          EmbeddingModelId: amazon.titan-embed-text-v2:0
+          GuardrailArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GuardrailArn'
+          GuardrailVersion:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-GuardrailVersion'
+          ApiName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiName'
+          StageName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-ApiStageName'
+          AskFunction:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AskFunctionName'
+          KbLogGroup:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-KbLogGroupName'
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Description: The one alarm to route to on-call
+    Value: !Ref RagUnhealthyAlarm
+  ModelInvocationLogGroupName:
+    Value: !Ref ModelInvocationLogGroup
+  EnableModelInvocationLoggingCommand:
+    Description: Run once per account and Region (no CloudFormation resource type exists for this setting)
+    Value: !Sub >-
+      aws bedrock put-model-invocation-logging-configuration --region ${AWS::Region} --logging-config
+      '{"cloudWatchConfig":{"logGroupName":"${ModelInvocationLogGroup}","roleArn":"${ModelInvocationLoggingRole.Arn}"},
+      "textDataDeliveryEnabled":true,"imageDataDeliveryEnabled":false,"embeddingDataDeliveryEnabled":false,"videoDataDeliveryEnabled":false}'

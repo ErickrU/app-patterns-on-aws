@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "HitRatioThreshold", "ParameterValue": "0.8" },
+  { "ParameterKey": "CloudFrontHitRateThresholdPercent", "ParameterValue": "80" },
+  { "ParameterKey": "MinimumSampleSize", "ParameterValue": "500" },
+  { "ParameterKey": "ApiLatencyP99ThresholdMs", "ParameterValue": "500" },
+  { "ParameterKey": "DbPoolConnectionsThreshold", "ParameterValue": "1600" }
+]

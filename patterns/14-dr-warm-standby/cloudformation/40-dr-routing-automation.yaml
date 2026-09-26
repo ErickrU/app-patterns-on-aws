@@ -1,0 +1,1469 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  app-patterns-on-aws | 14 DR warm standby | Layer 40 - DR Region routing and automation.
+  Deployed in the DR REGION. Route 53 health checks on both ALBs and optional failover records;
+  optional Route 53 Application Recovery Controller (cluster, control panel, routing controls,
+  safety rule, readiness checks) as the deterministic alternative to health-check failover; a
+  CloudWatch Synthetics canary validating the standby continuously; an SSM Automation runbook
+  (drill / planned / unplanned / detach / switchback) with a capacity check and a pre-scale step;
+  a scheduled game-day drill; replication lag, canary and standby health alarms; and a dashboard.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ProjectName, Environment]
+      - Label: { default: Primary Region (outputs of layer 10) }
+        Parameters: [PrimaryRegion, GlobalClusterIdentifier, PrimaryClusterArn, PrimaryAlbArn, PrimaryAlbDnsName, PrimaryAlbHostedZoneId, PrimaryAlbFullName]
+      - Label: { default: DNS (optional) }
+        Parameters: [HostedZoneId, DomainName, HealthCheckPath]
+      - Label: { default: Route 53 Application Recovery Controller (optional) }
+        Parameters: [EnableArc]
+      - Label: { default: Drills and validation }
+        Parameters: [EnableScheduledDrill, DrillSchedule, DrillHoldMinutes, VcpusPerInstance, CanaryRuntimeVersion, CanarySchedule]
+      - Label: { default: Thresholds }
+        Parameters: [ReplicationLagThresholdMs]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: app-patterns
+    Description: Short name used as prefix for resource names and export names.
+    AllowedPattern: '^[a-z][a-z0-9-]{1,20}$'
+    ConstraintDescription: lower-case letters, digits and hyphens, 2-21 characters
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment. prod enables Multi-AZ, deletion protection and longer retention.
+  PrimaryRegion:
+    Type: String
+    Default: us-east-1
+    Description: Region of the primary application; the planned switchover API is called there.
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-\d$'
+    ConstraintDescription: an AWS Region code such as us-east-1
+  GlobalClusterIdentifier:
+    Type: String
+    Default: ''
+    Description: Aurora global database identifier (output GlobalClusterIdentifier of layer 10).
+  PrimaryClusterArn:
+    Type: String
+    Default: ''
+    Description: ARN of the primary Aurora cluster (output DbClusterArn of layer 10); switchback target and readiness resource.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:rds:[a-z0-9-]+:\d{12}:cluster:[A-Za-z0-9-]+$'
+    ConstraintDescription: empty or an Aurora DB cluster ARN
+  PrimaryAlbArn:
+    Type: String
+    Default: ''
+    Description: ARN of the primary ALB (output AlbArn of layer 10); readiness resource.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:\d{12}:loadbalancer/app/.+$'
+    ConstraintDescription: empty or an ALB ARN
+  PrimaryAlbDnsName:
+    Type: String
+    Default: ''
+    Description: DNS name of the primary ALB (output AlbDnsName of layer 10). Leave empty to skip the primary health check and records.
+  PrimaryAlbHostedZoneId:
+    Type: String
+    Default: ''
+    Description: Canonical hosted zone id of the primary ALB (output AlbCanonicalHostedZoneId of layer 10).
+  PrimaryAlbFullName:
+    Type: String
+    Default: ''
+    Description: LoadBalancerFullName of the primary ALB (output AlbFullName of layer 10) for the dashboard.
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: Optional Route 53 public hosted zone owning DomainName; with DomainName, failover records are created.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional record name for the application, for example app.example.com.
+  HealthCheckPath:
+    Type: String
+    Default: /health
+    Description: Path probed on both ALBs by Route 53 and by the canary (HTTP, port 80).
+  EnableArc:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create Route 53 Application Recovery Controller resources: a routing control cluster (about
+      USD 2.50/hour, ~1,800/month), control panel, one routing control per Region, a safety rule and
+      readiness checks. The failover records then use RECOVERY_CONTROL health checks and the runbook
+      flips the routing controls instead of inverting a health check. The CloudFormation resource
+      types exist only in us-east-1 and us-west-2, so this layer must be deployed in one of them
+      when EnableArc is true.
+  EnableScheduledDrill:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Run the game-day drill (Mode=drill) on a schedule with EventBridge Scheduler.
+  DrillSchedule:
+    Type: String
+    Default: cron(0 6 ? * SUN#1 *)
+    Description: Drill schedule (UTC); default is the first Sunday of the month at 06:00.
+  DrillHoldMinutes:
+    Type: Number
+    Default: 15
+    MinValue: 1
+    MaxValue: 720
+    Description: How long the drill keeps the standby at full capacity before scaling back down.
+  VcpusPerInstance:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: vCPUs of the fleet's instance type (t4g.small and m7g.large have 2). Used by the capacity check against the EC2 quota.
+  CanaryRuntimeVersion:
+    Type: String
+    Default: syn-nodejs-puppeteer-10.0
+    Description: CloudWatch Synthetics runtime (runtimes are deprecated periodically; check the current list).
+  CanarySchedule:
+    Type: String
+    Default: rate(5 minutes)
+    Description: How often the canary probes the standby ALB (each run is billed).
+  ReplicationLagThresholdMs:
+    Type: Number
+    Default: 1000
+    Description: AuroraGlobalDBReplicationLag (ms) above which the readiness alarm fires.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+  HasPrimaryAlb: !Not [!Equals [!Ref PrimaryAlbDnsName, '']]
+  HasPrimaryClusterArn: !Not [!Equals [!Ref PrimaryClusterArn, '']]
+  HasPrimaryAlbArn: !Not [!Equals [!Ref PrimaryAlbArn, '']]
+  HasDomain: !And
+    - !Condition HasPrimaryAlb
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref DomainName, '']]
+  UseArc: !Equals [!Ref EnableArc, 'true']
+  ArcReadiness: !And [!Condition UseArc, !Condition HasPrimaryAlbArn, !Condition HasPrimaryClusterArn]
+  ScheduledDrill: !Equals [!Ref EnableScheduledDrill, 'true']
+  HealthCheckAlarmPossible: !And
+    - !Condition HasPrimaryAlb
+    - !Equals [!Ref AWS::Region, us-east-1]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Route 53 health checks: one per Region. The standby's check is real (the fleet is running),
+  # which is the point of warm standby: the SECONDARY record is known-good before it is needed.
+  # ---------------------------------------------------------------------------
+  PrimaryHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Condition: HasPrimaryAlb
+    Properties:
+      HealthCheckConfig:
+        Type: HTTP
+        FullyQualifiedDomainName: !Ref PrimaryAlbDnsName
+        Port: 80
+        ResourcePath: !Ref HealthCheckPath
+        RequestInterval: 10
+        FailureThreshold: 3
+        MeasureLatency: false
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-primary-alb' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 14-dr-warm-standby }
+
+  StandbyHealthCheck:
+    Type: AWS::Route53::HealthCheck
+    Properties:
+      HealthCheckConfig:
+        Type: HTTP
+        FullyQualifiedDomainName:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+        Port: 80
+        ResourcePath: !Ref HealthCheckPath
+        RequestInterval: 10
+        FailureThreshold: 3
+        MeasureLatency: false
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-standby-alb' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 14-dr-warm-standby }
+
+  PrimaryHealthCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HealthCheckAlarmPossible
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-primary-health-check-failing'
+      AlarmDescription: Route 53 reports the primary ALB unhealthy - DNS is failing over to the standby
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - Name: HealthCheckId
+          Value: !Ref PrimaryHealthCheck
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Route 53 Application Recovery Controller (optional). Health-check failover depends on
+  # checkers being able to reach your endpoint and on the endpoint telling the truth. ARC
+  # replaces that with a decision: a routing control is a switch (On/Off) stored in a cluster
+  # spread over five Regions with a 99.99% data-plane SLA; a RECOVERY_CONTROL health check simply
+  # mirrors the switch. Safety rules stop dangerous combinations (here: never both Off).
+  # Readiness checks continuously compare the two cells (quotas, capacity, configuration) and
+  # tell you whether the standby is actually able to take over.
+  #
+  # cfn-lint: these resource types are only published in us-east-1 and us-west-2, so the
+  # Region-availability check (E3006) is skipped for them; the EnableArc description says so.
+  # ---------------------------------------------------------------------------
+  ArcCluster:
+    Type: AWS::Route53RecoveryControl::Cluster
+    Condition: UseArc
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-arc'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 14-dr-warm-standby }
+
+  ArcControlPanel:
+    Type: AWS::Route53RecoveryControl::ControlPanel
+    Condition: UseArc
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-regions'
+      ClusterArn: !GetAtt ArcCluster.ClusterArn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Routing controls start in the Off state: after deployment turn the primary one On (README).
+  ArcRoutingControlPrimary:
+    Type: AWS::Route53RecoveryControl::RoutingControl
+    Condition: UseArc
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-primary-region'
+      ClusterArn: !GetAtt ArcCluster.ClusterArn
+      ControlPanelArn: !GetAtt ArcControlPanel.ControlPanelArn
+
+  ArcRoutingControlDr:
+    Type: AWS::Route53RecoveryControl::RoutingControl
+    Condition: UseArc
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-region'
+      ClusterArn: !GetAtt ArcCluster.ClusterArn
+      ControlPanelArn: !GetAtt ArcControlPanel.ControlPanelArn
+
+  # Safety rule: at least one of the two controls must be On. An operator (or a script) cannot
+  # take the application off the internet by turning both off; the change is rejected.
+  ArcAtLeastOneOnRule:
+    Type: AWS::Route53RecoveryControl::SafetyRule
+    Condition: UseArc
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-at-least-one-region-on'
+      ControlPanelArn: !GetAtt ArcControlPanel.ControlPanelArn
+      AssertionRule:
+        AssertedControls:
+          - !GetAtt ArcRoutingControlPrimary.RoutingControlArn
+          - !GetAtt ArcRoutingControlDr.RoutingControlArn
+        WaitPeriodMs: 5000
+      RuleConfig:
+        Type: ATLEAST
+        Threshold: 1
+        Inverted: false
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # RECOVERY_CONTROL health checks mirror the routing control state; the records below use them.
+  ArcHealthCheckPrimary:
+    Type: AWS::Route53::HealthCheck
+    Condition: UseArc
+    Properties:
+      HealthCheckConfig:
+        Type: RECOVERY_CONTROL
+        RoutingControlArn: !GetAtt ArcRoutingControlPrimary.RoutingControlArn
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-arc-primary' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcHealthCheckDr:
+    Type: AWS::Route53::HealthCheck
+    Condition: UseArc
+    Properties:
+      HealthCheckConfig:
+        Type: RECOVERY_CONTROL
+        RoutingControlArn: !GetAtt ArcRoutingControlDr.RoutingControlArn
+      HealthCheckTags:
+        - { Key: Name, Value: !Sub '${ProjectName}-${Environment}-arc-dr' }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # Readiness: one cell per Region, resource sets for the load balancers and the database
+  # clusters, a readiness check per set. ARC audits quotas, capacity and configuration across
+  # the cells and reports READY / NOT_READY; the dashboard and CLI expose it.
+  ArcCellPrimary:
+    Type: AWS::Route53RecoveryReadiness::Cell
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      CellName: !Sub '${ProjectName}-${Environment}-cell-${PrimaryRegion}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcCellDr:
+    Type: AWS::Route53RecoveryReadiness::Cell
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      CellName: !Sub '${ProjectName}-${Environment}-cell-${AWS::Region}'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcRecoveryGroup:
+    Type: AWS::Route53RecoveryReadiness::RecoveryGroup
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      RecoveryGroupName: !Sub '${ProjectName}-${Environment}-app'
+      Cells:
+        - !GetAtt ArcCellPrimary.CellArn
+        - !GetAtt ArcCellDr.CellArn
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcResourceSetAlb:
+    Type: AWS::Route53RecoveryReadiness::ResourceSet
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      ResourceSetName: !Sub '${ProjectName}-${Environment}-albs'
+      ResourceSetType: AWS::ElasticLoadBalancingV2::LoadBalancer
+      Resources:
+        - ResourceArn: !Ref PrimaryAlbArn
+          ReadinessScopes: [!GetAtt ArcCellPrimary.CellArn]
+        - ResourceArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbArn'
+          ReadinessScopes: [!GetAtt ArcCellDr.CellArn]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcResourceSetDb:
+    Type: AWS::Route53RecoveryReadiness::ResourceSet
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      ResourceSetName: !Sub '${ProjectName}-${Environment}-aurora-clusters'
+      ResourceSetType: AWS::RDS::DBCluster
+      Resources:
+        - ResourceArn: !Ref PrimaryClusterArn
+          ReadinessScopes: [!GetAtt ArcCellPrimary.CellArn]
+        - ResourceArn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+          ReadinessScopes: [!GetAtt ArcCellDr.CellArn]
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcReadinessCheckAlb:
+    Type: AWS::Route53RecoveryReadiness::ReadinessCheck
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      ReadinessCheckName: !Sub '${ProjectName}-${Environment}-albs'
+      ResourceSetName: !Ref ArcResourceSetAlb
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+  ArcReadinessCheckDb:
+    Type: AWS::Route53RecoveryReadiness::ReadinessCheck
+    Condition: ArcReadiness
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [E3006]
+    Properties:
+      ReadinessCheckName: !Sub '${ProjectName}-${Environment}-aurora-clusters'
+      ResourceSetName: !Ref ArcResourceSetDb
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # Failover routing. Without ARC: endpoint health checks decide. With ARC: the routing controls
+  # decide, and the endpoint health checks remain as alarms/dashboard signals only.
+  # ---------------------------------------------------------------------------
+  PrimaryRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      Failover: PRIMARY
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-primary'
+      HealthCheckId: !If [UseArc, !Ref ArcHealthCheckPrimary, !Ref PrimaryHealthCheck]
+      AliasTarget:
+        DNSName: !Ref PrimaryAlbDnsName
+        HostedZoneId: !Ref PrimaryAlbHostedZoneId
+        EvaluateTargetHealth: !If [UseArc, false, true]
+  SecondaryRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      Failover: SECONDARY
+      SetIdentifier: !Sub '${ProjectName}-${Environment}-secondary'
+      HealthCheckId: !If [UseArc, !Ref ArcHealthCheckDr, !Ref StandbyHealthCheck]
+      AliasTarget:
+        DNSName:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+        HostedZoneId:
+          Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbHostedZoneId'
+        EvaluateTargetHealth: !If [UseArc, false, true]
+
+  # ---------------------------------------------------------------------------
+  # Continuous validation: a canary in the DR Region calls the standby ALB directly every few
+  # minutes. A standby nobody talks to rots (expired certificates, broken AMIs, a security group
+  # change); the canary is the cheapest way to find out before the failover does.
+  # ---------------------------------------------------------------------------
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-canary-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-artifacts
+            Status: Enabled
+            ExpirationInDays: 31
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  CanaryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: canary-runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${CanaryArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets   # required by the Synthetics runtime; no resource-level scope
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-*'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'cloudwatch:namespace': CloudWatchSynthetics }
+
+  StandbyCanary:
+    Type: AWS::Synthetics::Canary
+    Properties:
+      # Canary names are limited to 21 characters: "app-patterns-staging" is 20.
+      Name: !Sub '${ProjectName}-${Environment}'
+      ArtifactS3Location: !Sub 's3://${CanaryArtifactsBucket}/standby'
+      ExecutionRoleArn: !GetAtt CanaryRole.Arn
+      RuntimeVersion: !Ref CanaryRuntimeVersion
+      StartCanaryAfterCreation: true
+      Schedule:
+        Expression: !Ref CanarySchedule
+      RunConfig:
+        TimeoutInSeconds: 60
+        EnvironmentVariables:
+          TARGET_URL: !Sub
+            - 'http://${AlbDns}${Path}'
+            - AlbDns:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+              Path: !Ref HealthCheckPath
+          WHOAMI_URL: !Sub
+            - 'http://${AlbDns}/whoami'
+            - AlbDns:
+                Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbDnsName'
+      SuccessRetentionPeriod: 7
+      FailureRetentionPeriod: 31
+      Code:
+        Handler: index.handler
+        Script: |
+          const synthetics = require('Synthetics');
+          const log = require('SyntheticsLogger');
+
+          // Two steps: the health endpoint must return 2xx, and /whoami must identify the standby
+          // Region (proves the fleet, its configuration and the ALB routing are all current).
+          exports.handler = async () => {
+            await synthetics.executeHttpStep('health', process.env.TARGET_URL);
+            await synthetics.executeHttpStep('whoami', process.env.WHOAMI_URL, {}, async (res) => {
+              let body = '';
+              for await (const chunk of res) { body += chunk; }
+              const who = JSON.parse(body);
+              if (who.role !== 'dr') { throw new Error(`unexpected role ${who.role}`); }
+              log.info(`standby instance ${who.instance} in ${who.region} answered, db ${who.db_host}`);
+            });
+          };
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 14-dr-warm-standby }
+
+  # ---------------------------------------------------------------------------
+  # IAM role for the runbook. Scoped to the named clusters, group, health check(s), routing
+  # controls and topic. Describe/Get calls have no resource-level permissions.
+  # ---------------------------------------------------------------------------
+  AutomationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${Environment}-dr-routing-automation'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ssm.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+              ArnLike: { 'aws:SourceArn': !Sub 'arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*' }
+      Policies:
+        - PolicyName: dr-routing-automation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: PromoteAndSwitchBack
+                Effect: Allow
+                Action:
+                  - rds:SwitchoverGlobalCluster
+                  - rds:FailoverGlobalCluster
+                  - rds:RemoveFromGlobalCluster
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:rds::${AWS::AccountId}:global-cluster:${GlobalClusterIdentifier}'
+                  - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+                  - !If
+                    - HasPrimaryClusterArn
+                    - !Ref PrimaryClusterArn
+                    - !Sub 'arn:${AWS::Partition}:rds:${PrimaryRegion}:${AWS::AccountId}:cluster:${ProjectName}-${Environment}-aurora-primary'
+              - Sid: DescribeDatabasesFleetTargetsAndQuotas
+                Effect: Allow
+                Action:
+                  - rds:DescribeDBClusters
+                  - rds:DescribeGlobalClusters
+                  - autoscaling:DescribeAutoScalingGroups
+                  - elasticloadbalancing:DescribeTargetHealth
+                  - ec2:DescribeInstances
+                  - servicequotas:GetServiceQuota
+                Resource: '*'
+              - Sid: ScaleStandbyFleet
+                Effect: Allow
+                Action: autoscaling:UpdateAutoScalingGroup
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AsgName}'
+                  - AsgName:
+                      Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+              - !If
+                - HasPrimaryAlb
+                - Sid: FlipHealthCheck
+                  Effect: Allow
+                  Action: route53:UpdateHealthCheck
+                  Resource: !Sub 'arn:${AWS::Partition}:route53:::healthcheck/${PrimaryHealthCheck}'
+                - !Ref AWS::NoValue
+              - !If
+                - UseArc
+                - Sid: FlipRoutingControls
+                  Effect: Allow
+                  Action:
+                    - route53-recovery-control-config:DescribeCluster
+                    - route53-recovery-cluster:UpdateRoutingControlStates
+                    - route53-recovery-cluster:GetRoutingControlState
+                  Resource:
+                    - !GetAtt ArcCluster.ClusterArn
+                    - !GetAtt ArcRoutingControlPrimary.RoutingControlArn
+                    - !GetAtt ArcRoutingControlDr.RoutingControlArn
+                - !Ref AWS::NoValue
+              - Sid: Notify
+                Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+
+  # ---------------------------------------------------------------------------
+  # The runbook. Modes:
+  #   drill      - game day: capacity check, scale the standby to full size, wait for healthy
+  #                targets, hold, scale back down. No database or DNS change. Scheduled monthly.
+  #   planned    - pre-scale compute, SwitchoverGlobalCluster (zero data loss), flip DNS
+  #                (ARC routing controls or inverted health check).
+  #   unplanned  - pre-scale compute, FailoverGlobalCluster --allow-data-loss, flip DNS (ARC) or
+  #                rely on the failing primary health check.
+  #   detach     - pre-scale compute, RemoveFromGlobalCluster (last resort), flip DNS.
+  #   switchback - SwitchoverGlobalCluster to the original primary, restore DNS, scale the
+  #                standby back to its steady-state size.
+  # Compute is scaled BEFORE the database is promoted because both take minutes and are
+  # independent: running them in parallel is the single biggest RTO saving in this runbook.
+  # ---------------------------------------------------------------------------
+  RunbookDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-runbook'
+      DocumentType: Automation
+      DocumentFormat: YAML
+      UpdateMethod: NewVersion
+      TargetType: /
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Pattern, Value: 14-dr-warm-standby }
+      Content:
+        schemaVersion: '0.3'
+        description: >-
+          app-patterns-on-aws 14 DR warm standby: drill, fail over (planned / unplanned / detach) or
+          switch back. Scales the standby, promotes the Aurora secondary, flips Route 53 (ARC routing
+          controls or health check) and notifies.
+        assumeRole: '{{ AutomationAssumeRole }}'
+        parameters:
+          AutomationAssumeRole:
+            type: String
+            default: !GetAtt AutomationRole.Arn
+          Mode:
+            type: String
+            description: drill | planned | unplanned | detach | switchback
+            allowedValues: [drill, planned, unplanned, detach, switchback]
+            default: drill
+          GlobalClusterIdentifier:
+            type: String
+            default: !Ref GlobalClusterIdentifier
+          PrimaryRegion:
+            type: String
+            default: !Ref PrimaryRegion
+          DrRegion:
+            type: String
+            default: !Ref AWS::Region
+          DrClusterIdentifier:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+          DrClusterArn:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterArn'
+          PrimaryClusterArn:
+            type: String
+            default: !Ref PrimaryClusterArn
+          AutoScalingGroupName:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          FailoverCapacity:
+            type: Integer
+            description: Instances the standby runs after failover or during a drill (the primary's baseline).
+            default: !If [IsProd, 3, 2]
+          StandbyCapacity:
+            type: Integer
+            description: Steady-state standby size to return to.
+            default: !If [IsProd, 2, 1]
+          VcpusPerInstance:
+            type: Integer
+            default: !Ref VcpusPerInstance
+          DrillHoldMinutes:
+            type: Integer
+            default: !Ref DrillHoldMinutes
+          TargetGroupArn:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupArn'
+          PrimaryHealthCheckId:
+            type: String
+            description: Route 53 health check of the primary ALB (inverted for planned failovers); empty skips.
+            default: !If [HasPrimaryAlb, !Ref PrimaryHealthCheck, '']
+          ArcClusterArn:
+            type: String
+            description: ARC cluster ARN; empty means health-check failover is used instead of routing controls.
+            default: !If [UseArc, !GetAtt ArcCluster.ClusterArn, '']
+          ArcRoutingControlPrimaryArn:
+            type: String
+            default: !If [UseArc, !GetAtt ArcRoutingControlPrimary.RoutingControlArn, '']
+          ArcRoutingControlDrArn:
+            type: String
+            default: !If [UseArc, !GetAtt ArcRoutingControlDr.RoutingControlArn, '']
+          SnsTopicArn:
+            type: String
+            default:
+              Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+        mainSteps:
+          - name: BranchOnMode
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: SwitchBackDatabase
+                  Variable: '{{ Mode }}'
+                  StringEquals: switchback
+              Default: CheckCapacity
+
+          # ---- drill and failover share the pre-scale path -----------------------------
+          - name: CheckCapacity
+            action: aws:executeScript
+            description: Compare the EC2 On-Demand vCPU quota in this Region with what the failover needs (REL 1).
+            timeoutSeconds: 120
+            onFailure: Continue
+            nextStep: ScaleOutCompute
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                DrRegion: '{{ DrRegion }}'
+                FailoverCapacity: '{{ FailoverCapacity }}'
+                VcpusPerInstance: '{{ VcpusPerInstance }}'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    region = event['DrRegion']
+                    needed = int(event['FailoverCapacity']) * int(event['VcpusPerInstance'])
+                    # L-1216C47A = Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances, in vCPUs
+                    quota = boto3.client('service-quotas', region_name=region).get_service_quota(
+                        ServiceCode='ec2', QuotaCode='L-1216C47A')['Quota']['Value']
+                    ec2 = boto3.client('ec2', region_name=region)
+                    used = 0
+                    for page in ec2.get_paginator('describe_instances').paginate(
+                            Filters=[{'Name': 'instance-state-name', 'Values': ['pending', 'running']}]):
+                        for r in page['Reservations']:
+                            for i in r['Instances']:
+                                used += i.get('CpuOptions', {}).get('CoreCount', 1) * i.get('CpuOptions', {}).get('ThreadsPerCore', 1)
+                    headroom = quota - used
+                    result = {'quota_vcpus': quota, 'used_vcpus': used, 'needed_vcpus': needed, 'ok': headroom >= needed}
+                    if headroom < needed:
+                        raise RuntimeError(f'EC2 vCPU quota too small for failover: {result}')
+                    return result
+            outputs:
+              - Name: CapacityOk
+                Selector: $.Payload.ok
+                Type: Boolean
+
+          - name: ScaleOutCompute
+            action: aws:executeAwsApi
+            description: Pre-scale the standby to the primary's baseline (runs in parallel with the database promotion).
+            nextStep: BranchAfterScale
+            inputs:
+              Service: autoscaling
+              Api: UpdateAutoScalingGroup
+              AutoScalingGroupName: '{{ AutoScalingGroupName }}'
+              MinSize: '{{ FailoverCapacity }}'
+              DesiredCapacity: '{{ FailoverCapacity }}'
+
+          - name: BranchAfterScale
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: DrillWaitForHealthyTargets
+                  Variable: '{{ Mode }}'
+                  StringEquals: drill
+              Default: PromoteDatabase
+
+          # ---- drill path ----------------------------------------------------------------
+          - name: DrillWaitForHealthyTargets
+            action: aws:executeScript
+            description: The drill passes when the scaled-up fleet is healthy behind the standby ALB.
+            timeoutSeconds: 600
+            maxAttempts: 2
+            onFailure: Abort
+            nextStep: DrillHold
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                TargetGroupArn: '{{ TargetGroupArn }}'
+                DrRegion: '{{ DrRegion }}'
+                Expected: '{{ FailoverCapacity }}'
+              Script: |
+                import time, boto3
+
+                def handler(event, context):
+                    elb = boto3.client('elbv2', region_name=event['DrRegion'])
+                    deadline = time.time() + 540
+                    while time.time() < deadline:
+                        targets = elb.describe_target_health(TargetGroupArn=event['TargetGroupArn'])['TargetHealthDescriptions']
+                        healthy = [t for t in targets if t['TargetHealth']['State'] == 'healthy']
+                        if len(healthy) >= int(event['Expected']):
+                            return {'healthy': len(healthy)}
+                        time.sleep(15)
+                    raise TimeoutError('fleet did not reach the expected healthy count')
+            outputs:
+              - Name: HealthyTargets
+                Selector: $.Payload.healthy
+                Type: Integer
+
+          - name: DrillHold
+            action: aws:sleep
+            description: Keep the standby at full size so the canary and load tests can exercise it.
+            nextStep: ScaleInToStandby
+            inputs:
+              Duration: 'PT{{ DrillHoldMinutes }}M'
+
+          # ---- failover path -------------------------------------------------------------
+          - name: PromoteDatabase
+            action: aws:executeScript
+            description: Promote the DR cluster with the API that matches the chosen mode.
+            timeoutSeconds: 300
+            onFailure: Abort
+            nextStep: WaitForDrClusterAvailable
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                Mode: '{{ Mode }}'
+                GlobalClusterIdentifier: '{{ GlobalClusterIdentifier }}'
+                DrClusterArn: '{{ DrClusterArn }}'
+                PrimaryRegion: '{{ PrimaryRegion }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    mode, gci, dr_arn = event['Mode'], event['GlobalClusterIdentifier'], event['DrClusterArn']
+                    if mode == 'planned':
+                        rds = boto3.client('rds', region_name=event['PrimaryRegion'])   # Region of the current primary
+                        rds.switchover_global_cluster(GlobalClusterIdentifier=gci, TargetDbClusterIdentifier=dr_arn)
+                        return {'message': 'switchover started (planned, no data loss)'}
+                    rds = boto3.client('rds', region_name=event['DrRegion'])
+                    if mode == 'unplanned':
+                        rds.failover_global_cluster(GlobalClusterIdentifier=gci, TargetDbClusterIdentifier=dr_arn, AllowDataLoss=True)
+                        return {'message': 'managed failover started (unplanned, possible data loss)'}
+                    if mode == 'detach':
+                        rds.remove_from_global_cluster(GlobalClusterIdentifier=gci, DbClusterIdentifier=dr_arn)
+                        return {'message': 'detached from the global cluster (manual failover)'}
+                    raise ValueError('unknown Mode ' + mode)
+            outputs:
+              - Name: Message
+                Selector: $.Payload.message
+                Type: String
+
+          - name: WaitForDrClusterAvailable
+            action: aws:waitForAwsResourceProperty
+            timeoutSeconds: 1800
+            nextStep: VerifyDrClusterIsWriter
+            inputs:
+              Service: rds
+              Api: DescribeDBClusters
+              DBClusterIdentifier: '{{ DrClusterIdentifier }}'
+              PropertySelector: $.DBClusters[0].Status
+              DesiredValues: [available]
+
+          - name: VerifyDrClusterIsWriter
+            action: aws:executeScript
+            timeoutSeconds: 600
+            maxAttempts: 3
+            onFailure: Abort
+            nextStep: WaitForHealthyTargets
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                Mode: '{{ Mode }}'
+                GlobalClusterIdentifier: '{{ GlobalClusterIdentifier }}'
+                DrClusterIdentifier: '{{ DrClusterIdentifier }}'
+                DrClusterArn: '{{ DrClusterArn }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import time, boto3
+
+                def handler(event, context):
+                    rds = boto3.client('rds', region_name=event['DrRegion'])
+                    deadline = time.time() + 540
+                    while time.time() < deadline:
+                        cluster = rds.describe_db_clusters(DBClusterIdentifier=event['DrClusterIdentifier'])['DBClusters'][0]
+                        writers = [m['DBInstanceIdentifier'] for m in cluster.get('DBClusterMembers', []) if m.get('IsClusterWriter')]
+                        global_writer = True
+                        if event['Mode'] != 'detach':
+                            g = rds.describe_global_clusters(GlobalClusterIdentifier=event['GlobalClusterIdentifier'])['GlobalClusters'][0]
+                            members = [m for m in g.get('GlobalClusterMembers', []) if m['DBClusterArn'] == event['DrClusterArn']]
+                            global_writer = bool(members) and members[0].get('IsWriter', False)
+                        if cluster['Status'] == 'available' and writers and global_writer:
+                            return {'endpoint': cluster['Endpoint'], 'writer': writers[0]}
+                        time.sleep(15)
+                    raise TimeoutError('DR cluster has no writer yet')
+            outputs:
+              - Name: WriterEndpoint
+                Selector: $.Payload.endpoint
+                Type: String
+
+          - name: WaitForHealthyTargets
+            action: aws:executeScript
+            description: The pre-scaled fleet is normally healthy by now.
+            timeoutSeconds: 600
+            maxAttempts: 2
+            onFailure: Continue
+            nextStep: BranchDns
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                TargetGroupArn: '{{ TargetGroupArn }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import time, boto3
+
+                def handler(event, context):
+                    elb = boto3.client('elbv2', region_name=event['DrRegion'])
+                    deadline = time.time() + 540
+                    while time.time() < deadline:
+                        targets = elb.describe_target_health(TargetGroupArn=event['TargetGroupArn'])['TargetHealthDescriptions']
+                        healthy = [t for t in targets if t['TargetHealth']['State'] == 'healthy']
+                        if healthy:
+                            return {'healthy': len(healthy)}
+                        time.sleep(15)
+                    raise TimeoutError('no healthy targets yet')
+            outputs:
+              - Name: HealthyTargets
+                Selector: $.Payload.healthy
+                Type: Integer
+
+          # DNS: with ARC, flip the routing controls (works in every mode). Without ARC, only a
+          # planned failover needs a push (invert the healthy primary check); in unplanned/detach
+          # the primary health check is already failing and Route 53 has already moved.
+          - name: BranchDns
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: FlipRoutingControlsToDr
+                  Not:
+                    Variable: '{{ ArcClusterArn }}'
+                    StringEquals: ''
+                - NextStep: InvertPrimaryHealthCheck
+                  And:
+                    - Variable: '{{ Mode }}'
+                      StringEquals: planned
+                    - Not:
+                        Variable: '{{ PrimaryHealthCheckId }}'
+                        StringEquals: ''
+              Default: Notify
+
+          - name: FlipRoutingControlsToDr
+            action: aws:executeScript
+            description: DR routing control On, primary Off, in one atomic call (the safety rule allows it).
+            timeoutSeconds: 120
+            onFailure: Abort
+            nextStep: Notify
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                ClusterArn: '{{ ArcClusterArn }}'
+                PrimaryControlArn: '{{ ArcRoutingControlPrimaryArn }}'
+                DrControlArn: '{{ ArcRoutingControlDrArn }}'
+                PrimaryState: 'Off'
+                DrState: 'On'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    # The ARC control-plane API lives in us-west-2 only; the data plane has five
+                    # Regional cluster endpoints. Best practice: try them in turn until one answers.
+                    cfg = boto3.client('route53-recovery-control-config', region_name='us-west-2')
+                    endpoints = cfg.describe_cluster(ClusterArn=event['ClusterArn'])['Cluster']['ClusterEndpoints']
+                    entries = [
+                        {'RoutingControlArn': event['DrControlArn'], 'RoutingControlState': event['DrState']},
+                        {'RoutingControlArn': event['PrimaryControlArn'], 'RoutingControlState': event['PrimaryState']},
+                    ]
+                    last_error = None
+                    for ep in endpoints:
+                        try:
+                            dp = boto3.client('route53-recovery-cluster', region_name=ep['Region'], endpoint_url=ep['Endpoint'])
+                            dp.update_routing_control_states(UpdateRoutingControlStateEntries=entries)
+                            return {'endpoint': ep['Endpoint'], 'primary': event['PrimaryState'], 'dr': event['DrState']}
+                        except Exception as exc:  # noqa: BLE001 - try the next endpoint
+                            last_error = str(exc)
+                    raise RuntimeError('every ARC cluster endpoint failed: ' + str(last_error))
+            outputs:
+              - Name: Endpoint
+                Selector: $.Payload.endpoint
+                Type: String
+
+          - name: InvertPrimaryHealthCheck
+            action: aws:executeAwsApi
+            nextStep: Notify
+            inputs:
+              Service: route53
+              Api: UpdateHealthCheck
+              HealthCheckId: '{{ PrimaryHealthCheckId }}'
+              Inverted: true
+
+          # ---- switchback path -----------------------------------------------------------
+          - name: SwitchBackDatabase
+            action: aws:executeScript
+            description: Switch the global database writer back to the original primary (zero data loss).
+            timeoutSeconds: 300
+            onFailure: Abort
+            nextStep: WaitForClustersAvailable
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                GlobalClusterIdentifier: '{{ GlobalClusterIdentifier }}'
+                PrimaryClusterArn: '{{ PrimaryClusterArn }}'
+                DrRegion: '{{ DrRegion }}'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    rds = boto3.client('rds', region_name=event['DrRegion'])   # DR is the current primary
+                    g = rds.describe_global_clusters(GlobalClusterIdentifier=event['GlobalClusterIdentifier'])['GlobalClusters'][0]
+                    if not [m for m in g['GlobalClusterMembers'] if m['DBClusterArn'] == event['PrimaryClusterArn']]:
+                        raise RuntimeError('original primary is not a member of the global cluster; re-add it first (README: failback)')
+                    rds.switchover_global_cluster(GlobalClusterIdentifier=event['GlobalClusterIdentifier'],
+                                                  TargetDbClusterIdentifier=event['PrimaryClusterArn'])
+                    return {'message': 'switchback started'}
+            outputs:
+              - Name: Message
+                Selector: $.Payload.message
+                Type: String
+
+          - name: WaitForClustersAvailable
+            action: aws:waitForAwsResourceProperty
+            timeoutSeconds: 1800
+            nextStep: BranchRestoreDns
+            inputs:
+              Service: rds
+              Api: DescribeDBClusters
+              DBClusterIdentifier: '{{ DrClusterIdentifier }}'
+              PropertySelector: $.DBClusters[0].Status
+              DesiredValues: [available]
+
+          - name: BranchRestoreDns
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: FlipRoutingControlsToPrimary
+                  Not:
+                    Variable: '{{ ArcClusterArn }}'
+                    StringEquals: ''
+                - NextStep: RestorePrimaryHealthCheck
+                  Not:
+                    Variable: '{{ PrimaryHealthCheckId }}'
+                    StringEquals: ''
+              Default: ScaleInToStandby
+
+          - name: FlipRoutingControlsToPrimary
+            action: aws:executeScript
+            timeoutSeconds: 120
+            onFailure: Abort
+            nextStep: ScaleInToStandby
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                ClusterArn: '{{ ArcClusterArn }}'
+                PrimaryControlArn: '{{ ArcRoutingControlPrimaryArn }}'
+                DrControlArn: '{{ ArcRoutingControlDrArn }}'
+                PrimaryState: 'On'
+                DrState: 'Off'
+              Script: |
+                import boto3
+
+                def handler(event, context):
+                    cfg = boto3.client('route53-recovery-control-config', region_name='us-west-2')
+                    endpoints = cfg.describe_cluster(ClusterArn=event['ClusterArn'])['Cluster']['ClusterEndpoints']
+                    entries = [
+                        {'RoutingControlArn': event['PrimaryControlArn'], 'RoutingControlState': event['PrimaryState']},
+                        {'RoutingControlArn': event['DrControlArn'], 'RoutingControlState': event['DrState']},
+                    ]
+                    last_error = None
+                    for ep in endpoints:
+                        try:
+                            dp = boto3.client('route53-recovery-cluster', region_name=ep['Region'], endpoint_url=ep['Endpoint'])
+                            dp.update_routing_control_states(UpdateRoutingControlStateEntries=entries)
+                            return {'endpoint': ep['Endpoint']}
+                        except Exception as exc:  # noqa: BLE001
+                            last_error = str(exc)
+                    raise RuntimeError('every ARC cluster endpoint failed: ' + str(last_error))
+
+          - name: RestorePrimaryHealthCheck
+            action: aws:executeAwsApi
+            nextStep: ScaleInToStandby
+            inputs:
+              Service: route53
+              Api: UpdateHealthCheck
+              HealthCheckId: '{{ PrimaryHealthCheckId }}'
+              Inverted: false
+
+          # ---- shared tail -----------------------------------------------------------------
+          - name: ScaleInToStandby
+            action: aws:executeAwsApi
+            description: Back to the steady-state standby size (drill end, or after switchback).
+            nextStep: Notify
+            inputs:
+              Service: autoscaling
+              Api: UpdateAutoScalingGroup
+              AutoScalingGroupName: '{{ AutoScalingGroupName }}'
+              MinSize: '{{ StandbyCapacity }}'
+              DesiredCapacity: '{{ StandbyCapacity }}'
+
+          - name: Notify
+            action: aws:executeAwsApi
+            isEnd: true
+            inputs:
+              Service: sns
+              Api: Publish
+              TopicArn: '{{ SnsTopicArn }}'
+              Subject: 'DR runbook finished: {{ Mode }}'
+              Message: >-
+                app-patterns-on-aws warm standby runbook ({{ Mode }}) finished for global cluster
+                {{ GlobalClusterIdentifier }} in {{ DrRegion }}. Execution {{ automation:EXECUTION_ID }}.
+                Check the canary, /whoami and the dashboard, then update stakeholders.
+
+  # ---------------------------------------------------------------------------
+  # Scheduled game day: EventBridge Scheduler starts the runbook in drill mode. The standby
+  # scales to full size, is validated, holds, and scales back. Nothing touches the database or
+  # DNS, so it is safe to run unattended; the outcome arrives on the alarm topic.
+  # ---------------------------------------------------------------------------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: ScheduledDrill
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start-drill
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/${RunbookDocument}:$DEFAULT'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt AutomationRole.Arn
+                Condition:
+                  StringEquals: { 'iam:PassedToService': ssm.amazonaws.com }
+
+  DrillScheduleRule:
+    Type: AWS::Scheduler::Schedule
+    Condition: ScheduledDrill
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-drill'
+      Description: Monthly warm standby drill (scale up, validate, scale down)
+      ScheduleExpression: !Ref DrillSchedule
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      State: ENABLED
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:ssm:startAutomationExecution'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub |
+          {"DocumentName": "${RunbookDocument}", "Parameters": {"Mode": ["drill"]}}
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+  AutomationStatusRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-dr-runbook-status'
+      Description: Final status of every DR runbook execution (drills included)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ssm]
+        detail-type: [EC2 Automation Execution Status-change Notification]
+        detail:
+          Definition: [!Ref RunbookDocument]
+          Status: [Success, Failed, TimedOut, Cancelled]
+      Targets:
+        - Id: sns
+          Arn:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+          InputTransformer:
+            InputPathsMap:
+              status: $.detail.Status
+              id: $.detail.ExecutionId
+              doc: $.detail.Definition
+            InputTemplate: |
+              "DR runbook <doc> execution <id> ended with status <status>"
+
+  # ---------------------------------------------------------------------------
+  # Standby health alarms
+  # ---------------------------------------------------------------------------
+  ReplicationLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-aurora-global-replication-lag'
+      AlarmDescription: Aurora Global Database replication lag above threshold for 5 minutes - the RPO is slipping
+      Namespace: AWS/RDS
+      MetricName: AuroraGlobalDBReplicationLag
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !Ref ReplicationLagThresholdMs
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  CanaryFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-standby-canary-failed'
+      AlarmDescription: The standby ALB is not serving the application - the warm standby has rotted (AMI, config, security group, certificate)
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref StandbyCanary
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  StandbyNoHealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-standby-no-healthy-hosts'
+      AlarmDescription: The standby target group has no healthy instance - the SECONDARY record would fail too
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  StandbyUnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-standby-unhealthy-hosts'
+      AlarmDescription: A standby instance is failing health checks for 3 minutes (Auto Scaling should be replacing it)
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  DrReaderCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-aurora-dr-cpu-high'
+      AlarmDescription: DR reader CPU above 80% - it may be too small to become the writer
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBClusterIdentifier
+          Value:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  StandbyUnhealthyAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-${Environment}-DR-STANDBY-UNHEALTHY'
+      AlarmDescription: The warm standby could not take over right now - replication behind, canary failing or no healthy instances
+      AlarmRule: !Sub >-
+        ALARM("${ReplicationLagAlarm}") OR ALARM("${CanaryFailedAlarm}") OR
+        ALARM("${StandbyNoHealthyHostsAlarm}")
+      ActionsEnabled: true
+      AlarmActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+      OKActions:
+        - Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlarmTopicArn'
+
+  # ---------------------------------------------------------------------------
+  # Dashboard in the DR Region: is the standby healthy, is the data current, is the primary up?
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-${Environment}-dr-warm-standby'
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## ${ProjectName} / ${Environment} - warm standby in ${AWS::Region}, primary in ${PrimaryRegion}. Runbook: SSM document ${RunbookDocument} (drill / planned / unplanned / detach / switchback)." } },
+
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Aurora global replication lag (ms) = live RPO", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "AuroraGlobalDBReplicationLag", "DBClusterIdentifier", "${DrClusterId}" ] ],
+                  "annotations": { "horizontal": [ { "label": "threshold", "value": ${ReplicationLagThresholdMs} } ] } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Standby canary success %", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                  "metrics": [ [ "CloudWatchSynthetics", "SuccessPercent", "CanaryName", "${StandbyCanary}" ] ], "yAxis": { "left": { "min": 0, "max": 100 } } } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Route 53 health checks: primary and standby (1 = healthy, us-east-1 metrics)", "region": "us-east-1", "view": "timeSeries", "stat": "Minimum", "period": 60,
+                  "metrics": [ [ "AWS/Route53", "HealthCheckStatus", "HealthCheckId", "${PrimaryHealthCheckId}", { "label": "primary" } ],
+                               [ ".", ".", ".", "${StandbyHealthCheck}", { "label": "standby" } ] ], "yAxis": { "left": { "min": 0, "max": 1 } } } },
+
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Primary ALB requests and 5xx (${PrimaryRegion})", "region": "${PrimaryRegion}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${PrimaryAlbFullName}" ],
+                               [ ".", "HTTPCode_ELB_5XX_Count", ".", "." ],
+                               [ ".", "HTTPCode_Target_5XX_Count", ".", "." ] ] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Standby ALB requests and 5xx (canary + drills + failover)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                  "metrics": [ [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${DrAlbFullName}" ],
+                               [ ".", "HTTPCode_ELB_5XX_Count", ".", "." ],
+                               [ ".", "HTTPCode_Target_5XX_Count", ".", "." ] ] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Standby fleet: desired vs in service, healthy targets", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/AutoScaling", "GroupDesiredCapacity", "AutoScalingGroupName", "${AsgName}", { "stat": "Average" } ],
+                               [ ".", "GroupInServiceInstances", ".", ".", { "stat": "Average" } ],
+                               [ "AWS/ApplicationELB", "HealthyHostCount", "LoadBalancer", "${DrAlbFullName}", "TargetGroup", "${DrTgFullName}", { "stat": "Maximum" } ] ] } },
+
+              { "type": "metric", "x": 0, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "DR cluster CPU % and connections", "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                  "metrics": [ [ "AWS/RDS", "CPUUtilization", "DBClusterIdentifier", "${DrClusterId}", { "stat": "Average" } ],
+                               [ ".", "DatabaseConnections", ".", ".", { "stat": "Maximum", "yAxis": "right" } ] ] } },
+              { "type": "alarm", "x": 12, "y": 13, "width": 12, "height": 6,
+                "properties": { "title": "Standby readiness alarms", "alarms": [ "${ReplicationLagAlarm.Arn}", "${CanaryFailedAlarm.Arn}", "${StandbyNoHealthyHostsAlarm.Arn}", "${StandbyUnhealthyHostsAlarm.Arn}", "${DrReaderCpuAlarm.Arn}", "${StandbyUnhealthyAlarm.Arn}" ] } }
+            ]
+          }
+        - DrClusterId:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-DbClusterIdentifier'
+          AsgName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AppAsgName'
+          DrAlbFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbFullName'
+          DrTgFullName:
+            Fn::ImportValue: !Sub '${ProjectName}-${Environment}-AlbTargetGroupFullName'
+          PrimaryHealthCheckId: !If [HasPrimaryAlb, !Ref PrimaryHealthCheck, none]
+
+Outputs:
+  RunbookDocumentName:
+    Description: Start with aws ssm start-automation-execution --document-name ... --parameters Mode=drill|planned|unplanned|detach|switchback
+    Value: !Ref RunbookDocument
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-DrRunbookDocumentName'
+  AutomationRoleArn:
+    Value: !GetAtt AutomationRole.Arn
+  PrimaryHealthCheckId:
+    Value: !If [HasPrimaryAlb, !Ref PrimaryHealthCheck, none]
+  StandbyHealthCheckId:
+    Value: !Ref StandbyHealthCheck
+  ArcClusterArn:
+    Description: ARC cluster (none unless EnableArc=true)
+    Value: !If [UseArc, !GetAtt ArcCluster.ClusterArn, none]
+  ArcRoutingControlPrimaryArn:
+    Description: Turn this On after deployment (routing controls start Off)
+    Value: !If [UseArc, !GetAtt ArcRoutingControlPrimary.RoutingControlArn, none]
+  ArcRoutingControlDrArn:
+    Value: !If [UseArc, !GetAtt ArcRoutingControlDr.RoutingControlArn, none]
+  ArcRecoveryGroupArn:
+    Value: !If [ArcReadiness, !GetAtt ArcRecoveryGroup.RecoveryGroupArn, none]
+  CanaryName:
+    Value: !Ref StandbyCanary
+  ApplicationDnsName:
+    Description: The failover record (or none when no hosted zone was configured)
+    Value: !If [HasDomain, !Ref DomainName, none]
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Dashboard}'
+  CompositeAlarmName:
+    Value: !Ref StandbyUnhealthyAlarm
